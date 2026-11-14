@@ -81,6 +81,15 @@ class Settings(BaseSettings):
     paystack_amount_pro: int = 400000
     paystack_amount_business: int = 1200000
 
+    # Payout guard rails (KES cents). A single admin action must not be able to
+    # drain the balance: one transfer is capped, the day's total is capped, and
+    # anything above the approval threshold is recorded but NOT sent until a
+    # second admin approves it. Override with PAYOUT_MAX_CENTS,
+    # PAYOUT_DAILY_CAP_CENTS, PAYOUT_APPROVAL_THRESHOLD_CENTS.
+    payout_max_cents: int = 5_000_000  # KES 50,000 per transfer
+    payout_daily_cap_cents: int = 20_000_000  # KES 200,000 per day
+    payout_approval_threshold_cents: int = 2_000_000  # KES 20,000
+
     # Resend (transactional email)
     resend_api_key: str = ""
     # From: address for every system email. Any local part at the Resend-verified
