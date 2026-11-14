@@ -198,6 +198,24 @@ async def lifespan(app: FastAPI):
 
     asyncio.create_task(_warm_cache())
 
+    # Startup: end any plan whose paid period expired while we were down.
+    # A subscription cancelled during a deploy must not keep its entitlements
+    # until the next webhook happens to arrive. Not started in development, so
+    # the tests (TestClient lifespan) stay hermetic — same rule as the orphan
+    # storage sweep below.
+    async def _sweep_expired_plans():
+        try:
+            from .routes.billing import downgrade_expired_plans
+
+            ended = await downgrade_expired_plans()
+            if ended:
+                logger.info("Downgraded %s expired plan(s) at startup", ended)
+        except Exception as e:
+            logger.warning("Plan expiry sweep failed: %s", e)
+
+    if settings.app_env != "development":
+        asyncio.create_task(_sweep_expired_plans())
+
     # Production-only background task: periodically delete storage objects that
     # were PUT but never finalized (presign session expired / DB insert failed).
     # Never started in development so the tests (TestClient lifespan) stay

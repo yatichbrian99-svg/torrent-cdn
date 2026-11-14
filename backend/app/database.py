@@ -93,6 +93,12 @@ CREATE TABLE IF NOT EXISTS users (
     security_stamp TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
+
+-- When a cancelled/not-renewing subscription stops being paid for. Set by the
+-- billing webhook; the plan is downgraded once this passes (checked at startup
+-- and after every plan-ending event), so "cancel" never means "keep the plan
+-- forever because nobody remembered to downgrade".
+ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_ends_at TIMESTAMP WITH TIME ZONE;
 """
 
 # API keys table DDL — long-lived credentials (tcdn_<random>). Only the
