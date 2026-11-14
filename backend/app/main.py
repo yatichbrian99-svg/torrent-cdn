@@ -34,6 +34,7 @@ from .database import (
     close_redis,
     get_db_pool,
 )
+from .log_redaction import install_access_log_redaction
 from .routes import (
     admin,
     analytics,
@@ -171,8 +172,17 @@ async def run_startup_migrations():
             logger.error("TCDN-AI schema migration failed: %s", e)
 
 
+# Keep shared secrets out of the access log. Installed at import, before the
+# first request; the hook paths carry ?secret= for MediaMTX compatibility.
+install_access_log_redaction()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Uvicorn configures logging around import order differently under
+    # --reload and under gunicorn, so attach again on startup (idempotent).
+    install_access_log_redaction()
+
     # Startup: run migrations before accepting requests
     await run_startup_migrations()
 

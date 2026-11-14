@@ -10,6 +10,7 @@ MediaMTX external auth contract (v1.x, authMethod: http) — POST JSON:
 2xx allows; anything else rejects. Empty user/password is normal (RTSP/RTMP
 challenge flow) — we answer 401 so MediaMTX re-asks with credentials.
 """
+import hmac
 import logging
 import os
 import re
@@ -130,8 +131,15 @@ def _check_hook_secret(request: Request) -> None:
         return  # dev/docker — network isolation (compose-internal) covers it
     presented = request.headers.get("x-hook-secret") or ""
     if not presented:
-        presented = (request.query_params.get("secret") or "")
-    if presented == secret:
+        # MediaMTX 1.11's auth hook is a URL and cannot carry a custom header,
+        # so the query form has to keep working or ingest goes down. It is the
+        # weaker form — the value lands in proxy/access logs — so the header is
+        # preferred, and app.log_redaction keeps the parameter out of the log
+        # line either way. Move the deployments to the header, then delete this.
+        presented = request.query_params.get("secret") or ""
+    # Constant-time: `==` returns on the first differing byte, which leaks the
+    # secret's prefix to an attacker who can time the hook.
+    if presented and hmac.compare_digest(presented, secret):
         return
     # Wrong/missing secret: tightly rate-limit INSTEAD of failing instantly on
     # the first bad attempt. MediaMTX retries its auth hook aggressively on
