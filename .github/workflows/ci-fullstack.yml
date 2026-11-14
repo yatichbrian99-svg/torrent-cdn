@@ -55,8 +55,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       # Note: compose interpolates the whole file, so JWT_SECRET must be set here
       # too even though the backend service isn't started in this step.
       - name: Start infrastructure (Postgres, Redis, MinIO)
@@ -149,8 +148,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Build backend image
         run: docker build -t tcdn-backend:ci backend
 
@@ -193,8 +191,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Start infrastructure (Postgres, Redis)
         env:
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
@@ -227,7 +224,7 @@ jobs:
           docker compose exec -T redis redis-cli ping
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
           cache: pip

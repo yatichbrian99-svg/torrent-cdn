@@ -72,7 +72,7 @@ jobs:
       backend: ${{ steps.diff.outputs.backend }}
     steps:
       - name: Checkout (full history for an accurate diff base)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           fetch-depth: 0
 
@@ -125,7 +125,7 @@ jobs:
 
     steps:
       - name: Checkout (full history for an accurate diff base)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           fetch-depth: 0
 
@@ -166,10 +166,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7
         with:
           node-version: "20"
           cache: npm
@@ -202,7 +201,7 @@ jobs:
       # Keyed on the lockfile + frontend sources; restore-keys reuse the
       # previous cache when only some inputs changed.
       - name: Cache Next.js build cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: frontend/.next/cache
           key: ${{ runner.os }}-nextjs-${{ hashFiles('frontend/package-lock.json') }}-${{ hashFiles('frontend/**/*.ts', 'frontend/**/*.tsx', 'frontend/**/*.css', 'frontend/next.config.js', 'frontend/tailwind.config.*', 'frontend/postcss.config.*') }}
@@ -254,7 +253,7 @@ jobs:
       R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL || 'https://pub-db587f977d274a458f30d14fa2ddfb9e.r2.dev' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Check the storage bucket is public
         run: bash backend/scripts/check_storage_public.sh
 
@@ -303,7 +302,7 @@ jobs:
       E2E_ADMIN_TOKEN: ${{ secrets.E2E_ADMIN_TOKEN }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Run the API-key flow probe against production
         run: bash backend/scripts/api_key_audit_prod.sh
 
@@ -332,7 +331,7 @@ jobs:
       E2E_ADMIN_TOKEN: ${{ secrets.E2E_ADMIN_TOKEN }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Run the content-dedup + refcount probe against production
         run: bash backend/scripts/dedup_audit_prod.sh
 
@@ -363,7 +362,7 @@ jobs:
       E2E_ADMIN_TOKEN: ${{ secrets.E2E_ADMIN_TOKEN }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Run the import-by-URL + cross-path dedup probe against production
         run: bash backend/scripts/import_audit_prod.sh
 
@@ -394,7 +393,7 @@ jobs:
       E2E_ADMIN_TOKEN: ${{ secrets.E2E_ADMIN_TOKEN }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Run the upload (presign) flow probe against production
         run: bash backend/scripts/upload_audit_prod.sh
 
@@ -417,10 +416,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
           cache: "pip"
@@ -473,7 +471,7 @@ jobs:
       # default shallow (fetch-depth: 1) checkout whenever a push contains
       # more than one commit (seen on the dashboard + chore(ops) runs).
       - name: Checkout (full history for gitleaks range resolution)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           fetch-depth: 0
 
@@ -485,7 +483,7 @@ jobs:
       # pull_request runs have a PR to comment on — push/schedule/dispatch runs
       # simply have no PR context and skip commenting.
       - name: Gitleaks — scan for hardcoded secrets
-        uses: gitleaks/gitleaks-action@v3
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e  # v3
         with:
           # Keeps the default rules on and allowlists only placeholder VALUES:
           # the published test vectors, doc examples, and the template's
@@ -510,12 +508,12 @@ jobs:
       - name: Upload SARIF to Code Scanning
         if: always()
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@5895b2c9be147bc7f1c75ce72c5cb577febb1907  # v4
         with:
           sarif_file: results.sarif
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
           cache: "pip"
@@ -574,10 +572,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
 
@@ -643,7 +640,7 @@ jobs:
       - name: Upload SARIF to Code Scanning
         if: always()
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@5895b2c9be147bc7f1c75ce72c5cb577febb1907  # v4
         with:
           sarif_file: backend/semgrep.upload.sarif
 
@@ -670,10 +667,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
           cache: "pip"
@@ -696,7 +692,7 @@ jobs:
 
       - name: Upload the fuzz report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: fuzz-ai
           path: backend/fuzz-ai.json
