@@ -794,30 +794,50 @@ async def _insert_upload_record(
     and fire 50/80/95% usage-alert notifications. Returns the UploadResponse."""
     try:
         async with pool.acquire() as conn:
-            await conn.fetchrow(
-                """INSERT INTO uploads (id, user_id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, idempotency_key, content_hash)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                   RETURNING id""",
-                uuid.UUID(file_id),
-                user_id,
-                safe_filename,
-                minio_http_url,
-                magnet_link,
-                round(file_size_mb, 2),
-                thumbnail_url,
-                idempotency_key or None,
-                content_hash,
-            )
+            async with conn.transaction():
+                await conn.fetchrow(
+                    """INSERT INTO uploads (id, user_id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, idempotency_key, content_hash)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                       RETURNING id""",
+                    uuid.UUID(file_id),
+                    user_id,
+                    safe_filename,
+                    minio_http_url,
+                    magnet_link,
+                    round(file_size_mb, 2),
+                    thumbnail_url,
+                    idempotency_key or None,
+                    content_hash,
+                )
 
-            await conn.execute(
-                """INSERT INTO usage_records (user_id, month, total_gb_used)
-                   VALUES ($1, $2, $3)
-                   ON CONFLICT (user_id, month)
-                   DO UPDATE SET total_gb_used = usage_records.total_gb_used + $3""",
-                user_id,
-                month,
-                round(file_size_mb / 1024, 4),
-            )
+                # The plan check and the usage increment are ONE statement.
+                # Reading the total and then incrementing it let two concurrent
+                # finalizes both pass the earlier check and both be accounted,
+                # blowing through the monthly cap. The WHERE on the upsert makes
+                # the limit authoritative: no row back means the increment was
+                # refused, and the transaction rolls the upload row back.
+                incremented = await conn.fetchval(
+                    """INSERT INTO usage_records (user_id, month, total_gb_used)
+                       VALUES ($1, $2, $3)
+                       ON CONFLICT (user_id, month)
+                       DO UPDATE SET total_gb_used = usage_records.total_gb_used
+                                                    + EXCLUDED.total_gb_used
+                       WHERE usage_records.total_gb_used
+                             + EXCLUDED.total_gb_used <= $4
+                       RETURNING total_gb_used""",
+                    user_id,
+                    month,
+                    round(file_size_mb / 1024, 4),
+                    limit_gb,
+                )
+                if incremented is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                        detail=(
+                            f"Usage limit exceeded ({limit_gb}GB/month). "
+                            "Please upgrade your plan."
+                        ),
+                    )
     except UniqueViolationError:
         # A concurrent request with the same key won the insert race — return
         # its completed upload instead of failing (the partial unique index on
