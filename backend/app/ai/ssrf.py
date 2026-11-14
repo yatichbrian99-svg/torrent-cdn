@@ -94,7 +94,46 @@ class PinnedTarget:
     ip: str
 
 
-def _address_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+#: IPv6 forms that carry an IPv4 address inside them. An attacker registers
+#: ``2002:7f00:0001::`` and the OS connects to 127.0.0.1, so the check has to
+#: judge the embedded IPv4, not just the outer IPv6.
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_SIX_TO_FOUR = ipaddress.ip_network("2002::/16")
+_TEREDO = ipaddress.ip_network("2001::/32")
+
+
+def _embedded_ipv4s(
+    ip: ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address]:
+    """Every IPv4 address this IPv6 value can stand for."""
+    found: list[ipaddress.IPv4Address] = []
+    if ip.ipv4_mapped is not None:
+        found.append(ip.ipv4_mapped)
+    if ip.sixtofour is not None:  # 2002::/16 -> 2002:AABB:CCDD::/48
+        found.append(ip.sixtofour)
+    if ip.teredo is not None:
+        # (server, client); the server's IPv4 is the one that gets contacted.
+        found.extend(ip.teredo)
+    if ip in _NAT64:  # 64:ff9b::/96 -> last 32 bits
+        found.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    # Explicit covers for the three prefixes above, in case a Python version
+    # does not populate the convenience properties.
+    raw = int(ip)
+    if ip in _SIX_TO_FOUR:
+        found.append(ipaddress.IPv4Address((raw >> 80) & 0xFFFFFFFF))
+    if ip in _NAT64:
+        found.append(ipaddress.IPv4Address(raw & 0xFFFFFFFF))
+    if ip in _TEREDO:
+        found.append(ipaddress.IPv4Address((~raw) & 0xFFFFFFFF))
+    return found
+
+
+def address_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True only for an address the platform may connect to.
+
+    Shared by the AI outbound fetch and the CDN's import-by-URL guard, so both
+    ask the same question and cannot drift apart.
+    """
     if str(ip) in CLOUD_METADATA_ADDRESSES:
         return False
     if (
@@ -106,12 +145,19 @@ def _address_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         or ip.is_unspecified
     ):
         return False
-    # IPv4-mapped IPv6 must be judged by its embedded IPv4 address.
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return _address_allowed(ip.ipv4_mapped)
+    # IPv4-mapped IPv6, NAT64, 6to4 and Teredo must be judged by the IPv4
+    # address they embed.
+    if isinstance(ip, ipaddress.IPv6Address):
+        for embedded in _embedded_ipv4s(ip):
+            if not address_allowed(embedded):
+                return False
     # The explicit list: private/link-local/metadata/CGNAT/reserved ranges, so a
     # Python version that reports one of them more loosely still blocks it.
     return not any(ip in network for network in BLOCKED_NETWORKS)
+
+
+#: Backwards-compatible private alias (existing callers/tests).
+_address_allowed = address_allowed
 
 
 def validate_url(url: str, *, allowed_hosts: tuple[str, ...]) -> PinnedTarget:
@@ -153,7 +199,7 @@ def validate_url(url: str, *, allowed_hosts: tuple[str, ...]) -> PinnedTarget:
             raise ValidationError(
                 "origin resolved to an invalid address", code="ssrf_blocked"
             ) from exc
-        if not _address_allowed(ip):
+        if not address_allowed(ip):
             raise ValidationError(
                 "origin resolves to a non-public address", code="ssrf_blocked"
             )
