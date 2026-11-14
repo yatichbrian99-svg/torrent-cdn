@@ -19,6 +19,9 @@ KEYS = ("PAYSTACK_SECRET_KEY", "TCDN_AI_PAYSTACK_SECRET_KEY")
 def _fresh_settings(monkeypatch, **env: str):
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("JWT_SECRET", GOOD_JWT)
+    # These tests are about the money guard; APP_URL is set so the unrelated
+    # production APP_URL gate (refuses to boot on localhost) stays quiet.
+    monkeypatch.setenv("APP_URL", "https://torrentcdn-staging-ai.onrender.com")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 

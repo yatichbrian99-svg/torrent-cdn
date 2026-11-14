@@ -511,10 +511,13 @@ class TestFailClosedConfig:
         assert settings.jwt_reset_secret == "custom-reset-secret"
         get_settings.cache_clear()
 
-    def test_prod_admin_setup_without_token_logs_error(self, monkeypatch, caplog):
-        """Production with ADMIN_SETUP_ENABLED=true but no ADMIN_SETUP_TOKEN must
-        fail loudly at startup (an open admin-promotion door)."""
-        import logging
+    def test_prod_admin_setup_without_token_refuses_to_boot(self, monkeypatch):
+        """ADMIN_SETUP_ENABLED=true with no token must REFUSE STARTUP, not log.
+
+        An error line scrolls past in a deploy log while the process keeps
+        serving an open admin-promotion door.
+        """
+        import pytest
 
         get_settings = self._fresh_settings(monkeypatch, jwt_secret=self.GOOD_SECRET)
         monkeypatch.setenv("APP_ENV", "production")
@@ -522,9 +525,9 @@ class TestFailClosedConfig:
         monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
         monkeypatch.setenv("ADMIN_SETUP_ENABLED", "true")
         monkeypatch.delenv("ADMIN_SETUP_TOKEN", raising=False)
-        with caplog.at_level(logging.ERROR, logger="app.config"):
+        with pytest.raises(ValueError) as exc:
             get_settings()
-        assert any("ADMIN_SETUP_ENABLED=true without ADMIN_SETUP_TOKEN" in r.message for r in caplog.records)
+        assert "ADMIN_SETUP_ENABLED=true without ADMIN_SETUP_TOKEN" in str(exc.value)
         get_settings.cache_clear()
 
     def test_prod_admin_setup_with_token_no_error(self, monkeypatch, caplog):
@@ -625,15 +628,17 @@ class TestProductionAppUrlGuard:
         assert settings.app_url == "https://www.torrentcdn.store/"
         get_settings.cache_clear()
 
-    def test_localhost_flagged_but_not_guessed(self, monkeypatch, caplog):
-        """localhost in production logs an error and is NOT auto-rewritten (can't guess the domain)."""
-        import logging
+    def test_localhost_refuses_to_boot(self, monkeypatch):
+        """localhost APP_URL in production refuses startup, and is not guessed."""
+        import pytest
 
         get_settings = self._fresh_prod_settings(monkeypatch, "http://localhost:3000")
-        with caplog.at_level(logging.ERROR, logger="app.config"):
-            settings = get_settings()
-        assert settings.app_url == "http://localhost:3000"
-        assert any("APP_URL points at localhost" in r.message for r in caplog.records)
+        with pytest.raises(ValueError) as exc:
+            get_settings()
+        message = str(exc.value)
+        assert "APP_URL points at localhost" in message
+        # Never invents a domain: the operator has to say which one is real.
+        assert "torrentcdn.store" not in message
         get_settings.cache_clear()
 
     def test_canonical_domain_untouched(self, monkeypatch):
@@ -650,26 +655,24 @@ class TestProductionAppUrlGuard:
         assert settings.app_url == "https://www.torrentcdn.store"
         get_settings.cache_clear()
 
-    def test_scheme_less_app_url_flagged(self, monkeypatch, caplog):
-        """APP_URL without a scheme/hostname logs an error (fail loudly, don't guess)."""
-        import logging
+    def test_scheme_less_app_url_refuses_to_boot(self, monkeypatch):
+        """APP_URL without a scheme/hostname refuses startup (don't guess)."""
+        import pytest
 
         get_settings = self._fresh_prod_settings(monkeypatch, "torrentcdn.store")
-        with caplog.at_level(logging.ERROR, logger="app.config"):
-            settings = get_settings()
-        assert settings.app_url == "torrentcdn.store"
-        assert any("no usable scheme/hostname" in r.message for r in caplog.records)
+        with pytest.raises(ValueError) as exc:
+            get_settings()
+        assert "no usable scheme/hostname" in str(exc.value)
         get_settings.cache_clear()
 
-    def test_scheme_without_host_flagged(self, monkeypatch, caplog):
-        """A bare scheme like 'http://' (no hostname) fails loudly instead of a silent 'https://' rewrite."""
-        import logging
+    def test_scheme_without_host_refuses_to_boot(self, monkeypatch):
+        """A bare scheme like 'http://' refuses startup instead of being rewritten."""
+        import pytest
 
         get_settings = self._fresh_prod_settings(monkeypatch, "http://")
-        with caplog.at_level(logging.ERROR, logger="app.config"):
-            settings = get_settings()
-        assert settings.app_url == "http://"
-        assert any("no usable scheme/hostname" in r.message for r in caplog.records)
+        with pytest.raises(ValueError) as exc:
+            get_settings()
+        assert "no usable scheme/hostname" in str(exc.value)
         get_settings.cache_clear()
 
     def test_verification_required_defaults_on_in_production(self, monkeypatch):

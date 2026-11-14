@@ -328,15 +328,19 @@ def get_settings() -> Settings:
                 "(spoofable by direct connections to this backend). Set it to your "
                 "proxy's CIDRs to make per-IP rate limits forgery-resistant."
             )
+        # Settings that make a production deploy unsafe on their own. These
+        # REFUSE TO BOOT rather than logging an error: an error line scrolls past
+        # in a deploy log, while the process serving the open door keeps
+        # running. A refused deploy is noticed within seconds.
+        unsafe: list[str] = []
+
         # Admin bootstrap without a token is an open admin-promotion door: any
         # authenticated user can promote themselves (or anyone) while the flag
-        # is up. Fail loudly at startup so an operator who forgot to set
-        # ADMIN_SETUP_TOKEN (or forgot to disable the flag) sees it before an
-        # attacker does.
+        # is up.
         if settings.admin_setup_enabled and not settings.admin_setup_token:
-            logger.error(
-                "ADMIN_SETUP_ENABLED=true without ADMIN_SETUP_TOKEN — POST /auth/setup is "
-                "open to ANY authenticated user. Set ADMIN_SETUP_TOKEN, or better: "
+            unsafe.append(
+                "ADMIN_SETUP_ENABLED=true without ADMIN_SETUP_TOKEN — POST /auth/setup "
+                "would be open to ANY authenticated user. Set ADMIN_SETUP_TOKEN, or "
                 "disable ADMIN_SETUP_ENABLED now that the first admin exists."
             )
 
@@ -349,10 +353,10 @@ def get_settings() -> Settings:
         app_host = (parsed.hostname or "").lower()
         app_scheme = parsed.scheme.lower()  # urllib.parse already lowercases, kept for clarity
         if app_host in ("localhost", "127.0.0.1"):
-            logger.error(
-                "APP_URL points at localhost (%s) in production — email verification/reset "
-                "links will point at localhost. Set APP_URL to your real frontend domain.",
-                settings.app_url,
+            unsafe.append(
+                f"APP_URL points at localhost ({settings.app_url}) in production — email "
+                "verification/reset links would point at localhost. Set APP_URL to your "
+                "real frontend domain."
             )
         elif app_host in ("torrentcdn.com", "www.torrentcdn.com"):
             # The apex torrentcdn.com no longer resolves (confirmed dead DNS).
@@ -367,12 +371,11 @@ def get_settings() -> Settings:
             settings.app_url = "https://www.torrentcdn.store"
         elif not app_scheme or not app_host:
             # No scheme or no hostname (e.g. empty, "torrentcdn.store", "http://") —
-            # links built from it are unresolvable. Fail loudly, never ship silently.
-            logger.error(
-                "APP_URL (%r) has no usable scheme/hostname in production — email "
-                "verification/reset links will be broken. Set APP_URL to your real "
-                "frontend domain, e.g. https://www.torrentcdn.store.",
-                settings.app_url,
+            # links built from it are unresolvable.
+            unsafe.append(
+                f"APP_URL ({settings.app_url!r}) has no usable scheme/hostname in "
+                "production — email verification/reset links would be broken. Set "
+                "APP_URL to your real frontend domain, e.g. https://www.torrentcdn.store."
             )
         elif app_scheme == "http":
             # Plain http:// in production: HSTS makes browsers block http links,
@@ -397,6 +400,16 @@ def get_settings() -> Settings:
         # walks through /auth/mfa/setup + /auth/mfa/confirm before getting a token.
         if not os.environ.get("MFA_REQUIRED"):
             settings.mfa_required = True
+
+        # Refuse to boot. Deploying with one of these is a live misconfiguration,
+        # not a preference: a startup error is seen and retried, while a running
+        # process with an open /auth/setup or a localhost APP_URL silently does
+        # the wrong thing for as long as it stays up.
+        if unsafe:
+            raise ValueError(
+                "refusing to start with an unsafe production configuration:\n  - "
+                + "\n  - ".join(unsafe)
+            )
     return settings
 
 
