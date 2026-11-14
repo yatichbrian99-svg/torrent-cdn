@@ -115,22 +115,31 @@ class TestPaystackProvider:
         with pytest.raises(AuthenticationError):
             provider.verify_webhook(b"{}", "0" * 128)
 
-    def test_non_usd_currency_refused(self):
+    def test_non_usd_currency_is_parsed_but_worth_nothing_on_its_own(self):
+        """The provider parses the charge; the checkout row decides its value.
+
+        Refusing KES inside the parser is what made a paid KES purchase credit
+        nothing. Rejection now happens in the service, against the stored
+        expectation (see test_ai_checkout_currency.py).
+        """
         provider = PaystackPaymentProvider("sk_test_key")
         body = json.dumps(
             {
                 "event": "charge.success",
                 "data": {
                     "reference": "r",
-                    "amount": 100,
+                    "amount": 13_000,
                     "currency": "KES",
                     "metadata": {"account_id": "a"},
                 },
             }
         ).encode()
         signature = hmac.new(b"sk_test_key", body, hashlib.sha512).hexdigest()
-        with pytest.raises(ValidationError):
-            provider.verify_webhook(body, signature)
+        event = provider.verify_webhook(body, signature)
+        assert event.currency == "KES"
+        assert event.amount_minor == 13_000
+        # Not a USD amount, so it is never treated as one.
+        assert event.amount_micro == 0
 
     def test_non_payment_event_refused(self):
         provider = PaystackPaymentProvider("sk_test_key")

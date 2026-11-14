@@ -53,6 +53,11 @@ router = APIRouter(prefix="/api/ai/v1/console", tags=["tcdn-ai-console"])
 
 PAYSTACK_API_BASE = "https://api.paystack.co"
 
+#: The currency packs are priced and charged in. It is part of the stored
+#: checkout expectation, so the webhook rejects a charge in any other currency
+#: instead of silently crediting nothing.
+CHECKOUT_CURRENCY = "KES"
+
 #: Ledger idempotency prefixes the payment webhook writes. Status polling reads
 #: the same keys, so "paid" means the ledger has the entry — not that a browser
 #: returned from a checkout page.
@@ -419,6 +424,18 @@ async def start_checkout(
         "pack_id": pack["id"],
         "credit_micro": pack["credit_micro"],
     }
+    # Write the expectation BEFORE asking for money. The webhook trusts this row,
+    # not its own payload: pack credit_micro is the price, and the amount,
+    # currency and account here are what the charge must match. A crash between
+    # this and the provider call leaves a pending row, which expires uncredited.
+    await coordinator.store.save_checkout(
+        reference=reference,
+        account_id=account,
+        pack_id=pack["id"],
+        credit_micro=pack["credit_micro"],
+        currency=CHECKOUT_CURRENCY,
+        amount_minor=pack["kes_minor"],
+    )
     try:
         async with httpx.AsyncClient(
             base_url=PAYSTACK_API_BASE,
@@ -430,7 +447,7 @@ async def start_checkout(
                 json={
                     "email": await _account_email(account),
                     "amount": pack["kes_minor"],
-                    "currency": "KES",
+                    "currency": CHECKOUT_CURRENCY,
                     "reference": reference,
                     "callback_url": f"{callback}?pending={reference}",
                     "metadata": metadata,

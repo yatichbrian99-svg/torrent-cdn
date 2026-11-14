@@ -307,6 +307,27 @@ CREATE TABLE IF NOT EXISTS ai_audit_log (
     detail JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
+
+-- Checkout intents. A row is written BEFORE the provider is asked to take
+-- money, and it is the only thing that decides what a later charge is worth:
+-- the pack's credit_micro and the exact amount/currency/account the charge was
+-- initialised for. Crediting from the webhook's own amount is what allowed a
+-- currency mismatch to credit nothing (KES initialised, USD required) or, if
+-- relabelled, 130x too much. amount_minor is the provider's smallest unit.
+CREATE TABLE IF NOT EXISTS ai_checkouts (
+    reference VARCHAR(96) PRIMARY KEY,
+    account_id UUID NOT NULL,
+    pack_id VARCHAR(32) NOT NULL,
+    credit_micro BIGINT NOT NULL,
+    currency CHAR(3) NOT NULL,
+    amount_minor BIGINT NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    credited_micro BIGINT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    credited_at TIMESTAMP WITH TIME ZONE
+);
+CREATE INDEX IF NOT EXISTS ai_checkouts_account_idx
+    ON ai_checkouts (account_id, created_at DESC);
 """
 
 
@@ -606,6 +627,29 @@ class Store(Protocol):
         """
         ...
 
+    async def save_checkout(
+        self,
+        *,
+        reference: str,
+        account_id: str,
+        pack_id: str,
+        credit_micro: int,
+        currency: str,
+        amount_minor: int,
+    ) -> None:
+        """Record the expectation for a reference before money is requested."""
+        ...
+
+    async def get_checkout(self, reference: str) -> dict[str, Any] | None:
+        """The stored expectation for a reference, or None if we never minted it."""
+        ...
+
+    async def mark_checkout_credited(
+        self, reference: str, *, credited_micro: int
+    ) -> bool:
+        """Flip a pending checkout to credited; False if it was not pending."""
+        ...
+
     async def post_ledger(
         self,
         *,
@@ -715,6 +759,7 @@ class MemoryStore:
         self.transfers: list[dict] = []
         self.payouts: list[dict] = []
         self.controls: dict[str, dict[str, Any]] = {}
+        self.checkouts: dict[str, dict[str, Any]] = {}
         self.audit_log: list[dict] = []
         self.attestations: list[dict] = []
         self.price_locks: dict[str, int] = {}
@@ -1016,6 +1061,34 @@ class MemoryStore:
             if entry.idempotency_key == idempotency_key:
                 return int(entry.amount_micro)
         return None
+
+    async def save_checkout(self, *, reference: str, account_id: str, pack_id: str,
+                            credit_micro: int, currency: str,
+                            amount_minor: int) -> None:
+        self.checkouts[reference] = {
+            "reference": reference,
+            "account_id": account_id,
+            "pack_id": pack_id,
+            "credit_micro": int(credit_micro),
+            "currency": currency.upper(),
+            "amount_minor": int(amount_minor),
+            "status": "pending",
+            "credited_micro": None,
+        }
+
+    async def get_checkout(self, reference: str) -> dict[str, Any] | None:
+        row = self.checkouts.get(reference)
+        return dict(row) if row else None
+
+    async def mark_checkout_credited(
+        self, reference: str, *, credited_micro: int
+    ) -> bool:
+        row = self.checkouts.get(reference)
+        if row is None or row["status"] != "pending":
+            return False
+        row["status"] = "credited"
+        row["credited_micro"] = int(credited_micro)
+        return True
 
     async def held_micro(self, account_id: str) -> int:
         return self.ledger.held(account_credits(account_id))
@@ -2038,6 +2111,56 @@ class PostgresStore:
                 idempotency_key,
             )
         return int(value) if value is not None else None
+
+    async def save_checkout(self, *, reference: str, account_id: str, pack_id: str,
+                            credit_micro: int, currency: str,
+                            amount_minor: int) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO ai_checkouts (reference, account_id, pack_id, "
+                "credit_micro, currency, amount_minor) "
+                "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (reference) DO NOTHING",
+                reference,
+                uuid.UUID(account_id),
+                pack_id,
+                int(credit_micro),
+                currency.upper(),
+                int(amount_minor),
+            )
+
+    async def get_checkout(self, reference: str) -> dict[str, Any] | None:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT reference, account_id, pack_id, credit_micro, currency, "
+                "amount_minor, status, credited_micro FROM ai_checkouts "
+                "WHERE reference = $1",
+                reference,
+            )
+        if row is None:
+            return None
+        data = dict(row)
+        data["account_id"] = str(data["account_id"])
+        data["credit_micro"] = int(data["credit_micro"])
+        data["amount_minor"] = int(data["amount_minor"])
+        data["currency"] = str(data["currency"]).upper().strip()
+        data["credited_micro"] = (
+            int(data["credited_micro"])
+            if data["credited_micro"] is not None
+            else None
+        )
+        return data
+
+    async def mark_checkout_credited(
+        self, reference: str, *, credited_micro: int
+    ) -> bool:
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE ai_checkouts SET status = 'credited', credited_micro = $2, "
+                "credited_at = NOW() WHERE reference = $1 AND status = 'pending'",
+                reference,
+                int(credited_micro),
+            )
+        return result.endswith("1")
 
     async def held_micro(self, account_id: str) -> int:
         async with self.pool.acquire() as conn:

@@ -53,7 +53,58 @@ def _paystack_signature(body: bytes) -> str:
     return hmac.new(SECRET.encode(), body, hashlib.sha512).hexdigest()
 
 
+class _StubPaystack(PaystackPaymentProvider):
+    """Paystack signature checking with the verification call stubbed.
+
+    ``GET /transaction/verify`` is the second source of truth for a charge, so
+    it is not optional in production — but a unit test cannot call it. The map
+    is populated by ``_seed`` alongside the checkout row, which keeps the test
+    honest: a reference with no expectation verifies as ``None`` and is refused.
+    """
+
+    def __init__(self, secret_key: str, expectations: dict[tuple[int, str]]) -> None:
+        super().__init__(secret_key)
+        self._expectations = expectations
+
+    async def verify_transaction(self, reference: str) -> dict | None:
+        expected = self._expectations.get(reference)
+        if expected is None:
+            return None
+        amount, currency = expected
+        return {
+            "status": "success",
+            "amount": amount,
+            "currency": currency,
+            "reference": reference,
+        }
+
+
+async def _seed(
+    env,
+    reference: str,
+    *,
+    account: str = ALLOWED,
+    amount_minor: int = 5,
+    currency: str = "USD",
+    credit_micro: int | None = None,
+) -> None:
+    """Write the checkout expectation the webhook is now required to match."""
+    await env.store.save_checkout(
+        reference=reference,
+        account_id=account,
+        pack_id="test-pack",
+        credit_micro=(
+            amount_minor * 1_000_000 if credit_micro is None else credit_micro
+        ),
+        currency=currency,
+        amount_minor=amount_minor,
+    )
+    env.expectations[reference] = (amount_minor, currency)
+
+
 async def _harness(**overrides):
+    stray = overrides.pop("expectations", None)
+    expectations: dict[tuple[int, str]] = stray if stray is not None else {}
     settings = AISettings(
         environment="development",
         api_key_pepper="unit-test-pepper-not-a-real-secret",
@@ -68,9 +119,14 @@ async def _harness(**overrides):
         store=store,
         keyring=KeyRing.generate("payments-live-test"),
         settings=settings,
-        payment_provider=PaystackPaymentProvider(SECRET),
+        payment_provider=_StubPaystack(SECRET, expectations),
     )
-    return SimpleNamespace(settings=settings, store=store, coordinator=coordinator)
+    return SimpleNamespace(
+        settings=settings,
+        store=store,
+        coordinator=coordinator,
+        expectations=expectations,
+    )
 
 
 class TestFlagOff:
@@ -125,6 +181,7 @@ class TestAllowlist:
     @pytest.mark.asyncio
     async def test_allowlisted_account_is_credited(self):
         env = await _harness(payments_live=True, payments_live_allowlist=ALLOWED)
+        await _seed(env, "ps-ref-1", amount_minor=5)
         body = _paystack_body(ALLOWED, amount_minor=5)
         result = await env.coordinator.handle_payment_webhook(
             body, _paystack_signature(body)
@@ -177,6 +234,8 @@ class TestCaps:
             payments_live_max_purchase_micro=5_000_000,
             payments_live_daily_cap_micro=8_000_000,
         )
+        await _seed(env, "ps-1")
+        await _seed(env, "ps-2")
         first = _paystack_body(ALLOWED, reference="ps-1")
         await env.coordinator.handle_payment_webhook(first, _paystack_signature(first))
         second = _paystack_body(ALLOWED, reference="ps-2")
@@ -194,6 +253,7 @@ class TestCaps:
             payments_live_allowlist=ALLOWED,
             payments_live_daily_cap_micro=6_000_000,
         )
+        await _seed(env, "ps-replay")
         body = _paystack_body(ALLOWED, reference="ps-replay")
         signature = _paystack_signature(body)
         await env.coordinator.handle_payment_webhook(body, signature)
@@ -208,6 +268,7 @@ class TestKillSwitch:
         await env.coordinator.set_payments_live_kill_switch(
             paused=True, reason="owner paused the live test", actor="owner"
         )
+        await _seed(env, "ps-ref-1")
         body = _paystack_body(ALLOWED)
         with pytest.raises(ConflictError) as exc:
             await env.coordinator.handle_payment_webhook(
@@ -228,6 +289,7 @@ class TestKillSwitch:
         await env.coordinator.set_payments_live_kill_switch(
             paused=False, reason="resumed", actor="owner"
         )
+        await _seed(env, "ps-ref-1")
         body = _paystack_body(ALLOWED)
         result = await env.coordinator.handle_payment_webhook(
             body, _paystack_signature(body)
@@ -240,6 +302,7 @@ class TestKillSwitch:
         await env.coordinator.set_payout_kill_switch(
             paused=True, reason="node review", actor="owner"
         )
+        await _seed(env, "ps-ref-1")
         body = _paystack_body(ALLOWED)
         result = await env.coordinator.handle_payment_webhook(
             body, _paystack_signature(body)
