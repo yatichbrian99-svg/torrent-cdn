@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
@@ -656,33 +657,141 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-# Request size limit middleware
-class MaxBodySizeMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        # Check Content-Length header (will only be present for non-chunked requests)
-        content_length = request.headers.get("content-length")
-        max_bytes = 2 * 1024 * 1024 * 1024  # 2GB
-        if content_length:
-            try:
-                if int(content_length) > max_bytes:
-                    return JSONResponse(
-                        {"detail": "Request too large"}, status_code=413
-                    )
-            except (ValueError, TypeError):
-                pass  # Invalid content-length header — let other checks handle it
+# ── Request size limits ─────────────────────────────────────────────────────
+#
+# The old middleware only looked at Content-Length, with a single 2GB ceiling.
+# A chunked request has no Content-Length at all, and any client can declare 5
+# then send 5GB — so the limit was advisory in both directions. This counts the
+# bytes as they arrive and rejects at the cap, before a route can buffer them.
+MB = 1024 * 1024
 
-        # For chunked transfer encoding, we can't know size upfront,
-        # but the upload route has its own file size check via seek(0, 2)
-        # which reads the full file before processing
-        return await call_next(request)
+#: (path pattern, method pattern or None, cap). First match wins; the default
+#: applies to everything else. JSON routes get a generous 1 MiB, which is far
+#: more than any of them accept; the media paths get their own ceilings.
+_BODY_LIMITS = (
+    # A direct multipart upload: the product's whole point. Matches the old 2GB
+    # ceiling, now actually enforced while streaming.
+    (re.compile(r"^/upload/?$"), "POST", 2048 * MB),
+    # One chunk of a chunked upload (the route also caps its own chunk size).
+    (re.compile(r"^/upload/chunk/"), "POST", 8 * MB),
+    # Signed provider webhooks: small JSON, and a large body is an attack.
+    (re.compile(r"^/billing/webhook$"), "POST", MB),
+    (re.compile(r"^/api/ai/v1/billing/webhook$"), "POST", MB),
+)
+_DEFAULT_BODY_LIMIT = MB
+
+
+class _BodyTooLarge(Exception):
+    """Raised from the counting receive() to unwind the app cleanly."""
+
+
+def _is_body_too_large(exc: BaseException) -> bool:
+    """True if this exception is (or wraps) our size breach.
+
+    Starlette's BaseHTTPMiddleware runs the inner app in a task group and
+    re-raises whatever escapes as an ``ExceptionGroup``, so by the time the
+    unwind reaches this (outermost) middleware the original exception is one
+    level down.
+    """
+    if isinstance(exc, _BodyTooLarge):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_is_body_too_large(inner) for inner in exc.exceptions)
+    return False
+
+
+def _body_limit_for(path: str, method: str) -> int:
+    for pattern, expected_method, limit in _BODY_LIMITS:
+        if pattern.search(path) and expected_method in (None, method):
+            return limit
+    return _DEFAULT_BODY_LIMIT
+
+
+class MaxBodySizeMiddleware:
+    """Pure-ASGI body cap that counts what actually arrives.
+
+    Deliberately not BaseHTTPMiddleware: that buffers the request to build a
+    ``Request``, which is the allocation this middleware exists to prevent.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        limit = _body_limit_for(
+            scope.get("path", ""), scope.get("method", "").upper()
+        )
+        state = {"received": 0, "started": False, "rejected": False}
+
+        async def send_wrapper(message):
+            if state["rejected"]:
+                # Our 413 is already on the wire; the app's own error response
+                # (FastAPI turns the receive failure into a 400) is discarded.
+                return
+            if message["type"] == "http.response.start":
+                state["started"] = True
+            await send(message)
+
+        async def counting_receive():
+            message = await receive()
+            if message["type"] == "http.request":
+                state["received"] += len(message.get("body", b""))
+                if state["received"] > limit:
+                    # Answer here rather than relying on the exception: several
+                    # request-body readers (FastAPI's included) catch anything
+                    # raised out of receive and turn it into a generic 400.
+                    state["rejected"] = True
+                    await self._reject(scope, receive, send)
+                    raise _BodyTooLarge
+            return message
+
+        try:
+            await self.app(scope, counting_receive, send_wrapper)
+        except BaseException as exc:
+            if not _is_body_too_large(exc):
+                raise
+            if state["rejected"]:
+                return
+            if state["started"]:
+                # A response was already streaming; the only safe move is to stop.
+                return
+            await self._reject(scope, receive, send)
+
+    @staticmethod
+    async def _reject(scope, receive, send) -> None:
+        """413 with the static security headers.
+
+        This middleware is outermost (see add_middleware order below), so the
+        CSP middleware never sees this response and cannot decorate it. The
+        headers below are the subset that does not depend on a per-request
+        nonce — a JSON error body has no scripts to whitelist.
+        """
+        response = JSONResponse({"detail": "Request too large"}, status_code=413)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        await response(scope, receive, send)
 
 
 # CSPMiddleware must be OUTERMOST (added last in Starlette's prepend-order)
 # so 429 rate-limit and 413 body-size rejections — which short-circuit BELOW
 # it — still carry the full security-header set (CSP, no-store, X-XSS, …).
+# Order matters (Starlette prepends, so the last added is outermost):
+#   MaxBodySize → RateLimit → CSP → app
+# MaxBodySize is outermost because it is the only pure-ASGI middleware here; a
+# BaseHTTPMiddleware above it runs the app in a task group, which re-wraps the
+# "too large" unwind into an ExceptionGroup and loses the clean 413. CSP used to
+# be outermost for the same reason the comment below gives — this middleware
+# attaches the static security headers to its own 413 instead.
 app.add_middleware(RateLimitMiddleware)
-app.add_middleware(MaxBodySizeMiddleware)
 app.add_middleware(CSPMiddleware)
+app.add_middleware(MaxBodySizeMiddleware)
 
 
 # ── Server header ──────────────────────────────────────────────────────────
