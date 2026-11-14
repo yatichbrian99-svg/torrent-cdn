@@ -1,8 +1,8 @@
 """F-6: money-moving admin endpoints must not accept long-lived API keys.
 
 The finding: ``/api/ai/v1/admin/{refunds,api-keys,kill-switch,verification}``
-depend on ``require_admin`` → ``get_current_user_id``, which accepts a ``tcdn_``
-CDN API key. An admin's long-lived key — the credential most likely to sit in a
+depended on a ``require_admin`` → ``get_current_user_id`` chain that accepts a
+``tcdn_`` CDN API key. An admin's long-lived key — the credential most likely to sit in a
 deployment's environment, a CI variable or a script — therefore carried its
 owner's authority to mint credits, create AI keys and flip the payout kill
 switch, while the routes and the checklist documented "admin JWT".
@@ -227,3 +227,63 @@ def test_no_money_route_is_left_on_the_api_key_capable_dependency():
     missing = expected - seen
     assert not missing, f"money routes not found in the app: {missing}"
     assert seen, "no money route was inspected — the sweep found nothing"
+
+
+def test_every_admin_route_is_jwt_only():
+    """Every route on an admin surface depends on the JWT-only guard.
+
+    The earlier sweep listed the money routes by name, so a *read* route added
+    under /admin could still have been handed the permissive dependency. This
+    one walks the router table instead: any route whose path is an admin
+    surface must carry ``require_admin_jwt``, whatever its method, and no route
+    in the app may depend on the removed API-key-capable guard.
+    """
+
+    import re
+
+    from fastapi.routing import APIRoute
+
+    from app.ai import routes as ai_routes
+    from app.main import app
+
+    def _names(dependant) -> set[str]:
+        names: set[str] = set()
+        stack = [dependant]
+        while stack:
+            node = stack.pop()
+            for dependency in node.dependencies:
+                names.add(getattr(dependency.call, "__name__", ""))
+                stack.append(dependency)
+        return names
+
+    def _flatten(routes):
+        found = []
+        for route in routes:
+            if isinstance(route, APIRoute):
+                found.append(route)
+            elif getattr(route, "original_router", None) is not None:
+                found.extend(_flatten(route.original_router.routes))
+        return found
+
+    def _is_admin_surface(path: str) -> bool:
+        return bool(
+            re.match(r"^/(api/ai/v1/)?admin(/|$)", path)
+            or path.startswith("/billing/payouts")
+        )
+
+    candidates = _flatten(app.routes) + list(ai_routes.admin_router.routes)
+    checked = 0
+    for route in candidates:
+        names = _names(route.dependant)
+        # The permissive dependency no longer exists; nothing may depend on it.
+        assert "require_admin" not in names, route.path
+        if not _is_admin_surface(route.path):
+            continue
+        if not route.methods - {"HEAD", "OPTIONS"}:
+            continue
+        checked += 1
+        assert "require_admin_jwt" in names, (
+            f"admin route without the JWT-only guard: {route.methods} {route.path}"
+        )
+
+    assert checked >= 10, f"only {checked} admin routes inspected"
