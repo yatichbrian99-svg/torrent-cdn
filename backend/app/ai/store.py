@@ -1062,9 +1062,16 @@ class MemoryStore:
                 return int(entry.amount_micro)
         return None
 
-    async def save_checkout(self, *, reference: str, account_id: str, pack_id: str,
-                            credit_micro: int, currency: str,
-                            amount_minor: int) -> None:
+    async def save_checkout(
+        self,
+        *,
+        reference: str,
+        account_id: str,
+        pack_id: str,
+        credit_micro: int,
+        currency: str,
+        amount_minor: int,
+    ) -> None:
         self.checkouts[reference] = {
             "reference": reference,
             "account_id": account_id,
@@ -2112,9 +2119,16 @@ class PostgresStore:
             )
         return int(value) if value is not None else None
 
-    async def save_checkout(self, *, reference: str, account_id: str, pack_id: str,
-                            credit_micro: int, currency: str,
-                            amount_minor: int) -> None:
+    async def save_checkout(
+        self,
+        *,
+        reference: str,
+        account_id: str,
+        pack_id: str,
+        credit_micro: int,
+        currency: str,
+        amount_minor: int,
+    ) -> None:
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO ai_checkouts (reference, account_id, pack_id, "
@@ -2144,9 +2158,7 @@ class PostgresStore:
         data["amount_minor"] = int(data["amount_minor"])
         data["currency"] = str(data["currency"]).upper().strip()
         data["credited_micro"] = (
-            int(data["credited_micro"])
-            if data["credited_micro"] is not None
-            else None
+            int(data["credited_micro"]) if data["credited_micro"] is not None else None
         )
         return data
 

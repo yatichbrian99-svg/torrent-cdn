@@ -2080,10 +2080,7 @@ class Coordinator:
         now = int(self.clock())
         since = now - (now % 86_400)
         credited_today = await self.store.credited_purchases_since(since)
-        if (
-            credited_today + capped_micro
-            > self.settings.payments_live_daily_cap_micro
-        ):
+        if credited_today + capped_micro > self.settings.payments_live_daily_cap_micro:
             raise LimitExceeded(
                 "the daily live-purchase cap has been reached",
                 code="payment_daily_cap_reached",

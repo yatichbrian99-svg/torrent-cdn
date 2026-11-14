@@ -38,7 +38,7 @@ def test_every_action_is_pinned_to_a_commit_sha():
     for path in _workflow_files():
         for match in _USES.finditer(path.read_text()):
             ref = match.group("ref")
-            if ref.startswith("./") or ref.startswith("docker://"):
+            if ref.startswith(("./", "docker://")):
                 continue
             _, _, version = ref.partition("@")
             if re.fullmatch(r"[0-9a-f]{40}", version):

@@ -57,21 +57,21 @@ def _pool(conn):
 
 
 def _kwargs(**over):
-    base = dict(
-        pool=None,
-        user_id=uuid4(),
-        file_id=str(uuid4()),
-        safe_filename="v.mp4",
-        minio_http_url="https://storage.example/v.mp4",
-        magnet_link="magnet:?xt=urn:btih:" + "a" * 40,
-        file_size_mb=2048.0,
-        thumbnail_url=None,
-        idempotency_key=None,
-        month="2026-11",
-        limit_gb=100.0,
-        used_gb=99.0,
-        content_hash="b" * 64,
-    )
+    base = {
+        "pool": None,
+        "user_id": uuid4(),
+        "file_id": str(uuid4()),
+        "safe_filename": "v.mp4",
+        "minio_http_url": "https://storage.example/v.mp4",
+        "magnet_link": "magnet:?xt=urn:btih:" + "a" * 40,
+        "file_size_mb": 2048.0,
+        "thumbnail_url": None,
+        "idempotency_key": None,
+        "month": "2026-11",
+        "limit_gb": 100.0,
+        "used_gb": 99.0,
+        "content_hash": "b" * 64,
+    }
     base.update(over)
     return base
 

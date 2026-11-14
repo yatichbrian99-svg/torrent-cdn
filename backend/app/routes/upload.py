@@ -793,7 +793,7 @@ async def _insert_upload_record(
     insert races via the partial unique index on (user_id, idempotency_key),
     and fire 50/80/95% usage-alert notifications. Returns the UploadResponse."""
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn:  # noqa: SIM117 - the tx belongs to the connection
             async with conn.transaction():
                 await conn.fetchrow(
                     """INSERT INTO uploads (id, user_id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, idempotency_key, content_hash)

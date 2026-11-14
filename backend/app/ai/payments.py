@@ -60,6 +60,27 @@ class FakePaymentProvider:
         if not allow:
             raise RuntimeError("FakePaymentProvider is disabled in this environment")
         self._secret = secret.encode()
+        #: reference -> (amount_minor, currency) from the last signed webhook,
+        #: so the dev-mode checkout verification has something to confirm.
+        self._seen: dict[str, tuple[int, str]] = {}
+
+    async def verify_transaction(self, reference: str) -> dict | None:
+        """Dev only: echo back the signed webhook for this reference.
+
+        The real provider asks Paystack; here the signed webhook IS the source
+        of truth, and the service still checks the echoed amount and currency
+        against the checkout, so dev exercises the same comparison.
+        """
+        seen = self._seen.get(reference)
+        if seen is None:
+            return None
+        amount_minor, currency = seen
+        return {
+            "status": "success",
+            "reference": reference,
+            "amount": amount_minor,
+            "currency": currency,
+        }
 
     def verify_webhook(self, body: bytes, signature: str) -> PaymentEvent:
         expected = hmac.new(self._secret, body, hashlib.sha256).hexdigest()
@@ -80,6 +101,10 @@ class FakePaymentProvider:
             raise ValidationError(
                 "payment amount must be positive", code="invalid_payment_event"
             )
+        self._seen[reference] = (
+            amount_micro,
+            str(payload["data"].get("currency", "USD")),
+        )
         return PaymentEvent(
             provider=self.name,
             reference=reference,
@@ -173,9 +198,7 @@ class PaystackPaymentProvider:
         # longer rejected here and a USD-labelled KES amount cannot become a
         # 130x credit. `amount_micro` is only meaningful for USD charges and is
         # kept for the caps, which are USD-denominated.
-        amount_micro = (
-            amount_minor * MICRO_PER_USD_CENT if currency == "USD" else 0
-        )
+        amount_micro = amount_minor * MICRO_PER_USD_CENT if currency == "USD" else 0
         return PaymentEvent(
             provider=self.name,
             reference=str(reference),
