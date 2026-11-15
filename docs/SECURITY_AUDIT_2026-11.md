@@ -35,6 +35,93 @@ each finding after the fixes on this branch.
 | A-10 | `backend/app/config.py:320` | `TRUSTED_PROXIES` unset in production is a warning only: per-IP rate limits then trust the first `X-Forwarded-For` entry from any peer. | **Open** by deliberate choice — see A-09 reasoning (staging sets no proxies). Direct connections to the `onrender.com` origin can still forge the header. |
 | A-11 | `backend/app/routes/live_internal.py:395` (`/not-ready`), `:212` (auth hook) | In development (`APP_ENV` not `production`) with `MEDIAMTX_HOOK_SECRET` unset, the hooks are unauthenticated by design. | **Accepted risk, documented.** Network isolation is the control. `production` fails closed with `503`. |
 
+## Status after the 2026-11-15 pass (Fixed / Partial / Open)
+
+Every row here names the commit and the test that covers it. "Fixed" means the code
+changed **and** a test pins the behaviour; "Partial" means a real part of the finding is
+still there and is written down below; "Open" means untouched.
+
+| ID | State | Commit | Covering test / note |
+| --- | --- | --- | --- |
+| A-01 import SSRF via embedded IPv4 | Fixed | `ddf4305` | `tests/test_import_ssrf_embedded.py` |
+| A-02 unlimited concurrent imports | Fixed | `ddf4305` | `tests/test_import_ssrf_embedded.py::TestImportConcurrency` |
+| A-03 plan cap check-then-increment | Fixed | `983c711` | `tests/test_usage_limit_atomic.py` |
+| A-04 admin API key authority | Fixed | `a427120` | `tests/test_admin_jwt_only.py` |
+| A-05 non-constant-time hook secret | Fixed | `0dca920` | `tests/test_hook_secret.py::TestHookSecretComparison` |
+| A-06 hook secret in the query string | **Partial** | `0dca920`, `6b48f67` | MediaMTX 1.11's auth hook is a URL plus a fixed JSON body — checked against the upstream docs for 1.11–1.21 — so the secret cannot move into a header (the ready/notReady hooks are shell commands and already send `X-Hook-Secret`). Mitigations now: access-log redaction (`tests/test_hook_secret.py::TestAccessLogRedaction`) **and** a source gate, `MEDIAMTX_HOOK_ALLOWED_IPS`, matched against the resolved client IP (`::TestHookSourceRestriction`). Residual: the value is still in the URL on the wire, so a proxy that logs full request URIs sees it. Closing this properly means relaying the auth hook through the edge's own Caddy so it can add the header — a deployment change, not an application one. |
+| A-07 production misconfigurations logged, not refused | Fixed | `a45e5f1`, `6fed27c` | `tests/test_security.py::TestFailClosedConfig`, `::TestProductionAppUrlGuard`, `::TestAppEnvFailClosed` |
+| A-08 actions pinned by tag | Fixed | `34a4a77` | `tests/test_workflow_pinning.py` |
+| A-09 `minioadmin` default in production | **Open** | — | Still a warning. Making it a boot failure needs an explicit "storage is enabled" flag, because the staging blueprint legitimately runs without object storage. |
+| A-10 `TRUSTED_PROXIES` unset | **Closed by supersession** | `850b434` | The variable is gone: client IP now comes from a hop count (`TRUSTED_PROXY_HOPS`) and a client-supplied entry can never be selected. `tests/test_proxy_hops.py`. |
+| A-11 dev hooks unauthenticated | Accepted | — | Network isolation is the control; production returns 503 without a secret (`app/routes/live_internal.py`). |
+
+### Findings from the broader assessment (`docs/security/ASSESSMENT.md`)
+
+| ID | State | Note |
+| --- | --- | --- |
+| V-01 admin dependency accepts API keys | Fixed | `a427120` |
+| V-02 share-link quota race | Fixed | `app/routes/files.py` — one conditional `UPDATE … RETURNING` |
+| V-03 client IP from a client-supplied header | Fixed | `850b434`, `tests/test_proxy_hops.py` |
+| V-04 dependencies not pinned or hashed | **Open** | `requirements.txt` has one `==` and no hashes; `--require-hashes` is not used in the image or CI. Deliberately not attempted in this pass — see *Breaking changes* for why it needs its own change. |
+| V-05 actions by tag | Fixed | `34a4a77` |
+| V-06 hook secret handling | Partial | see A-06 |
+| V-07 backup codes are an unkeyed SHA-256 | **Open** | `app/mfa.py` |
+| V-08 `_reject_public` trusts header presence | **Open** | `app/routes/live_internal.py` refuses on the presence of `x-edge-proxy-auth`, not on its value |
+| V-09 unauthenticated analytics writes | **Open** | `app/routes/analytics.py` |
+| V-10 `/auth/setup` self-promotion | Fixed | `a45e5f1` + the preview guard in `6fed27c` |
+| V-11 verify/reset secrets derived from `JWT_SECRET` | **Open** | `app/config.py` |
+| V-12 in-process fallbacks | Open (info) | Now logged; also a TCDN-AI gap (see `docs/TCDN-AI-ROADMAP.md` gap 5) |
+| V-13 audit archives in `dist/` | **Open** | three `dist/torrentcdn-audit-*.zip` still tracked |
+| V-14 `minioadmin` default | **Open** | see A-09 |
+
+## Breaking changes
+
+Nothing in this branch is intended to be invisible. These change behaviour for an
+existing deployment or client:
+
+1. **Admin routes no longer accept a `tcdn_` API key** (`a427120`). Any script using an
+   admin-owned API key for admin work gets 401. Use a session JWT.
+2. **`APP_URL` on localhost, scheme-less, or the dead `torrentcdn.com` is refused at boot**
+   (or corrected with a warning for the dead domain). A Render service whose dashboard
+   still holds the stale value will either be corrected in-process or fail to start.
+3. **`APP_ENV` unset or unknown now means production.** A dev-shaped service that never
+   declared `APP_ENV` will start enforcing every production gate — and refuse to boot
+   without `TRUSTED_HOSTS`, a real `MEDIAMTX_HOOK_SECRET` and a non-localhost `APP_URL`.
+4. **`TRUSTED_PROXIES` is gone.** A deployment that still sets it gets no effect (unknown
+   env vars are ignored); it must set `TRUSTED_PROXY_HOPS=2` instead, or per-IP limits
+   collapse into one bucket behind Render.
+5. **`TRUSTED_HOSTS` has no default.** An empty value is a boot failure rather than
+   "accept every Host header" (and the old `*.vercel.app` wildcard default is gone).
+6. **The presigned upload URL is signed for `Content-Length`.** A client that streams a
+   body whose length differs from the size it declared at presign now gets a storage-side
+   rejection instead of a silent oversized object.
+7. **`torrentool` is pinned to `1.2.0`.** 1.3.0 changed the piece-length rule and would
+   change every generated infohash, so the pin is load-bearing, not hygiene.
+
+## Post-merge operations checklist
+
+Run after this branch reaches `main`, in this order. None of it is verifiable from the
+repository.
+
+1. **Revoke old admin `tcdn_` API keys.** They no longer work on admin routes (that is the
+   fix), but leaving the credentials alive keeps a useless secret in circulation. Render
+   dashboard → API keys, or the console's key list.
+2. **Confirm `TRUSTED_PROXY_HOPS=2` on the production service** and on staging, then run
+   the five-minute staging probe in `docs/security/ASSESSMENT.md` §O.3 step 1 to confirm the
+   observed header really has two entries.
+3. **Confirm `EDGE_PROXY_AUTH` is set to the same value on Render and Vercel.** Unset, every
+   browser request resolves to the Vercel egress hop and shares one rate-limit bucket.
+4. **Rotate the MediaMTX hook secret** using the order in `deploy/oracle/README.md`
+   (Render first, then the VM) — and set `MEDIAMTX_HOOK_ALLOWED_IPS` to the VM's public IP at
+   the same time.
+5. **Remove `ADMIN_SETUP_ENABLED` / `ADMIN_SETUP_TOKEN`** from every service now that the
+   first admin exists.
+6. **Verify each Render service has `APP_ENV`, `APP_URL`, `TRUSTED_HOSTS`, `TRUSTED_PROXY_HOPS`
+   and a generated `MEDIAMTX_HOOK_SECRET`.** Any service missing one either crash-loops or
+   runs relaxed; the blueprint declares all five for both web services.
+7. **Browser-test one presigned upload** against staging (the new `Content-Length` signature
+   has only been exercised against a mocked S3 client here).
+
 ## Files reviewed
 
 ### Line by line
