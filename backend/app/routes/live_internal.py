@@ -29,7 +29,7 @@ from ..live_state import (
     register_segment,
     set_channel_meta,
 )
-from ..security import get_client_ip
+from ..security import _edge_authenticated, get_client_ip
 from ..security_events import record as record_event
 
 logger = logging.getLogger(__name__)
@@ -118,8 +118,21 @@ def _reject_public(request: Request) -> None:
     guard, the public origin (https://torrent-cdn.onrender.com/api/internal/…)
     accepts stream-end/ingest/peers calls from anyone who can guess a slug,
     letting them wipe a live channel's ephemeral state (DoS on the live
-    swarm). 404 (not 403) so the endpoint's existence isn't confirmed.
+    swarm).    404 (not 403) so the endpoint's existence isn't confirmed.
+
+    The check is value-bound when `EDGE_PROXY_AUTH` is configured — the same
+    comparison `get_client_ip` uses — rather than "the header is present"
+    (V-08): presence is the inverse of that check, and it broke the hooks for a
+    deployment whose edge secret had rotated, because a genuinely hook-sourced
+    request never carries the header and a stale one was refused as if it were
+    the public origin. With no secret configured there is nothing to compare
+    against, so presence remains the only signal and is kept.
     """
+    secret = (get_settings().edge_proxy_auth or "").strip()
+    if secret:
+        if _edge_authenticated(request, secret):
+            raise HTTPException(status_code=404, detail="Not Found")
+        return
     if request.headers.get("x-edge-proxy-auth"):
         raise HTTPException(status_code=404, detail="Not Found")
 

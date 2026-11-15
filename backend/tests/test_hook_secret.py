@@ -23,6 +23,13 @@ from app.routes import live_internal
 SECRET = "s3cr3t-hook-value"
 
 
+def _settings_with(edge_secret: str):
+    """Stand-in for get_settings() exposing only what the guard reads."""
+    from types import SimpleNamespace
+
+    return lambda: SimpleNamespace(edge_proxy_auth=edge_secret)
+
+
 def _request(headers: dict[str, str] | None = None, query: bytes = b"") -> Request:
     raw_headers = [
         (k.lower().encode(), v.encode()) for k, v in (headers or {}).items()
@@ -43,6 +50,44 @@ def _request(headers: dict[str, str] | None = None, query: bytes = b"") -> Reque
 def _secret(monkeypatch):
     monkeypatch.setattr(live_internal, "_HOOK_SECRET", SECRET)
     live_internal._hook_bad_attempts.clear()
+
+
+class TestEdgeHeaderIsValueBound:
+    """V-08: `_reject_public` refused any request that *carried*
+    `x-edge-proxy-auth`, without looking at its value — the inverse of the
+    value-bound check `get_client_ip` uses. With `EDGE_PROXY_AUTH` set (every
+    real deployment) it now refuses only a genuinely edge-stamped request, so a
+    stale header from a rotated secret no longer breaks the hooks."""
+
+    def test_a_request_carrying_the_real_edge_secret_is_refused(self, monkeypatch):
+        monkeypatch.setattr(live_internal, "get_settings", _settings_with("edge-secret"))
+        with pytest.raises(HTTPException) as exc:
+            live_internal._reject_public(_request({"X-Edge-Proxy-Auth": "edge-secret"}))
+        assert exc.value.status_code == 404
+
+    def test_a_stale_or_wrong_edge_value_is_not_mistaken_for_the_edge(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(live_internal, "get_settings", _settings_with("edge-secret"))
+        # No raise: this is what a rotated-secret deployment looks like, and the
+        # hook still has to work (it is then gated by the hook secret + the
+        # source allowlist, exactly as a request without the header is).
+        live_internal._reject_public(_request({"X-Edge-Proxy-Auth": "old-secret"}))
+
+    def test_with_no_edge_secret_configured_presence_still_refuses(
+        self, monkeypatch
+    ):
+        """Nothing to compare against, so the only signal we have is presence —
+        kept deliberately, because this guard's job is to keep public-origin
+        traffic out of the hooks and an unset secret means we cannot tell."""
+        monkeypatch.setattr(live_internal, "get_settings", _settings_with(""))
+        with pytest.raises(HTTPException) as exc:
+            live_internal._reject_public(_request({"X-Edge-Proxy-Auth": "anything"}))
+        assert exc.value.status_code == 404
+
+    def test_a_hook_without_the_header_passes_the_guard(self, monkeypatch):
+        monkeypatch.setattr(live_internal, "get_settings", _settings_with("edge-secret"))
+        live_internal._reject_public(_request())
 
 
 class TestHookSecretComparison:
