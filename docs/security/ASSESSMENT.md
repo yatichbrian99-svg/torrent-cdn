@@ -409,6 +409,15 @@ integrity, not a live CVE.
 `--require-hashes`; run `pip-audit` against the **image**, not a resolve. Keep the Trivy gate
 as the deployed-artefact control it already is.
 
+**Status 2026-11-15 — Open, deferred to the `build/lockfile` PR.** The fix is that PR in full:
+`backend/requirements.lock` (hash-locked, compiled from the resolve the image actually builds
+today, with the Dockerfile's Python version), `--require-hashes` in the Dockerfile and in
+every CI job that installs backend dependencies, a CI check that fails when
+`requirements.txt` and the lock disagree, and `torrentool==1.2.0` kept with its comment
+(1.3.0 changes every infohash). It is deliberately **not** bundled here: it changes the
+install path of every build, so it needs its own revertable commit and its own image build
+in `ci-fullstack`. Until it lands, this row stays Open rather than being called fixed.
+
 ---
 
 ### V-05 — GitHub Actions pinned to major tags, not commit SHAs  ·  **Low**
