@@ -10,6 +10,7 @@ import jwt
 from jwt.exceptions import InvalidTokenError
 
 from .config import get_settings
+from .keyderivation import derive_purpose_key
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -59,11 +60,33 @@ def is_email_service_configured() -> bool:
     return _get_resend() is not None
 
 
+def _verification_secret() -> str:
+    """Signing key for verification links: configured, else derived (V-11).
+
+    The `or jwt_secret` fallback that used to be here signed verify links with the
+    session key when the setting was empty — cross-protocol reuse of the key that
+    mints sessions. The derivation is the fallback now.
+    """
+    configured = settings.jwt_verify_secret
+    if configured:
+        return configured
+    return derive_purpose_key(settings.jwt_secret, "email-verification").hex()
+
+
+def _reset_secret() -> str:
+    """Signing key for reset links: configured, else derived (V-11)."""
+    configured = settings.jwt_reset_secret
+    if configured:
+        return configured
+    return derive_purpose_key(settings.jwt_secret, "password-reset").hex()
+
+
 def create_verification_token(user_id: UUID) -> str:
     """Create a JWT token for email verification that expires in 24 hours.
-    Uses a separate secret from auth tokens to prevent cross-use attacks.
+    Uses a separate secret from auth tokens to prevent cross-use attacks —
+    derived per purpose when not configured (V-11), never the session key itself.
     """
-    secret = settings.jwt_verify_secret or settings.jwt_secret
+    secret = _verification_secret()
     expire = datetime.now(UTC) + timedelta(hours=24)
     # PyJWT 2.x returns a str token.
     return jwt.encode(
@@ -75,7 +98,7 @@ def create_verification_token(user_id: UUID) -> str:
 
 def decode_verification_token(token: str) -> str | None:
     """Decode a verification token and return the user ID if valid."""
-    secret = settings.jwt_verify_secret or settings.jwt_secret
+    secret = _verification_secret()
     try:
         payload = jwt.decode(
             token, secret, algorithms=[settings.jwt_algorithm]
@@ -95,9 +118,10 @@ def build_verification_url(token: str) -> str:
 
 def create_password_reset_token(user_id: UUID) -> str:
     """Create a JWT for password reset that expires in 1 hour.
-    Uses a separate secret from auth tokens to prevent cross-use attacks.
+    Uses a separate secret from auth tokens to prevent cross-use attacks —
+    derived per purpose when not configured (V-11), never the session key itself.
     """
-    secret = settings.jwt_reset_secret or settings.jwt_secret
+    secret = _reset_secret()
     expire = datetime.now(UTC) + timedelta(hours=1)
     return jwt.encode(
         {"sub": str(user_id), "purpose": "reset_password", "exp": expire},
@@ -108,7 +132,7 @@ def create_password_reset_token(user_id: UUID) -> str:
 
 def decode_password_reset_token(token: str) -> str | None:
     """Decode a password reset token and return the user ID if valid."""
-    secret = settings.jwt_reset_secret or settings.jwt_secret
+    secret = _reset_secret()
     try:
         payload = jwt.decode(
             token, secret, algorithms=[settings.jwt_algorithm]

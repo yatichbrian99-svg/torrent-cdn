@@ -510,15 +510,17 @@ class TestFailClosedConfig:
         get_settings.cache_clear()
 
     def test_verify_and_reset_secrets_auto_derived(self, monkeypatch):
-        """When not set, verify/reset secrets are derived from the main JWT secret (unique, deterministic)."""
-        import hashlib
+        """When not set, verify/reset secrets are derived from the main JWT secret
+        (unique, deterministic) — by HKDF with a purpose label, not a suffix hash
+        of the secret (V-11)."""
+        from app.keyderivation import derive_purpose_key
 
         secret = "x" * 40
         get_settings = self._fresh_settings(monkeypatch, jwt_secret=secret)
         settings = get_settings()
 
-        expected_verify = hashlib.sha256((secret + "__verify__").encode()).hexdigest()
-        expected_reset = hashlib.sha256((secret + "__reset__").encode()).hexdigest()
+        expected_verify = derive_purpose_key(secret, "email-verification").hex()
+        expected_reset = derive_purpose_key(secret, "password-reset").hex()
         assert settings.jwt_verify_secret == expected_verify
         assert settings.jwt_reset_secret == expected_reset
         assert settings.jwt_verify_secret != secret

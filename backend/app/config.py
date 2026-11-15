@@ -344,6 +344,19 @@ def _normalize_app_env(settings: Settings) -> str:
     return resolved
 
 
+def _derive_mail_secret(jwt_secret: str, purpose: str) -> str:
+    """Per-purpose subkey for an emailed token, as a hex string (V-11).
+
+    Rotation caveat, stated so nobody is surprised: these are derived from
+    `JWT_SECRET`, so rotating it invalidates outstanding verify/reset links (they
+    are 24h and 1h lived, and a rotation is a security event anyway). Set
+    `JWT_VERIFY_SECRET` / `JWT_RESET_SECRET` explicitly to decouple them.
+    """
+    from .keyderivation import derive_purpose_key
+
+    return derive_purpose_key(jwt_secret, purpose).hex()
+
+
 @lru_cache
 def get_settings() -> Settings:
     settings = Settings()
@@ -359,17 +372,20 @@ def get_settings() -> Settings:
         raise ValueError(
             "JWT_SECRET must be at least 32 characters and not equal to 'changeme'"
         )
-    # Auto-generate verification/reset secrets if not explicitly set
+    # Derive the verification/reset signing secrets if they are not set
+    # explicitly. HKDF with a purpose label, not `sha256(JWT_SECRET + "__x__")`:
+    # the old form was cross-protocol key reuse with weak domain separation
+    # (V-11) — a value that is only "the JWT secret with a suffix" is one leak
+    # away from being the session key, and the suffix convention is the only
+    # thing keeping the purposes apart.
     if not settings.jwt_verify_secret:
-        import hashlib
-        settings.jwt_verify_secret = hashlib.sha256(
-            (settings.jwt_secret + "__verify__").encode()
-        ).hexdigest()
+        settings.jwt_verify_secret = _derive_mail_secret(
+            settings.jwt_secret, "email-verification"
+        )
     if not settings.jwt_reset_secret:
-        import hashlib
-        settings.jwt_reset_secret = hashlib.sha256(
-            (settings.jwt_secret + "__reset__").encode()
-        ).hexdigest()
+        settings.jwt_reset_secret = _derive_mail_secret(
+            settings.jwt_secret, "password-reset"
+        )
     if settings.strict_env:
         # ── Staging safety gate ─────────────────────────────────────────────
         # Staging runs the same production gates on purpose (APP_ENV=production,
