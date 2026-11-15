@@ -154,6 +154,15 @@ class Settings(BaseSettings):
     # claimed by a client. Set to 0 if the frontend stops proxying.
     edge_proxy_auth_hops: int = 1
 
+    # Staging-only diagnostic (GET /api/internal/hop-probe) that reports HOW
+    # MANY X-Forwarded-For entries actually arrive, so TRUSTED_PROXY_HOPS is set
+    # from an observation instead of a guess. Default off. It is a measurement
+    # tool: it must never be reachable on a deployment that serves users, so
+    # config refuses to start when it is on without STAGING_DEPLOYMENT=true, and
+    # the route is only mounted while the flag is on (otherwise it does not
+    # exist and the path 404s like any other unknown path).
+    trusted_proxy_hops_probe: bool = False
+
     # Same-origin proxy authentication (EDGE_PROXY_AUTH). The app's own
     # frontend middleware injects this shared secret as the
     # `x-edge-proxy-auth` header on every request it proxies to this backend
@@ -496,6 +505,19 @@ def get_settings() -> Settings:
                 "ADMIN_SETUP_ENABLED=true without ADMIN_SETUP_TOKEN — POST /auth/setup "
                 "would be open to ANY authenticated user. Set ADMIN_SETUP_TOKEN, or "
                 "disable ADMIN_SETUP_ENABLED now that the first admin exists."
+            )
+
+        # The hop probe is a measurement tool for a deployment being verified,
+        # never for one that serves users. Requiring STAGING_DEPLOYMENT (rather
+        # than "not production") is deliberate: staging runs APP_ENV=production
+        # on purpose, so a not-production test would forbid the one deployment
+        # that needs it and allow an APP_ENV typo to expose it.
+        if settings.trusted_proxy_hops_probe and not staging_deployment:
+            unsafe.append(
+                "TRUSTED_PROXY_HOPS_PROBE=true without STAGING_DEPLOYMENT=true — the "
+                "diagnostic route would be reachable on a deployment that serves users. "
+                "It is staging-only by construction: turn the flag off, or set "
+                "STAGING_DEPLOYMENT=true on a disposable deployment."
             )
 
         # APP_URL drives every user-facing link the backend emits (email

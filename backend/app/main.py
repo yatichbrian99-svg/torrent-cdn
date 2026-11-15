@@ -45,6 +45,7 @@ from .routes import (
     live,
     live_internal,
     notifications,
+    ops_probe,
     payouts,
     upload,
     verification,
@@ -927,6 +928,11 @@ app.include_router(verification.router)
 app.include_router(notifications.router)
 app.include_router(live.router)
 app.include_router(live_internal.router)
+if settings.trusted_proxy_hops_probe:
+    # Staging-only diagnostic (SECURITY ASSESSMENT §O.3). Mounted only while the
+    # flag is on, so with the default (off) the path does not exist at all;
+    # config refuses to start with the flag on outside a staging deployment.
+    app.include_router(ops_probe.router)
 if _ai_enabled:
     # TCDN-AI coordinator API + its separate admin surface. Mounted only when the
     # feature flag is on, so a deployment without AI config can still import and
