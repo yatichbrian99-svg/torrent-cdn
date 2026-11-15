@@ -89,12 +89,12 @@ Current behaviour, read from `backend/app/routes/auth.py`:
   still `{mfa_required, mfa_token, needs_setup}` with **no cookie**, because the
   password half is not a session. This boundary is what keeps V-07's fix intact.
 
-**Gap this plan has to close:** `UserLogin` (`backend/app/models.py:44`) has no
-`remember_me` field — a non-MFA login is always `jwt_expire_minutes`. If the
-cookie's lifetime is to honour "keep me logged in" for accounts without MFA, the
-flag-on login path needs `remember_me: bool = False` on `UserLogin` and the same
-`_REMEMBER_ME_MINUTES` cap `mfa_confirm` already applies. Today the frontend only
-sends `remember_me` to `/auth/mfa/confirm`; the modal would send it to login too.
+**Gap this plan closes (decided):** `UserLogin` (`backend/app/models.py:44`) has
+no `remember_me` field — a non-MFA login is always `jwt_expire_minutes`. The
+flag-on login path **adds `remember_me: bool = False`** on `UserLogin` and applies
+the same `_REMEMBER_ME_MINUTES` cap `mfa_confirm` already uses. Today the
+frontend only sends `remember_me` to `/auth/mfa/confirm`; the modal sends it to
+login too.
 
 ### 3.2 Logout
 
@@ -132,14 +132,14 @@ it.
   pre-existing token; a cookie is just a container for the same JWT, so
   post-MFA rotation invalidates the cookie identically. No change.
 
-### 3.5 Token refresh — decision needed, not a task
+### 3.5 Token refresh — decided: out of scope
 
 There is no refresh today: a session ends at `exp`. The cookie does not change
-that. Adding refresh tokens would be a separate design (rotation, reuse
-detection, a new revocation table) and is **out of scope for V-15**; §12 asks you
-to confirm that. What cookie mode does cheaply instead: `sessionStorage`'s
-"token dies with the tab" property is reproduced by a session cookie, and
-"remember me" by `Max-Age`.
+that, and it stays that way — a fixed expiry, confirmed. Adding refresh tokens
+would be a separate design (rotation, reuse detection, a new revocation table)
+and is out of scope for V-15. What cookie mode does cheaply instead:
+`sessionStorage`'s "token dies with the tab" property is reproduced by a session
+cookie, and "remember me" by `Max-Age`.
 
 ## 4. Cross-origin matrix
 
@@ -147,7 +147,7 @@ to confirm that. What cookie mode does cheaply instead: `sessionStorage`'s
 |---|---|
 | `https://www.torrentcdn.store` → same-origin Vercel proxy → Render | **Supported.** The only production path. Cookie bound to `www.torrentcdn.store`, `SameSite=Lax`, CSRF enforced. |
 | `https://torrentcdn.store` (apex) | 308-redirects to `www` (no page is served from it; `backend/scripts/check_domains.sh` enforces this and `main.py`'s CORS comment records why the apex is not allow-listed). A redirect preserves the method under 308, and the cookie is set on the redirected-to host. No extra work. |
-| `https://torrent-cdn.vercel.app` (Vercel alias, present in the CORS allow-list) | Different registrable domain: a cookie set by `www` is **not** sent. Under `dual` this host keeps working on the `Authorization` path. Under `cookie` it would mint its own host-only cookie, i.e. a second, separate session jar — functional but a second place a session lives, and `Origin` would have to be added to the CSRF allow-list. **Recommendation: retire the alias before flipping to `cookie`** (or keep the flag `off` on it). Asked in §12. |
+| `https://torrent-cdn.vercel.app` (Vercel alias, present in the CORS allow-list) | Different registrable domain: a cookie set by `www` is **not** sent. **Decided: 301 to `https://www.torrentcdn.store` before cookie mode** — see §4.1. Until the redirect is live this host works on the `Authorization` path under `dual` only. |
 | `https://torrent-cdn.onrender.com` (Render, direct) | API clients only, `Authorization` header. A browser that lands there gets a host-only cookie for `onrender.com`; that is not a supported browser path (the production bundle is same-origin by construction). The CSRF middleware still gates mutations on it, so the direct origin cannot become a bypass. |
 | `https://hls.torrentcdn.store` (live edge) | Never receives the cookie (host-only). Live playback tokens are separate, per-playback credentials (`Authorization` on the HLS path) and are unchanged. |
 | `http://localhost:3000` → `http://localhost:8000` (dev) | Supported with `withCredentials`; plain cookie name (not `__Host-`); CSRF still enforced when the cookie is the credential. |
@@ -155,6 +155,29 @@ to confirm that. What cookie mode does cheaply instead: `sessionStorage`'s
 Vercel previews: `render.yaml` creates no preview environments and
 `frontend/vercel.json` sets no preview config, so there is no third host to
 support; if previews are ever enabled, they must run with the flag `off`.
+
+### 4.1 The `torrent-cdn.vercel.app` 301 — what depends on the host
+
+Decided: redirect it with a 301 to `www.torrentcdn.store` **before** `cookie`
+mode, and only once nothing depends on it. What I found in this repo (searched
+`backend`, `frontend`, `.github`, `scripts`, `docs` for the literal host):
+
+| Where | Use | Blocks the 301? |
+|---|---|---|
+| `backend/app/main.py:283` | CORS allow-list entry | No — drop it in the redirect PR, after the redirect is live |
+| `render.yaml:26` (`CORS_ORIGINS`) | same list | No — same PR |
+| `backend/app/config.py:99` (`TRUSTED_HOSTS` default) | `*.vercel.app` wildcard | No — narrowing it is a separate, deliberate change |
+| `frontend/torrentcdn-integration.html` | embed snippet with `data-api-url="https://torrent-cdn.vercel.app"` | No — **gitignored** local draft, not shipped |
+| `frontend/public/sdk.js` | `isValidApiUrl()` accepts only `www.torrentcdn.store`, the apex and R2 hosts | **No — the SDK already rejects the alias** and falls back to `www`, so no tracked embed can be calling the API on it |
+| `frontend/e2e/helpers.mjs` | `BASE` defaults to `https://www.torrentcdn.store` | No |
+| CI probes | no workflow or script references the alias | No |
+
+So nothing **in the repository** blocks the 301. What is not verifiable from here:
+embeds already deployed on customer pages that load `/sdk.js` from the alias (a
+301 keeps those working) or that call the API on it (already rejected by the
+validator), and bookmark/dashboard links. Pre-check before the flip: Vercel
+request logs for the alias over the last 30 days, grouped by path — if `/sdk.js`
+dominates, the redirect is safe; if API paths appear, find the caller first.
 
 ## 5. Which functions change
 
@@ -199,11 +222,24 @@ proves yet; the first staging run under `dual` is what proves it.
   `tcdn_csrf` in dev — the `__Host-` prefix constrains `Secure`, `Path=/` and the
   absence of `Domain` (not `HttpOnly`), so it applies to this cookie exactly as
   it does to the session cookie.
-- **Registered exemptions** (each with a reason, and a test that asserts the list
-  matches the route table): payment webhooks (`/billing/webhook`-class),
-  Posta mail webhook, MediaMTX hooks (`/api/live/*`), the AI surface
-  (`/api/ai/*`, `/v1/*` — API-key only, never cookie), and `/auth/logout`? **No**
-  — logout stays protected.
+- **No exemptions.** Decided: the Origin/Referer check is mandatory on every
+  cookie-authenticated mutating request, with no allow-list of routes. The
+  distinction that makes this safe is the credential, not the path: webhooks
+  (`/billing/webhook`-class, Posta, MediaMTX hooks) and the API-key surfaces
+  (`/v1/*`, `/api/ai/*`) are authenticated by a signature or an API key and are
+  therefore never *cookie-authenticated*, so they are not exempted — they are
+  outside the model by construction. A route that is reachable **both** ways
+  (browser and signature) would need the check for the cookie case, and no such
+  route exists today; if one is added, it inherits the check.
+  `/auth/logout` is protected like every other cookie mutation.
+- **Recent-MFA gate on money.** Decided: money and payout actions accept the
+  cookie (the admin UI keeps working) but additionally require an MFA
+  verification **within the last 15 minutes**. That is a second dependency on the
+  admin route set (`require_recent_mfa`), backed by an `mfa_verified_at` stamp on
+  the session claim — it is a session property, not a new table, and it must be
+  rejected when the stamp is absent, not defaulted to "now". This is the one part
+  of V-15 that is not CSRF-related and needs its own tests (stale stamp → 403,
+  fresh stamp → 200, API key → 403 before the check is even reached).
 - **Why double-submit and not a synchronizer token:** a synchronizer token needs
   server-side per-session state (or an HMAC over `jti` plus an endpoint to fetch
   it after a reload); double-submit needs neither and survives reloads because
@@ -239,14 +275,20 @@ will not store is worse than a clear startup error).
    plus the Node unit tests (`npm test`) and the backend suite. This is the step
    that proves the proxy carries cookies both ways.
 3. **Production, `dual` + `auto`**, after the #71 ops checklist is done and PR
-   #74 is merged. Same two-deploy order. Success criteria over ≥1 week: no rise
-   in 401s on `/auth/me`, CSRF rejections only from bots (logged with the Origin), no
-   `__Host-` cookie rejections in the browser console reports.
-4. **Production, `cookie`.** Body tokens stop being issued. Kept reversible: the
+   #74 is merged. Same two-deploy order. Success criteria over **at least 14 days**
+   (the longest token lifetime — a shorter window cannot prove the old tokens have
+   aged out): no rise in 401s on `/auth/me`, CSRF rejections only from bots
+   (logged with the Origin), no `__Host-` cookie rejections in the browser console
+   reports.
+4. **Production, a frontend release that stops writing localStorage** — shipped
+   only after step 3's window, and only once the alias 301 is live. Verified by
+   the absence of `torrent_cdn_token` writes in the frontend build, not by
+   watching users.
+5. **Production, `cookie`.** Body tokens stop being issued. Kept reversible: the
    previous build still accepts a header token, so rollback is a flag flip.
-5. **Cleanup PR (separate, not #74):** delete `localStorage` token code, the
+6. **Cleanup PR (separate, not #74):** delete `localStorage` token code, the
    `REMEMBER_TTL_MS` mirror, and the `dual` branch in the backend. Only after
-   step 4 has been stable and no client depends on body tokens. Not scheduled
+   step 5 has been stable and no client depends on body tokens. Not scheduled
    here.
 
 ## 9. Rollback
@@ -305,18 +347,36 @@ session cookie; embeds are unauthenticated by design, V-09).
   twelve e2e suites is not a one-commit change; the estimate is 4–6 focused
   commits behind one flag, each with its negative authz test.
 
-## 12. Decisions I need before writing code
+## 12. Decisions (settled 2026-11-15)
 
-1. **`torrent-cdn.vercel.app`:** retire it before `cookie` mode, or accept a
-   second cookie jar? (Recommendation: retire.)
-2. **Admin money endpoints** (`get_current_user_id_jwt_only`): should they accept
-   the cookie (browser admin UX keeps working) or stay header-only (admin UI must
-   keep a token, i.e. re-login on every reload in cookie mode)? Recommendation:
-   accept the cookie — the `tcdn_` refusal is the security property, not the
-   header requirement.
-3. **`remember_me` on `/auth/login`** (§3.1): add the field so non-MFA accounts
-   can have a 14-day cookie, or keep remember-me MFA-only as today?
-4. **Refresh tokens:** confirm they stay out of scope (§3.5).
-5. **Dual-mode duration** in production before flipping to `cookie`: 1 week
-   (proposed) or longer?
-6. **`__Host-` in production only**, or everywhere except dev (proposed)?
+All six questions are answered; the plan above is written against these.
+
+1. **`torrent-cdn.vercel.app`** → **301 to `www.torrentcdn.store`** before cookie
+   mode. Dependency check and the residual unknowns: §4.1.
+2. **Admin money endpoints** → **accept the cookie**, with the CSRF
+   Origin/Referer check mandatory and no exemptions, **plus a recent-MFA
+   requirement (within 15 minutes)** for money and payout actions (§6). The
+   `tcdn_` refusal remains the security property.
+3. **`remember_me` on `UserLogin`** → **added, default `false`**, with the same
+   14-day cap the MFA path already applies (§3.1).
+4. **Refresh tokens** → **out of scope**, fixed expiry (§3.5).
+5. **Dual-mode duration in production** → **at least 14 days** (the longest
+   token lifetime), then a frontend release that stops writing localStorage,
+   then flip to `cookie`. Each flip has a one-command rollback (`off`).
+6. **`__Host-` prefix** → production only; plain names in dev (§2).
+
+### Needs a dashboard check (cannot be settled from the repo)
+
+- **Current sessions in the wild:** how many devices hold a 14-day token on the
+  flip day. Not readable from here; it decides how many forced re-logins the
+  `cookie` flip causes.
+- **Vercel request logs for the alias** (§4.1) before the 301.
+- **Traffic on `torrent-cdn.vercel.app` from outside our own frontend.** If it is
+  zero, the redirect can precede everything else in this plan.
+
+## 13. Out-of-order risk, stated
+
+This plan is strictly after #71 for one reason: `get_current_user_id_jwt_only`
+changes shape here (cookie support), and #71 is what makes admin authority
+JWT-only. Merging the cookie work first would mean two different admin dependency
+models live at once — the exact failure mode #71 exists to end.
