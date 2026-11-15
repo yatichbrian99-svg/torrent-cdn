@@ -46,6 +46,18 @@ services:
         value: ""
       - key: TRUSTED_HOSTS
         value: ".onrender.com,localhost"
+      # Client IP resolution: Render always puts Cloudflare in front of an
+      # onrender.com service, so a request arrives as `<client>, <cloudflare
+      # edge>` with a private socket peer — 2 hops, client = entries[-2].
+      # Staging has no Vercel rewrite in front of it, so no extra authenticated
+      # hop (EDGE_PROXY_AUTH_HOPS keeps its default and is never triggered).
+      - key: TRUSTED_PROXY_HOPS
+        value: "2"
+      # The MediaMTX hooks are internet-reachable on onrender.com, so the app
+      # refuses to boot in production mode without a real hook secret. No media
+      # edge talks to staging, so the value only needs to exist.
+      - key: MEDIAMTX_HOOK_SECRET
+        generateValue: true
 
       # ── TCDN-AI ───────────────────────────────────────────────────────────
       - key: ENABLE_TCDN_AI

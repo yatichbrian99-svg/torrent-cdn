@@ -13,12 +13,30 @@ from pydantic_settings import BaseSettings
 
 logger = logging.getLogger(__name__)
 
+# The development default for MEDIAMTX_HOOK_SECRET (see Settings); production
+# treats it as "no secret at all".
+_DEFAULT_HOOK_SECRET = "local-dev-hook-secret-0123456789abcdef"
+
+# Environments that get every safety gate. "staging" is listed so a service
+# can declare itself honestly instead of pretending to be production, without
+# getting the relaxed development behaviour.
+_STRICT_ENVS = frozenset({"production", "staging"})
+
 
 class Settings(BaseSettings):
     model_config = ConfigDict(env_file=".env", case_sensitive=False)
 
     # App
-    app_env: str = "development"
+    # One of production / staging / development. Anything else — including an
+    # UNSET value — is treated as production at startup (fail closed), because
+    # the difference between the three is which safety gates run, and a typo
+    # must not silently switch them off. See get_settings().
+    app_env: str = ""
+    # True when this process is a Render pull-request preview (Render sets
+    # IS_PULL_REQUEST=true). Derived in get_settings(); a preview runs the
+    # strict gates but must never enable the one-time /auth/setup bootstrap or
+    # hold a live payment key.
+    is_preview: bool = False
     app_url: str = "http://localhost:3000"
     # Custom domain for production (e.g. https://torrentcdn.com)
 
@@ -105,7 +123,11 @@ class Settings(BaseSettings):
 
     # CORS
     cors_origins: str = "http://localhost:3000,http://frontend:3000"
-    trusted_hosts: str = "localhost,127.0.0.1,frontend,*.onrender.com,*.vercel.app"
+    # Empty by default ON PURPOSE: development accepts any Host header anyway, and
+    # in production/staging an empty list is a boot failure (see get_settings())
+    # rather than a silent fallback to "allow everything" or, worse, a stale
+    # wildcard like *.vercel.app that lets any Vercel deployment through.
+    trusted_hosts: str = ""
     # How many reverse proxies sit between the public internet and this
     # process. get_client_ip() reads the Nth entry FROM THE RIGHT of
     # X-Forwarded-For and nothing else, so a client-supplied entry on the left
@@ -148,7 +170,7 @@ class Settings(BaseSettings):
     edge_proxy_auth: str = ""
 
     # Live stack (mediamtx / RTMP) — shared with the worker in local-dev only.
-    mediamtx_hook_secret: str = "local-dev-hook-secret-0123456789abcdef"
+    mediamtx_hook_secret: str = _DEFAULT_HOOK_SECRET
     live_token_rate_limit: int = 60000
     mediamtx_rtmp_bind: str = "0.0.0.0"
 
@@ -262,10 +284,61 @@ class Settings(BaseSettings):
 
     # model_config is defined at the top of the class (Pydantic v2 style)
 
+    @property
+    def strict_env(self) -> bool:
+        """True for production and staging — every safety gate applies.
+
+        Development is the only relaxed environment, and it can only be
+        entered by declaring APP_ENV=development explicitly (get_settings()
+        maps an unset/unknown value to production).
+        """
+        return self.app_env in _STRICT_ENVS
+
+
+# Accepted APP_ENV values and their aliases. Anything not in here is NOT an
+# environment this code knows how to relax for, so it is treated as production.
+_APP_ENV_ALIASES = {
+    "production": "production",
+    "prod": "production",
+    "staging": "staging",
+    "stage": "staging",
+    "development": "development",
+    "dev": "development",
+}
+
+
+def _normalize_app_env(settings: Settings) -> str:
+    """Resolve APP_ENV to one of production/staging/development, failing closed.
+
+    Strictness is gated on an explicit APP_ENV, never on "does this look like
+    Render": the env var is what the operator declares, and an unset, empty,
+    misspelled or unknown value is treated as PRODUCTION rather than as a safe
+    default. Otherwise a typo (APP_ENV=prodduction) or a missing variable would
+    silently drop every production gate — fail-open exactly where the gates
+    matter most.
+    """
+    raw = (settings.app_env or "").strip().lower()
+    resolved = _APP_ENV_ALIASES.get(raw)
+    if resolved is None:
+        logger.warning(
+            "APP_ENV=%r is not one of production/staging/development — treating this "
+            "process as PRODUCTION (fail closed). Set APP_ENV explicitly.",
+            settings.app_env,
+        )
+        resolved = "production"
+    settings.app_env = resolved
+    return resolved
+
 
 @lru_cache
 def get_settings() -> Settings:
     settings = Settings()
+    _normalize_app_env(settings)
+    # Render marks pull-request previews with IS_PULL_REQUEST=true. A preview
+    # copies its base service's settings, so it is the one place where the
+    # production bootstrap flag and production payment keys can leak into a
+    # throwaway instance that anyone with a PR can reach.
+    settings.is_preview = os.environ.get("IS_PULL_REQUEST", "").strip().lower() == "true"
     # Fail closed: never allow the default/placeholder JWT secret, in ANY environment.
     # An attacker who can forge JWTs can impersonate any user, including admins.
     if settings.jwt_secret == "changeme" or len(settings.jwt_secret) < 32:
@@ -283,7 +356,7 @@ def get_settings() -> Settings:
         settings.jwt_reset_secret = hashlib.sha256(
             (settings.jwt_secret + "__reset__").encode()
         ).hexdigest()
-    if settings.app_env == "production":
+    if settings.strict_env:
         # ── Staging safety gate ─────────────────────────────────────────────
         # Staging runs the same production gates on purpose (APP_ENV=production,
         # TCDN_AI_ENVIRONMENT=production) so the deployed code path is the one
@@ -293,18 +366,35 @@ def get_settings() -> Settings:
         # to boot with a Paystack LIVE key in either key slot. A live key here
         # would take real card payments and, with the payout code enabled, sign
         # real transfers — a staging flag is exactly the mistake this prevents.
-        if os.environ.get("STAGING_DEPLOYMENT", "").strip().lower() in {"1", "true", "yes"}:
+        staging_deployment = os.environ.get("STAGING_DEPLOYMENT", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if staging_deployment or settings.is_preview:
             live = [
                 name
                 for name in ("PAYSTACK_SECRET_KEY", "TCDN_AI_PAYSTACK_SECRET_KEY")
                 if os.environ.get(name, "").strip().startswith("sk_live_")
             ]
             if live:
+                where = "a pull-request preview" if settings.is_preview else "staging"
                 raise ValueError(
-                    "STAGING_DEPLOYMENT is on but "
+                    f"this process is {where} but "
                     + " and ".join(live)
-                    + " holds a Paystack LIVE key; staging must use sk_test_ keys"
+                    + " holds a Paystack LIVE key; non-production deployments must use sk_test_ keys"
                 )
+
+        # A preview instance is reachable by anyone who can open a pull request,
+        # so it must not carry the one-time admin bootstrap — it would hand out
+        # admin on a throwaway database, and (worse) the same flag/token pair is
+        # what promotes the FIRST admin on production.
+        if settings.is_preview and settings.admin_setup_enabled:
+            raise ValueError(
+                "refusing to start a pull-request preview with ADMIN_SETUP_ENABLED="
+                "true — /auth/setup must never be open on a preview environment. "
+                "Set ADMIN_SETUP_ENABLED=false (or use previewValue in render.yaml)."
+            )
         # Warn loudly (but don't crash) if placeholder credentials are detected
         if settings.minio_secret_key == "minioadmin":
             logger.warning(
@@ -359,6 +449,30 @@ def get_settings() -> Settings:
         # in a deploy log, while the process serving the open door keeps
         # running. A refused deploy is noticed within seconds.
         unsafe: list[str] = []
+
+        # The MediaMTX hooks (/api/internal/mediamtx/*) are internet-reachable
+        # on Render: the onrender.com subdomain is public and only the Vercel
+        # edge marker separates them from the world, which a direct request
+        # simply omits. Without the shared secret anyone could call the publish
+        # auth hook to guess stream keys or wipe a live channel's swarm state
+        # via /not-ready. A placeholder secret is the same as none.
+        if settings.mediamtx_hook_secret in ("", _DEFAULT_HOOK_SECRET):
+            unsafe.append(
+                "MEDIAMTX_HOOK_SECRET is unset or still the development default — the "
+                "publicly reachable MediaMTX hook endpoints would accept unauthenticated "
+                "publish/read/not-ready calls. Set a real secret (render.yaml generates one)."
+            )
+
+        # TrustedHostMiddleware falls back to allowing every Host header when
+        # TRUSTED_HOSTS is empty, and with no absolute-URL generation from the
+        # request there is little to gain from that latitude. Require the list
+        # explicitly so host allow-listing is a decision, not a default.
+        if not settings.trusted_hosts.strip():
+            unsafe.append(
+                "TRUSTED_HOSTS is empty — trusted host enforcement would fall back to "
+                "accepting any Host header. Set it to your real hostnames "
+                "(e.g. www.torrentcdn.store,torrent-cdn.onrender.com)."
+            )
 
         # Admin bootstrap without a token is an open admin-promotion door: any
         # authenticated user can promote themselves (or anyone) while the flag
@@ -501,7 +615,7 @@ def check_clock_skew(settings: Settings | None = None) -> None:
     and the process continues.
     """
     s = settings or get_settings()
-    if s.app_env != "production":
+    if not s.strict_env:
         return
 
     threshold_seconds = s.clock_skew_max_minutes * 60

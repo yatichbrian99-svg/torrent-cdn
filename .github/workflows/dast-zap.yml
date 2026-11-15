@@ -56,6 +56,13 @@ env:
   # ── The stack shape: production gates, throwaway deployment ───────────────
   APP_ENV: production
   APP_URL: https://zap.ci.invalid
+  # Production mode refuses an empty TRUSTED_HOSTS (an empty allow-list would
+  # accept any Host header); ZAP scans the container over localhost.
+  TRUSTED_HOSTS: "localhost,127.0.0.1,testserver,zap.ci.invalid"
+  # Client-IP resolution for the scanned stack: Render + Cloudflare in
+  # production, but this compose stack is reachable directly, so it trusts no
+  # forwarding header and keys limits on the socket peer.
+  TRUSTED_PROXY_HOPS: "0"
   STAGING_DEPLOYMENT: "true"
   ENABLE_TCDN_AI: "true"
   TCDN_AI_ENVIRONMENT: production

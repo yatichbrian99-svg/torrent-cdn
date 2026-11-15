@@ -100,6 +100,10 @@ jobs:
           # a real-shaped origin. Nothing here resolves this host — only the
           # links the app generates use it.
           APP_URL: "https://ci.torrentcdn.invalid"
+          # Production mode also refuses an empty TRUSTED_HOSTS (an empty
+          # allow-list would accept any Host header). The smoke test talks to
+          # the container over localhost.
+          TRUSTED_HOSTS: "localhost,127.0.0.1,testserver,ci.torrentcdn.invalid"
         run: |
           docker compose build backend
           APP_ENV="production" \

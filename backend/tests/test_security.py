@@ -720,6 +720,179 @@ class TestProductionAppUrlGuard:
         get_settings.cache_clear()
 
 
+class TestRenderProxyConfigGuard:
+    """TRUSTED_PROXY_HOPS drives client-IP resolution, so production must say
+    how many proxies it has. A missing count is a loud warning (every user ends
+    up in Render's single proxy bucket); nothing about it re-opens the forgery
+    hole the old TRUSTED_PROXIES scheme had."""
+
+    GOOD_SECRET = "this-is-a-32-char-secret-for-testing-only!!"
+
+    @staticmethod
+    def _fresh_prod_settings(monkeypatch, **env: str):
+        from app.config import get_settings
+
+        monkeypatch.setenv("APP_ENV", "production")
+        monkeypatch.setenv("JWT_SECRET", TestRenderProxyConfigGuard.GOOD_SECRET)
+        monkeypatch.setenv("APP_URL", "https://www.torrentcdn.store")
+        monkeypatch.setenv("TRUSTED_HOSTS", "www.torrentcdn.store,.onrender.com")
+        monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "test-hook-secret-0123456789")
+        monkeypatch.delenv("JWT_VERIFY_SECRET", raising=False)
+        monkeypatch.delenv("JWT_RESET_SECRET", raising=False)
+        monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
+        for name in ("TRUSTED_PROXY_HOPS", "EDGE_PROXY_AUTH", "IS_PULL_REQUEST"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        get_settings.cache_clear()
+        return get_settings
+
+    def test_unset_hops_warns_about_shared_bucket(self, monkeypatch, caplog):
+        import logging
+
+        get_settings = self._fresh_prod_settings(monkeypatch)
+        with caplog.at_level(logging.WARNING, logger="app.config"):
+            get_settings()
+        assert any("TRUSTED_PROXY_HOPS is 0" in r.message for r in caplog.records)
+        get_settings.cache_clear()
+
+    def test_hops_configured_no_warning(self, monkeypatch, caplog):
+        import logging
+
+        get_settings = self._fresh_prod_settings(monkeypatch, TRUSTED_PROXY_HOPS="2")
+        with caplog.at_level(logging.WARNING, logger="app.config"):
+            get_settings()
+        assert not any("TRUSTED_PROXY_HOPS" in r.message for r in caplog.records)
+        get_settings.cache_clear()
+
+    def test_unexpected_hop_count_warns(self, monkeypatch, caplog):
+        """A count other than the verified 2 is not silently accepted."""
+        import logging
+
+        get_settings = self._fresh_prod_settings(monkeypatch, TRUSTED_PROXY_HOPS="5")
+        with caplog.at_level(logging.WARNING, logger="app.config"):
+            get_settings()
+        assert any("TRUSTED_PROXY_HOPS=5" in r.message for r in caplog.records)
+        get_settings.cache_clear()
+
+    def test_default_hook_secret_refuses_to_boot(self, monkeypatch):
+        """The MediaMTX hooks are public on Render — a placeholder secret is
+        the same as no secret, so production refuses to start."""
+        import pytest
+
+        get_settings = self._fresh_prod_settings(
+            monkeypatch, MEDIAMTX_HOOK_SECRET="local-dev-hook-secret-0123456789abcdef"
+        )
+        with pytest.raises(ValueError) as exc:
+            get_settings()
+        assert "MEDIAMTX_HOOK_SECRET" in str(exc.value)
+        get_settings.cache_clear()
+
+    def test_empty_trusted_hosts_refuses_to_boot(self, monkeypatch):
+        """TrustedHostMiddleware would accept any Host header when the list is
+        empty; production must not fall back to that."""
+        import pytest
+
+        get_settings = self._fresh_prod_settings(monkeypatch, TRUSTED_HOSTS="")
+        with pytest.raises(ValueError) as exc:
+            get_settings()
+        assert "TRUSTED_HOSTS is empty" in str(exc.value)
+        get_settings.cache_clear()
+
+
+class TestAppEnvFailClosed:
+    """Strictness is gated on an explicit APP_ENV, never on "looks like Render".
+    Unset or unknown values are production, because the difference between the
+    environments is which SAFETY GATES run."""
+
+    GOOD_SECRET = "this-is-a-32-char-secret-for-testing-only!!"
+
+    @staticmethod
+    def _fresh(monkeypatch, **env: str):
+        from app.config import get_settings
+
+        monkeypatch.delenv("APP_ENV", raising=False)
+        monkeypatch.setenv("JWT_SECRET", TestAppEnvFailClosed.GOOD_SECRET)
+        monkeypatch.setenv("APP_URL", "https://www.torrentcdn.store")
+        monkeypatch.setenv("TRUSTED_HOSTS", "www.torrentcdn.store,.onrender.com")
+        monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "test-hook-secret-0123456789")
+        monkeypatch.delenv("JWT_VERIFY_SECRET", raising=False)
+        monkeypatch.delenv("JWT_RESET_SECRET", raising=False)
+        monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
+        monkeypatch.delenv("IS_PULL_REQUEST", raising=False)
+        monkeypatch.delenv("STAGING_DEPLOYMENT", raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        get_settings.cache_clear()
+        return get_settings
+
+    def test_unset_app_env_is_production(self, monkeypatch):
+        get_settings = self._fresh(monkeypatch)
+        settings = get_settings()
+        assert settings.app_env == "production"
+        assert settings.strict_env is True
+        get_settings.cache_clear()
+
+    def test_unknown_app_env_is_production(self, monkeypatch):
+        get_settings = self._fresh(monkeypatch, APP_ENV="prodduction")
+        settings = get_settings()
+        assert settings.app_env == "production"
+        get_settings.cache_clear()
+
+    def test_empty_app_env_is_production(self, monkeypatch):
+        get_settings = self._fresh(monkeypatch, APP_ENV="  ")
+        assert get_settings().app_env == "production"
+        get_settings.cache_clear()
+
+    def test_aliases_resolve(self, monkeypatch):
+        get_settings = self._fresh(monkeypatch, APP_ENV="dev")
+        assert get_settings().app_env == "development"
+        get_settings.cache_clear()
+
+    def test_staging_is_strict(self, monkeypatch):
+        """staging gets every gate production does, without pretending to be it."""
+        get_settings = self._fresh(monkeypatch, APP_ENV="staging")
+        settings = get_settings()
+        assert settings.strict_env is True
+        assert settings.email_verification_required is True
+        get_settings.cache_clear()
+
+    def test_development_is_not_strict(self, monkeypatch):
+        get_settings = self._fresh(monkeypatch, APP_ENV="development")
+        assert get_settings().strict_env is False
+        get_settings.cache_clear()
+
+    def test_preview_with_live_paystack_key_refuses_to_boot(self, monkeypatch):
+        get_settings = self._fresh(
+            monkeypatch,
+            APP_ENV="production",
+            IS_PULL_REQUEST="true",
+            PAYSTACK_SECRET_KEY="sk_" + "live_previewkey",
+        )
+        import pytest
+
+        with pytest.raises(ValueError) as exc:
+            get_settings()
+        assert "pull-request preview" in str(exc.value)
+        get_settings.cache_clear()
+
+    def test_preview_with_admin_setup_refuses_to_boot(self, monkeypatch):
+        """/auth/setup must never be open on an instance any PR can reach."""
+        import pytest
+
+        get_settings = self._fresh(
+            monkeypatch,
+            APP_ENV="production",
+            IS_PULL_REQUEST="true",
+            ADMIN_SETUP_ENABLED="true",
+            ADMIN_SETUP_TOKEN="bootstrap-token",
+        )
+        with pytest.raises(ValueError) as exc:
+            get_settings()
+        assert "ADMIN_SETUP_ENABLED" in str(exc.value)
+        get_settings.cache_clear()
+
+
 class TestClockSkewGuard:
     """check_clock_skew() must fail loudly (ERROR) when the app clock drifts
     from an NTP reference beyond the threshold, stay quiet within it, and never

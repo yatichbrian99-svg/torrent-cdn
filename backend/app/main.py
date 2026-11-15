@@ -191,7 +191,7 @@ async def lifespan(app: FastAPI):
     # the local clock; a badly drifted instance silently breaks token lifetimes.
     # Runs in a daemon thread so an unreachable NTP reference can never delay
     # readiness, and so tests (which run in development mode) never hit the network.
-    if settings.app_env == "production":
+    if settings.strict_env:
         threading.Thread(target=check_clock_skew, daemon=True).start()
 
     # Pre-warm the public-file metadata cache so the first viewers after a
@@ -232,7 +232,7 @@ async def lifespan(app: FastAPI):
     # Never started in development so the tests (TestClient lifespan) stay
     # hermetic and never list/delete from storage.
     orphan_sweep_task = None
-    if settings.app_env == "production":
+    if settings.strict_env:
         orphan_sweep_task = asyncio.create_task(upload.run_orphan_sweep_loop())
         logger.info(
             "Orphan storage sweep started (every %ss)",
@@ -285,7 +285,7 @@ async def lifespan(app: FastAPI):
 # Exposing the full schema in production gives attackers a precise route map
 # before their first request (OWASP API3:2019 — Excessive Data Exposure).
 # Enabled outside production by default, or explicitly via ENABLE_API_DOCS=true.
-docs_enabled = settings.app_env != "production" or settings.api_docs_enabled
+docs_enabled = not settings.strict_env or settings.api_docs_enabled
 
 app = FastAPI(
     title="Torrent CDN API",
@@ -315,7 +315,7 @@ cors_origins = [
 # Allow localhost only in development — production never serves pages from
 # localhost, so an allow-list entry would grant credential-bearing cross-origin
 # reads to anyone who discovers the direct backend URL.
-if settings.app_env != "production":
+if not settings.strict_env:
     cors_origins.append("http://localhost:3000")
 
 extra = os.getenv("CORS_ORIGINS", "")
@@ -331,7 +331,7 @@ app.add_middleware(
 )
 
 # Trusted host middleware — restrict in production, allow all in development
-if settings.app_env == "production":
+if settings.strict_env:
     # Build trusted hosts from env var + auto-detect common platforms
     trusted_hosts = [h.strip() for h in settings.trusted_hosts.split(",") if h.strip()]
     # Auto-add the hostname from APP_URL (frontend domain, e.g. torrent-cdn.vercel.app)
@@ -355,7 +355,7 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts)
 class CSPMiddleware(BaseHTTPMiddleware):
     def __init__(self, app):
         super().__init__(app)
-        self._is_production = settings.app_env == "production"
+        self._is_production = settings.strict_env
         self._csp = self._build_csp(self._is_production)
         self._csp_report_only = settings.csp_report_only
         self._report_uri = settings.csp_report_url

@@ -22,6 +22,10 @@ def _fresh_settings(monkeypatch, **env: str):
     # These tests are about the money guard; APP_URL is set so the unrelated
     # production APP_URL gate (refuses to boot on localhost) stays quiet.
     monkeypatch.setenv("APP_URL", "https://torrentcdn-staging-ai.onrender.com")
+    # Production-shaped boot also requires these two; they are not what these
+    # tests are about, so give them valid values and keep the money guard loud.
+    monkeypatch.setenv("TRUSTED_HOSTS", ".onrender.com")
+    monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "staging-test-hook-secret-012345")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
@@ -34,6 +38,7 @@ def _fresh_settings(monkeypatch, **env: str):
 @pytest.fixture
 def clean(monkeypatch):
     monkeypatch.delenv("STAGING_DEPLOYMENT", raising=False)
+    monkeypatch.delenv("IS_PULL_REQUEST", raising=False)
     for name in KEYS:
         monkeypatch.setenv(name, "")
     yield
@@ -49,7 +54,7 @@ class TestStagingMoneyGuard:
             STAGING_DEPLOYMENT="true",
             PAYSTACK_SECRET_KEY="sk_live_abc123",
         )
-        with pytest.raises(ValueError, match="staging must use sk_test_ keys"):
+        with pytest.raises(ValueError, match="must use sk_test_ keys"):
             get_settings()
         get_settings.cache_clear()
 
@@ -91,6 +96,6 @@ class TestStagingMoneyGuard:
                 STAGING_DEPLOYMENT=value,
                 PAYSTACK_SECRET_KEY="sk_live_abc123",
             )
-            with pytest.raises(ValueError, match="staging must use sk_test_ keys"):
+            with pytest.raises(ValueError, match="must use sk_test_ keys"):
                 get_settings()
             get_settings.cache_clear()
