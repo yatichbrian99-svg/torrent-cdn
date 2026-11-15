@@ -548,6 +548,12 @@ defaults to today's behaviour. Not a one-commit change.
 source disclosure to anyone with read access; also a permanent historical record.
 **Fix:** move to release assets or private storage; add `dist/` to `.gitignore`.
 
+**Status 2026-11-15 — Fixed** by `1d52f5d` (`.gitignore` now excludes `dist/` and the three
+archives are no longer tracked; `git ls-files | grep '\.zip$'` is empty). They remain in
+history — this finding was about working-tree exposure, not about rewriting the past, and
+the archives' contents were already described in this document. Nothing was deleted from
+disk: the files still exist locally, untracked.
+
 ---
 
 ### V-14 — `MINIO_ROOT_USER:-minioadmin` default in compose  ·  **Info**
