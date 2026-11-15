@@ -136,14 +136,14 @@ anything. It is not a one-commit item.
 | V-04 dependencies not pinned/hashed | **open** | `backend/requirements.txt` has one `==` and no hashes; `constraints.txt` is floors only |
 | V-05 actions pinned by tag | **fixed** | `34a4a77`, `tests/test_workflow_pinning.py` |
 | V-06 hook secret: constant-time / query string / fail-open | **partial** | constant-time done (`0dca920`); still `?secret=` (A-06); fail-closed in production (`live_internal.py:123-131`) |
-| V-07 backup codes unkeyed SHA-256 | **open** | `app/mfa.py:72` `hashlib.sha256(code)` |
-| V-08 `_reject_public` refuses on header presence | **open** | `live_internal.py:120` — presence of `x-edge-proxy-auth` ⇒ 404, value not checked |
-| V-09 unauthenticated analytics writes | **open** | `app/routes/analytics.py` |
+| V-07 backup codes unkeyed SHA-256 | **fixed** | `86e0287` — HKDF-keyed HMAC, legacy hashes verify and upgrade; TOTP step claimed |
+| V-08 `_reject_public` refuses on header presence | **fixed** | `85d6ba6` — value-bound comparison; presence fallback only when no secret is set |
+| V-09 unauthenticated analytics writes | **accepted** | display-only counters, bounds tested in `tests/test_analytics.py`; reopens if they ever price anything |
 | V-10 `/auth/setup` self-promotion | **fixed** | token required (`a45e5f1`) + preview guard (`6fed27c`) |
-| V-11 verify/reset secrets derived from `JWT_SECRET` | **open** | `app/config.py:349-355` |
+| V-11 verify/reset secrets derived from `JWT_SECRET` | **fixed** | `ef6393b` — HKDF per-purpose keys (`app/keyderivation.py`) |
 | V-12 in-process fallbacks | **open (info)** | now logged; see gap 5 |
-| V-13 audit archives in `dist/` | **open** | `dist/torrentcdn-audit-*.zip` ×3 still tracked |
-| V-14 `minioadmin` default in compose | **open** | `app/config.py` warning only (A-09) |
+| V-13 audit archives in `dist/` | **fixed** | `1d52f5d` — `dist/` ignored, no zip tracked |
+| V-14 `minioadmin` default in compose | **fixed** | `cf2c79b` — `MINIO_ROOT_USER` required; the app-level default is still A-09 |
 | V-15 session token in `localStorage`, no CSRF model | **open** | `frontend/lib/auth.ts`; `docs/security/ASSESSMENT.md` V-15; migration plan is the `security/session-cookie` PR |
 | A-01/A-02/A-03/A-04/A-05/A-07/A-08 | **fixed** | see `docs/SECURITY_AUDIT_2026-11.md` fix column |
 | A-06 hook secret in the query string | **mitigated** | access-log redaction (`app/log_redaction.py`); value still in URLs |
