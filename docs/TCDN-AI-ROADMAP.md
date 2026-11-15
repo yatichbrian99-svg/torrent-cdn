@@ -19,24 +19,27 @@ before it can be called finished, XL = needs hardware or a third party.
 
 ---
 
-## 0. Two things to settle before reading the tables
+## 0. Identifiers used in this document
 
-**The item numbers in the brief do not resolve to a document in this tree.**
-`docs/SECURITY_AUDIT_2026-11.md` contains findings **A-01 … A-11**, not items
-1–17, and nothing in `docs/` describes a "Paystack `authorization_url` host/scheme
-allowlist" or an "httpOnly cookie + CSRF" item — the only mention of httpOnly
-cookies is a *residual-risk bullet* in `docs/security/ASSESSMENT.md:796`
-("consider moving to httpOnly cookies with CSRF tokens if the SDK flow allows
-it"), and `authorization_url` appears once, in `docs/tcdn-ai/FRONTEND_PLAN.md:74`.
-So the brief's "items 13–17", "item 5", "item 12", "item 4", "item 10" have no
-scope text I can quote. What I did instead:
+**Only two registers are authoritative, and this document tracks nothing else:**
 
-- mapped the two items the brief *does* describe by their own wording
-  (presign TOCTOU → §2 below; Paystack `authorization_url` allowlist and cookie
-  auth → §3, with the scope I can justify from the code);
-- reported the rest as **blocked on missing scope** rather than inventing it;
-- covered every security finding that *does* exist in this tree (V-01…V-14 and
-  A-01…A-11) so that whichever numbering was intended, the status is here.
+- `V-nn` — findings in `docs/security/ASSESSMENT.md`.
+- `A-nn` — findings in `docs/SECURITY_AUDIT_2026-11.md`.
+
+An earlier draft of this document also carried the numbered items from the
+original brief. Those numbers have no text behind them in this tree — nothing in
+`docs/` describes a numbered "item 4/5/10/12/13–17", and
+`docs/SECURITY_AUDIT_2026-11.md` contains findings **A-01 … A-11** only. They are
+removed rather than remapped, so no work is tracked under an identifier that
+cannot be looked up. Two things the brief described in its own words were
+scoped straight from the code and live in §2 and §3 below; both correspond to
+register entries:
+
+| Described in the brief | Register entry | Where the scope is |
+|---|---|---|
+| Presign / share-link TOCTOU | V-02 (fixed), plus the residual in §2 | §2 |
+| Paystack `authorization_url` host/scheme allowlist | not a register finding — raised in `docs/tcdn-ai/FRONTEND_PLAN.md:74` | §3 |
+| httpOnly cookie + CSRF | **V-15** (added to the register by this pass, from the residual-risk bullet at `docs/security/ASSESSMENT.md:796`) | §3 |
 
 **`docs/security/ASSESSMENT.md` and `docs/SECURITY_AUDIT_2026-11.md` disagree with
 the code in one place, and I chose the code.** A-10 says an unset
@@ -82,7 +85,7 @@ count, so A-10 is closed by supersession, not by an unset value.
 
 ---
 
-## 2. Presign / share-link TOCTOU (the brief's "item 5")
+## 2. Presign / share-link TOCTOU
 
 **What the brief asks:** re-check ownership, share state and quota at issue time;
 bind the URL to key + content type + length; short expiry; test concurrent
@@ -102,7 +105,7 @@ already handed out keeps working until its TTL elapses, because the URL authoris
 the storage key, not the share row — the revocation check exists at *issue* time
 only. That is the TOCTOU this item is about.
 
-## 3. The two security items the brief names, scoped from code
+## 3. Two controls scoped from code (V-15 and the checkout redirect)
 
 **Paystack `authorization_url` — no host/scheme allowlist.** The checkout route
 returns the provider's `authorization_url` to the browser for redirect
@@ -141,6 +144,7 @@ anything. It is not a one-commit item.
 | V-12 in-process fallbacks | **open (info)** | now logged; see gap 5 |
 | V-13 audit archives in `dist/` | **open** | `dist/torrentcdn-audit-*.zip` ×3 still tracked |
 | V-14 `minioadmin` default in compose | **open** | `app/config.py` warning only (A-09) |
+| V-15 session token in `localStorage`, no CSRF model | **open** | `frontend/lib/auth.ts`; `docs/security/ASSESSMENT.md` V-15; migration plan is the `security/session-cookie` PR |
 | A-01/A-02/A-03/A-04/A-05/A-07/A-08 | **fixed** | see `docs/SECURITY_AUDIT_2026-11.md` fix column |
 | A-06 hook secret in the query string | **mitigated** | access-log redaction (`app/log_redaction.py`); value still in URLs |
 | A-09 `minioadmin` | **open** | needs a storage-enabled flag |
@@ -149,7 +153,7 @@ anything. It is not a one-commit item.
 
 ---
 
-## 5. Track A, item A0 — Render blueprint and boot gates
+## 5. Render blueprint and boot gates
 
 Checked `render.yaml` and `render.staging.yaml` against every gate
 `get_settings()` now enforces. **No service would crash-loop from the blueprints as
