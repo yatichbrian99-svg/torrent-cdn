@@ -62,17 +62,18 @@ still there and is written down below; "Open" means untouched.
 | V-01 admin dependency accepts API keys | Fixed | `a427120` |
 | V-02 share-link quota race | Fixed | `app/routes/files.py` — one conditional `UPDATE … RETURNING` |
 | V-03 client IP from a client-supplied header | Fixed | `850b434`, `tests/test_proxy_hops.py` |
-| V-04 dependencies not pinned or hashed | **Open** | `requirements.txt` has one `==` and no hashes; `--require-hashes` is not used in the image or CI. Deliberately not attempted in this pass — see *Breaking changes* for why it needs its own change. |
+| V-04 dependencies not pinned or hashed | **Open** | `requirements.txt` has one `==` and no hashes; `--require-hashes` is not used in the image or CI. Fixed by the `build/lockfile` PR, not here — it changes the install path of every build and needs its own revertable commit. |
 | V-05 actions by tag | Fixed | `34a4a77` |
 | V-06 hook secret handling | Partial | see A-06 |
-| V-07 backup codes are an unkeyed SHA-256 | **Open** | `app/mfa.py` |
-| V-08 `_reject_public` trusts header presence | **Open** | `app/routes/live_internal.py` refuses on the presence of `x-edge-proxy-auth`, not on its value |
-| V-09 unauthenticated analytics writes | **Open** | `app/routes/analytics.py` |
+| V-07 backup codes are an unkeyed SHA-256 | **Fixed** | `86e0287` — HMAC-SHA256 under an HKDF pepper, legacy rows still verify and upgrade on use; TOTP replay refused by a monotonic per-user step claim. `tests/test_mfa.py::TestBackupCodePepper`, `::TestTotpReplayProtection` |
+| V-08 `_reject_public` trusts header presence | **Fixed** | `85d6ba6` — value-bound constant-time comparison; absence of a configured secret keeps the (documented, weaker) presence fallback. `tests/test_hook_secret.py::TestEdgeHeaderIsValueBound` |
+| V-09 unauthenticated analytics writes | **Accepted** | No code change: embeds must stay unauthenticated and the counters are display-only. Bounds enforced by `tests/test_analytics.py::TestAnalyticsEventValidation` and `::test_per_file_limit_holds_when_redis_down`; reopens if analytics ever feeds a price, ranking or payout |
 | V-10 `/auth/setup` self-promotion | Fixed | `a45e5f1` + the preview guard in `6fed27c` |
-| V-11 verify/reset secrets derived from `JWT_SECRET` | **Open** | `app/config.py` |
+| V-11 verify/reset secrets derived from `JWT_SECRET` | **Fixed** | `ef6393b` — HKDF per-purpose keys; the `or jwt_secret` fallback that signed reset links with the session key is gone. `tests/test_key_derivation.py` |
 | V-12 in-process fallbacks | Open (info) | Now logged; also a TCDN-AI gap (see `docs/TCDN-AI-ROADMAP.md` gap 5) |
-| V-13 audit archives in `dist/` | **Open** | three `dist/torrentcdn-audit-*.zip` still tracked |
-| V-14 `minioadmin` default | **Open** | see A-09 |
+| V-13 audit archives in `dist/` | **Fixed** | `1d52f5d` untracked them and ignored `dist/`; nothing `.zip` is in the index today. Still in history |
+| V-14 `minioadmin` default in compose | **Fixed** | `cf2c79b` — `MINIO_ROOT_USER` is `${VAR:?}` like the password; the CI jobs and DAST workflow supply an explicit test value. `tests/test_compose_credentials.py` |
+| V-15 session token in `localStorage`, no CSRF model | **Open** | Added to the register 2026-11-15 (promoted from a §D.2 residual bullet). Migration is the `security/session-cookie` PR, behind a flag that defaults to today's behaviour |
 
 ## Breaking changes
 
