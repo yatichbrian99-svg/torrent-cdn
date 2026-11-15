@@ -631,8 +631,12 @@ use `REDIS_PREFIX` for the dispatch counter.
 | F-14 | Signed token for a non-existent user authenticates | **NOT RE-VERIFIED**. |
 | F-15 | NUL byte → 500 + stack trace | **VERIFIED FIXED** by reading the pattern (input validation before DB binding); not re-triggered. |
 
-Nine of the 34 prior claims could not be re-verified inside this read set. That
-is a coverage statement, not a doubt about the original work.
+Of the 30 prior claims checked here: **14 verified fixed**, 3 partial (V-06,
+V-10, A-06), 1 closed by supersession (A-10), 7 still open or still true
+(V-09, V-12, V-13, V-14, V-15, A-09, A-11 — of which A-09/A-11 were already
+accepted as open), and **5 could not be re-verified inside this read set**
+(V-04, V-07, V-08, V-11, F-14). The five are a coverage statement, not a doubt
+about the original work.
 
 ### 3.2 Fix-verification method
 
