@@ -62,6 +62,7 @@ jobs:
         env:
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
           POSTGRES_PASSWORD: ci-test-password
+          MINIO_ROOT_USER: ci-test-minio-user
           MINIO_ROOT_PASSWORD: ci-test-minio-password
           # Compose interpolates the WHOLE file, so the mediamtx service's
           # fail-closed ${MEDIAMTX_HOOK_SECRET:?} breaks even `up postgres redis
@@ -89,6 +90,7 @@ jobs:
         env:
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
           POSTGRES_PASSWORD: ci-test-password
+          MINIO_ROOT_USER: ci-test-minio-user
           MINIO_ROOT_PASSWORD: ci-test-minio-password
           # Compose interpolates the WHOLE file, so the mediamtx service's
           # fail-closed ${MEDIAMTX_HOOK_SECRET:?} breaks even `up postgres redis
@@ -135,6 +137,7 @@ jobs:
         env:
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
           POSTGRES_PASSWORD: ci-test-password
+          MINIO_ROOT_USER: ci-test-minio-user
           MINIO_ROOT_PASSWORD: ci-test-minio-password
           # Compose interpolates the WHOLE file, so the mediamtx service's
           # fail-closed ${MEDIAMTX_HOOK_SECRET:?} breaks even `up postgres redis
@@ -206,6 +209,7 @@ jobs:
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
           POSTGRES_USER: user
           POSTGRES_PASSWORD: ci-test-password
+          MINIO_ROOT_USER: ci-test-minio-user
           MINIO_ROOT_PASSWORD: ci-test-minio-password
           MEDIAMTX_HOOK_SECRET: "ci-test-hook-secret"
         # `pg_isready` is run INSIDE the container rather than on the runner:
@@ -264,6 +268,7 @@ jobs:
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
           POSTGRES_USER: user
           POSTGRES_PASSWORD: ci-test-password
+          MINIO_ROOT_USER: ci-test-minio-user
           MINIO_ROOT_PASSWORD: ci-test-minio-password
           MEDIAMTX_HOOK_SECRET: "ci-test-hook-secret"
           REDIS_URL: redis://127.0.0.1:6379/0
@@ -356,6 +361,7 @@ jobs:
         env:
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
           POSTGRES_PASSWORD: ci-test-password
+          MINIO_ROOT_USER: ci-test-minio-user
           MINIO_ROOT_PASSWORD: ci-test-minio-password
           MEDIAMTX_HOOK_SECRET: "ci-test-hook-secret"
         run: docker compose down -v
