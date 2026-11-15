@@ -81,8 +81,15 @@ for one event.
 - **Trigger:** `absent` continuously for `NODE_EVICTION_SECONDS` (default
   604 800 = 7 days). Configurable, and deliberately long: a volunteer's GPU is
   off for a week over a holiday, and evicting them is a support ticket.
-- **Action:** set `retired_at` on the node. Excluded from placement, from
-  `/status` listings and from the console's default view. **The row is kept** —
+- **Two stages, because the decision asked for both an automatic 7-day eviction
+  and an admin-triggered retirement with an audit row.** Stage 1, the sweep, sets
+  `presence='evicted'`: the node leaves placement, `/status` and the console's
+  default view, with no human involved. Stage 2, `retired_at`, is an admin action
+  (`node.retired` audit row) for nodes that are not coming back — it is the
+  durable statement, so it is the one that is attributable to a person.
+- **Holds and earnings are never touched by either stage.** A node with an
+  unsettled job, a pending payout or a non-zero balance is skipped, with the
+  reason logged once, and the admin action refuses rather than overriding. **The row is kept** —
   `record_node_billing`, reputation and settlement history reference it, and
   hard-deleting a node would either cascade or orphan money records. `retired_at`
   copies the idiom `ai/keyring.py` already uses for keys (`retired_at` +
@@ -110,11 +117,12 @@ A hung worker process that keeps beating is `present` and `healthy` and will be
 selected. The cheapest real signal: **a monotonic work counter in the beat**
 (`jobs_completed_since_boot`, `started_at`). If the counter is static across three
 beats while jobs are being dispatched to that node, the coordinator marks
-`suspect` (not `absent` — it did not go away, it stopped progressing) and the
-console surfaces it. `suspect` does *not* remove it from placement in the first
-release; that would be a behavioural change with no test behind it. Recorded here
-as the follow-up, with the honest note that until it exists, "healthy" means
-"beating", nothing more.
+`suspect` (not `absent` — it did not go away, it stopped progressing).
+**Decided: `suspect` leaves placement**, with the transition logged once and the
+console showing it. That makes the work counter part of this release rather than
+a follow-up, and it needs its own test (static counter + dispatched jobs → the
+node is not selected on the next placement). Until it exists, "healthy" means
+"beating", nothing more — which is exactly why it is in scope.
 
 ## 6. Files this touches, and the overlap
 
@@ -156,15 +164,20 @@ Each one exists because the corresponding bug is in the tree today:
    reaper, because "we forgot to exclude the one case that matters" is the failure
    mode that costs money.
 
-## 8. Open questions for you
+## 8. Decisions (settled 2026-11-15)
 
-1. **7 days** for eviction — or something else? It is one constant, but it is a
-   product decision about volunteers, not a technical one.
-2. **`suspect` in or out of placement** in the first release (§5)? Out is safer
-   and simpler; in is more useful.
-3. **Does an admin need immediate retirement** (§4 operator surface), or is "wait
-   7 days" enough for now? If yes, it is a new admin route and a new negative
-   authz test.
+1. **Eviction after 7 days of silence** — confirmed, one constant
+   (`TCDN_AI_NODE_EVICTION_SECONDS`, default 604 800).
+2. **`suspect` is out of placement** — not the tentative "surfaced but still
+   selectable" in §5. A node that is beating but not progressing gets no jobs,
+   and the transition is logged once. This makes the work counter in §5 part of
+   the release, not a follow-up.
+3. **Retirement is admin-triggered with an audit row** (`node.retired`), not a
+   silent sweep action, and it **never touches holds or earnings**: a node with an
+   unsettled job, a pending payout or a non-zero balance is skipped by both the
+   sweep and the admin action, with the reason logged. The admin route needs a
+   negative authz test (non-admin, another owner's node), like every other admin
+   action.
 
 ## 9. Not verifiable from the repo
 

@@ -194,7 +194,22 @@ Merge order implication: `service.py` is the one hot file — #71 must land firs
 and this PR branches off the post-#71 main and rebases if B2 or B3 also touch it
 (they do; B2 and B3 are queued behind this one for that reason).
 
-## 7. Things I could not verify from the repo
+## 7. Scope split (settled 2026-11-15)
+
+The hardcoded `relay_reachable: True` / `queue_depth: 0` in
+`scripts/ai_worker.py` ships as its **own small PR** with the failing test first
+(a worker whose relay is unreachable must report `healthy=false` and be skipped
+by placement). It is a worker-payload bug with a placement consequence; it does
+not need a Redis schema change to fix.
+
+**D2 (one namespace) and D3 (atomic `INCR`+`EXPIRE`) land here, in B1**, not in
+that PR. B1 is what changes the key schema, and it already carries the
+`redis_cache.py` / `ratelimit.py` surface and the two-instance harness; splitting
+a cross-key rename into a worker-payload PR would need two unrelated test lanes
+changed for one change. Ordering inside B1: D2 with its dual-read window first
+(it touches live keys), then D3, then D1/D4/D5.
+
+## 8. Things I could not verify from the repo
 
 - **Whether Render runs one instance or more.** Nothing in `render.yaml` sets a
   replica count, and the dashboard is the source of truth. Every `N × cap`

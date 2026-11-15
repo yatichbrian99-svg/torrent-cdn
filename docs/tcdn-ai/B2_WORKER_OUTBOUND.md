@@ -114,27 +114,25 @@ happens on two instances.
 Deliberately **not** touched: `requirements*.lock` (deviation #7), the Docker
 image, workflows. A dependency-free PR keeps this off #73's file list.
 
-## 7. Open questions for you
+## 7. Decisions (settled 2026-11-15)
 
-1. **Keep the registration `transport` field at all?** I would keep it as a hint
-   and never as the source of truth (deviation #2). The alternative is dropping
-   it from the payload entirely and making pull purely emergent, which is
-   stricter but means a worker cannot say what it intends to do.
-2. **One job per pull node, enforced** (deviation #6)? It costs throughput per
-   worker and buys an inspectable invariant. A volunteer with a big GPU might
-   reasonably want 2.
-3. **The 25 s park vs the proxy's idle timeout.** Vercel/Render edge timeouts are
-   not visible in this repo; 25 s is chosen to stay under the common 30 s and is
-   a constant, so staging measures it once and the number is set there. If you
-   already know the edge timeout, say it and I will set the constant from it.
-4. **Does the frames upload need its own ticket?** Today the push reply carries
-   the frames for that request; under pull, `job_id` + a node-signed body is the
-   only binding. I would add the job's `jti` to the signature (deviation #8's
-   domain widened to cover the upload) rather than mint a new credential.
+1. **Registration `transport`** → kept as a **display/operator-intent hint only**;
+   placement eligibility comes from the live park key (deviation #2 confirmed).
+2. **One job per pull node** → **enforced** by placement, not advertised
+   (deviation #6 confirmed). Worker-side queues stay out; a worker that wants
+   more throughput runs more than one node identity.
+3. **Park constant** → **25 s, configurable** (`TCDN_AI_PULL_PARK_SECONDS`).
+   Workers connect **directly to the API host, never through the Vercel
+   rewrite**, so the relevant idle timeout is Render's, not Vercel's — which the
+   earlier version of this note got wrong by measuring the wrong path. Staging
+   measures it through each path and the observed number is recorded here and in
+   `docs/DEPLOY_LOG.md` before this ships.
+4. **Frames upload binding** → the job's `jti` goes into the node signature
+   (deviation #8's domain widened to cover the upload). No new credential.
 
 ## 8. Not verifiable from the repo
 
-- Vercel and Render edge idle timeouts, and whether Render's managed Redis allows
+- Render's (and the API host's) edge idle timeout, and whether Render's managed Redis allows
   blocking commands (`BRPOP`) for the 25 s the design needs. Both are
   infrastructure properties, measurable only on staging.
 - Whether volunteers' networks survive a 25 s idle TCP connection (NAT rebinding
