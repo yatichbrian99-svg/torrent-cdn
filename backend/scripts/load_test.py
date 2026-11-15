@@ -7,12 +7,13 @@ that touch the databases:
     GET /files/public/{id}        Redis rate-limit + cache GET (→ Postgres on miss)
     GET /analytics/public/{id}    Redis rate-limit + Postgres aggregate query
 
-Every simulated person sends its own X-Forwarded-For IP. The production
-backend runs with TRUSTED_PROXIES unset (legacy mode), so it trusts the first
-XFF entry from any peer and treats each IP as a distinct client — the same way
-real viewers arriving through the Vercel proxy appear. Without this, every
-request would share one real IP and trip the per-IP global burst limiter
-(120 req / 10 s), which measures ONE user, not the stack.
+Every simulated person sends its own X-Forwarded-For IP so the run measures
+the stack rather than one client. This script sends exactly the entry the
+backend counts (`TRUSTED_PROXY_HOPS` from the right), so against a production
+backend set TRUSTED_PROXY_HOPS=2: the app then reads the SECOND entry from the
+right, which is this script's forged client address. Without that it keys every
+request on the proxy's single IP and the per-IP global burst limiter measures
+ONE user, not the stack.
 
 SAFETY:
 - Read-only GETs only. No writes, no analytics events, no data mutation.

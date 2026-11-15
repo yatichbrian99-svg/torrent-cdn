@@ -106,31 +106,45 @@ class Settings(BaseSettings):
     # CORS
     cors_origins: str = "http://localhost:3000,http://frontend:3000"
     trusted_hosts: str = "localhost,127.0.0.1,frontend,*.onrender.com,*.vercel.app"
-    # Trusted reverse proxies that set X-Forwarded-For for proxied traffic
-    # (Vercel edge, a CDN, Caddy, the e2e local proxy...) — comma-separated
-    # IPs and/or CIDRs. get_client_ip() only parses XFF when the DIRECT peer is
-    # one of these; a request arriving from any other source is rate-limited by
-    # its peer IP, because a client connecting straight to this backend can
-    # forge XFF to rotate past per-IP limits. When empty, the legacy behavior
-    # is kept (first XFF entry trusted from any peer) with a production startup
-    # warning — see get_settings().
-    trusted_proxies: str = ""
+    # How many reverse proxies sit between the public internet and this
+    # process. get_client_ip() reads the Nth entry FROM THE RIGHT of
+    # X-Forwarded-For and nothing else, so a client-supplied entry on the left
+    # can never become "the client".
+    #
+    # Verified chain (2026-11, see docs/security/ASSESSMENT.md §V-03):
+    #   client → Cloudflare edge → Render load balancer → this process
+    # Render APPENDS the connecting IP and never strips an inbound header, and
+    # Cloudflare appends the client's real IP, so the header arrives as
+    #   <client>, <cloudflare edge>
+    # and the socket peer is a private 10.x Render address. Hence 2.
+    #
+    # 0 (the default) trusts NOTHING: the socket peer is used and X-Forwarded-For
+    # is ignored entirely. That is safe behind a proxy but collapses every user
+    # into the proxy's single bucket, so production must set it explicitly.
+    # If the header carries fewer entries than the configured hops, the peer is
+    # used (never an earlier, client-influenced entry).
+    trusted_proxy_hops: int = 0
+
+    # Extra proxies this deployment's OWN same-origin frontend inserts when it
+    # proxies a request here (the Vercel rewrite: browser → Vercel edge →
+    # Cloudflare → Render). Only applied to requests that carry a VALID
+    # EDGE_PROXY_AUTH header — the shared secret, so the extra hop cannot be
+    # claimed by a client. Set to 0 if the frontend stops proxying.
+    edge_proxy_auth_hops: int = 1
 
     # Same-origin proxy authentication (EDGE_PROXY_AUTH). The app's own
     # frontend middleware injects this shared secret as the
     # `x-edge-proxy-auth` header on every request it proxies to this backend
-    # (Vercel rewrite → Render). When a request carries the correct secret,
-    # get_client_ip() takes the RIGHTMOST valid X-Forwarded-For entry — the
-    # client IP as seen by the edge — instead of doing the trusted-proxy
-    # network walk. This is what makes per-IP rate limiting work behind the
-    # Vercel proxy: Vercel's egress IPs are dynamic and never published, so
-    # they cannot be allow-listed in TRUSTED_PROXIES — and when the walk
-    # stops at an unlisted edge hop, EVERY user collapses into ONE shared
-    # rate-limit bucket (the 429-everywhere bug). The secret is unforgeable
-    # by clients, and the rightmost-entry rule means a forged client-supplied
-    # XFF entry (left of Vercel's appended hop) is never believed. Must be a
-    # long random string; set the SAME value on frontend (EDGE_PROXY_AUTH)
-    # and backend. Empty = feature off, legacy behavior preserved.
+    # (Vercel rewrite → Render). A request carrying the correct secret is
+    # known to have passed through our frontend, so get_client_ip() counts
+    # `edge_proxy_auth_hops` extra hops for it — the browser is then one entry
+    # further from the right than it is for a direct request. Without it, all
+    # browser traffic resolves to the Vercel egress hop (dynamic, unpublished,
+    # cannot be hop-counted away) and every user shares one rate-limit bucket.
+    # The secret is unforgeable by clients, so they cannot claim the extra hop
+    # and shift the count onto an entry they control. Must be a long random
+    # string; set the SAME value on frontend (EDGE_PROXY_AUTH) and backend.
+    # Empty = the extra hop can never be claimed.
     edge_proxy_auth: str = ""
 
     # Live stack (mediamtx / RTMP) — shared with the worker in local-dev only.
@@ -314,19 +328,31 @@ def get_settings() -> Settings:
                 "Set REDIS_URL to your managed Redis connection string in production.",
                 redis_url or "unset",
             )
-        # Per-IP rate limits resolve the client from X-Forwarded-For only when
-        # the request arrived from a TRUSTED proxy (TRUSTED_PROXIES). Unset,
-        # the first XFF entry is trusted from ANY peer — a client hitting this
-        # backend directly (Render exposes the onrender.com URL publicly) can
-        # forge the header to rotate past login/register/upload limits. Fail
-        # loudly so an operator who forgot it sees the warning before an
-        # attacker does; Vercel's current edge CIDRs are published at
-        # https://vercel.com/docs/edge-network/regions#ip-ranges.
-        if not settings.trusted_proxies:
+        # Per-IP rate limits resolve the client from the Nth X-Forwarded-For
+        # entry from the right (TRUSTED_PROXY_HOPS). These are warnings, not
+        # boot failures: a wrong count degrades rate limiting (everyone shares
+        # the proxy's bucket, or limits key on the wrong hop) rather than
+        # opening an attack path — the resolver itself ignores a forged leading
+        # entry, which is what made the old TRUSTED_PROXIES scheme exploitable.
+        if settings.trusted_proxy_hops < 1:
             logger.warning(
-                "TRUSTED_PROXIES is unset — X-Forwarded-For is trusted from any peer "
-                "(spoofable by direct connections to this backend). Set it to your "
-                "proxy's CIDRs to make per-IP rate limits forgery-resistant."
+                "TRUSTED_PROXY_HOPS is %d — X-Forwarded-For is ignored and every request "
+                "is keyed on the socket peer. Behind Render (Cloudflare + Render LB) that "
+                "is Render's private proxy address, i.e. ONE shared rate-limit bucket for "
+                "all users. Set TRUSTED_PROXY_HOPS=2.",
+                settings.trusted_proxy_hops,
+            )
+        elif settings.trusted_proxy_hops != 2:
+            logger.warning(
+                "TRUSTED_PROXY_HOPS=%d — the verified Render chain (client → Cloudflare → "
+                "Render load balancer → app) has 2 hops. Re-probe before changing this.",
+                settings.trusted_proxy_hops,
+            )
+        if not settings.edge_proxy_auth:
+            logger.warning(
+                "EDGE_PROXY_AUTH is unset — requests proxied by our own Vercel frontend "
+                "cannot be identified, so they resolve to the Vercel egress hop instead of "
+                "the browser. Rate limits then bucket all proxied traffic together."
             )
         # Settings that make a production deploy unsafe on their own. These
         # REFUSE TO BOOT rather than logging an error: an error line scrolls past

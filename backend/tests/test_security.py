@@ -261,16 +261,19 @@ class TestLoginLockout:
         assert resp.status_code == 200
         mock_redis.delete.assert_any_call(rate_key)
 
-    def test_lockout_keyed_on_xff_client_ip(self, client, mock_conn, mock_redis):
-        """Behind a proxy, X-Forwarded-For (real client) drives the lockout key,
-        not the proxy's varying edge IP (request.client.host)."""
+    def test_lockout_keyed_on_xff_client_ip(self, client, mock_conn, mock_redis, monkeypatch):
+        """Behind Render's two proxies, the X-Forwarded-For client drives the
+        lockout key, not the shared proxy hop (request.client.host)."""
+        from app.config import get_settings
+
+        monkeypatch.setattr(get_settings(), "trusted_proxy_hops", 2)
         rate_key = "login_attempts:203.0.113.9:user@example.com"
         mock_redis.get.side_effect = lambda key: "5" if key == rate_key else None
 
         resp = client.post(
             self.LOGIN_URL,
             json={"email": "user@example.com", "password": "wrongPass1"},
-            headers={"X-Forwarded-For": "203.0.113.9, 10.0.0.1"},
+            headers={"X-Forwarded-For": "203.0.113.9, 198.51.100.1"},
         )
         assert resp.status_code == 429
         assert "Too many login attempts" in resp.json()["detail"]
@@ -287,167 +290,191 @@ class TestLoginLockout:
         )
         assert resp.status_code == 429  # keyed on the peer (testclient), not the junk
 
-    def test_forged_xff_ignored_when_peer_untrusted(self, client, mock_conn, mock_redis, monkeypatch):
-        """With TRUSTED_PROXIES configured, a request that did NOT arrive from a
-        trusted proxy is rate-limited by its peer IP — a forged X-Forwarded-For
-        can't rotate the lockout key. (The TestClient peer 'testclient' is not
-        a trusted proxy, exactly like a direct connection to the backend.)"""
+    def test_forged_xff_ignored_when_no_hops_configured(
+        self, client, mock_conn, mock_redis, monkeypatch
+    ):
+        """With TRUSTED_PROXY_HOPS=0 nothing is trusted to have written XFF, so
+        the peer IP keys the lockout — a forged header can't rotate it."""
         from app.config import get_settings
 
-        monkeypatch.setattr(get_settings(), "trusted_proxies", "198.51.100.0/24")
+        monkeypatch.setattr(get_settings(), "trusted_proxy_hops", 0)
         rate_key = "login_attempts:testclient:user@example.com"  # peer, NOT the forged IP
         mock_redis.get.side_effect = lambda key: "5" if key == rate_key else None
 
         resp = client.post(
             self.LOGIN_URL,
             json={"email": "user@example.com", "password": "wrongPass1"},
-            headers={"X-Forwarded-For": "1.2.3.4"},  # forged — peer is untrusted
+            headers={"X-Forwarded-For": "1.2.3.4"},  # forged — nothing trusts XFF
         )
         assert resp.status_code == 429
         assert "Too many login attempts" in resp.json()["detail"]
 
 
 class TestGetClientIp:
-    """get_client_ip() must prefer the first X-Forwarded-For entry (real client
-    behind Vercel), strip ports, reject forged junk, and fall back to the peer."""
+    """get_client_ip() resolves the client by HOP COUNT from the right of
+    X-Forwarded-For (verified Render chain: client → Cloudflare → Render LB →
+    app, so 2 hops). A client-supplied leftmost entry is never believed, and a
+    header that is shorter than the configured chain falls back to the socket
+    peer rather than guessing."""
 
     @staticmethod
-    def _make_request(xff: str | None = None, peer: str = "198.51.100.10"):
+    def _make_request(xff: str | None = None, peer: str = "198.51.100.10", auth: str | None = None):
         from starlette.requests import Request
 
         headers = []
         if xff is not None:
             headers.append((b"x-forwarded-for", xff.encode()))
-        scope = {"type": "http", "headers": headers, "client": (peer, 12345)}
-        return Request(scope)
-
-    def test_uses_first_xff_entry(self):
-        from app.security import get_client_ip
-
-        req = self._make_request(xff="203.0.113.9, 10.0.0.1, 172.16.0.1")
-        assert get_client_ip(req) == "203.0.113.9"
-
-    def test_strips_ipv4_port(self):
-        from app.security import get_client_ip
-
-        req = self._make_request(xff="203.0.113.9:5678")
-        assert get_client_ip(req) == "203.0.113.9"
-
-    def test_ipv6_address_preserved(self):
-        from app.security import get_client_ip
-
-        req = self._make_request(xff="2001:db8::1")
-        assert get_client_ip(req) == "2001:db8::1"
-
-    def test_malformed_xff_falls_back_to_peer(self):
-        from app.security import get_client_ip
-
-        req = self._make_request(xff="not-an-ip<script>")
-        assert get_client_ip(req) == "198.51.100.10"
-
-    def test_missing_xff_falls_back_to_peer(self):
-        from app.security import get_client_ip
-
-        req = self._make_request(xff=None)
-        assert get_client_ip(req) == "198.51.100.10"
-
-    def test_no_client_falls_back_to_unknown(self):
-        from app.security import get_client_ip
-
-        req = self._make_request(xff=None, peer=None)
-        assert get_client_ip(req) == "unknown"
-
-
-class TestTrustedProxyXff:
-    """With TRUSTED_PROXIES configured, X-Forwarded-For is only parsed when the
-    DIRECT peer is a trusted proxy, and the chain is walked right-to-left — a
-    direct client's forged header is ignored entirely (the rate-limit forgery
-    fix), while legitimately proxied traffic still resolves the real client."""
-
-    TRUSTED = "198.51.100.0/24, 10.0.0.0/8"
-
-    @staticmethod
-    def _make_request(xff: str | None = None, peer: str = "198.51.100.10"):
-        from starlette.requests import Request
-
-        headers = []
-        if xff is not None:
-            headers.append((b"x-forwarded-for", xff.encode()))
+        if auth is not None:
+            headers.append((b"x-edge-proxy-auth", auth.encode()))
         scope = {"type": "http", "headers": headers, "client": (peer, 12345)}
         return Request(scope)
 
     @staticmethod
-    def _enable(monkeypatch):
-        from app.config import get_settings
+    def _patch(monkeypatch, hops: int = 2, edge_secret: str = "", auth_hops: int = 1):
+        """Point app.security's get_settings() at a per-test namespace
+        (config.get_settings is lru_cached — env patches can't reach it)."""
+        from types import SimpleNamespace
 
-        monkeypatch.setattr(
-            get_settings(), "trusted_proxies", TestTrustedProxyXff.TRUSTED
+        from app import security
+
+        ns = SimpleNamespace(
+            trusted_proxy_hops=hops,
+            edge_proxy_auth=edge_secret,
+            edge_proxy_auth_hops=auth_hops,
         )
+        monkeypatch.setattr(security, "get_settings", lambda: ns)
+        return security
 
-    def test_untrusted_peer_ignores_xff_entirely(self, monkeypatch):
-        """Direct connection (peer NOT a trusted proxy) → peer wins; a forged
-        X-Forwarded-For cannot rotate the rate-limit key."""
-        from app.security import get_client_ip
+    def test_zero_hops_ignores_xff_entirely(self, monkeypatch):
+        """TRUSTED_PROXY_HOPS=0 trusts nothing — the peer wins, XFF is unused."""
+        sec = self._patch(monkeypatch, hops=0)
+        req = self._make_request(xff="1.2.3.4, 5.6.7.8")
+        assert sec.get_client_ip(req) == "198.51.100.10"
 
-        self._enable(monkeypatch)
-        req = self._make_request(xff="1.2.3.4, 5.6.7.8", peer="203.0.113.50")
-        assert get_client_ip(req) == "203.0.113.50"
+    def test_two_hops_takes_second_entry_from_right(self, monkeypatch):
+        """The verified Render shape: `<client>, <cloudflare edge>` → client."""
+        sec = self._patch(monkeypatch, hops=2)
+        req = self._make_request(xff="99.61.165.29, 104.22.17.40")
+        assert sec.get_client_ip(req) == "99.61.165.29"
 
-    def test_trusted_peer_uses_rightmost_untrusted_entry(self, monkeypatch):
-        """Behind a trusted proxy, the rightmost non-proxy entry is the client —
-        a client-supplied forged entry left of it is ignored."""
-        from app.security import get_client_ip
+    def test_forged_leading_entries_do_not_change_the_result(self, monkeypatch):
+        """A client can prepend anything; only the Nth-from-right entry counts."""
+        sec = self._patch(monkeypatch, hops=2)
+        req = self._make_request(
+            xff="8.8.8.8, 1.1.1.1, 203.0.113.9, 104.22.17.40"
+        )
+        assert sec.get_client_ip(req) == "203.0.113.9"
 
-        self._enable(monkeypatch)
-        req = self._make_request(xff="1.2.3.4, 203.0.113.9", peer="198.51.100.10")
-        assert get_client_ip(req) == "203.0.113.9"
+    def test_header_shorter_than_chain_falls_back_to_peer(self, monkeypatch):
+        """Fewer entries than the configured hops → peer, never an earlier entry."""
+        sec = self._patch(monkeypatch, hops=2)
+        req = self._make_request(xff="203.0.113.9", peer="10.0.0.7")
+        assert sec.get_client_ip(req) == "10.0.0.7"
 
-    def test_trusted_peer_skips_trusted_proxy_hops(self, monkeypatch):
-        """A trusted intermediate hop in the chain is skipped; the first
-        untrusted entry to its left is the real client."""
-        from app.security import get_client_ip
+    def test_missing_xff_falls_back_to_peer(self, monkeypatch):
+        sec = self._patch(monkeypatch, hops=2)
+        req = self._make_request(xff=None, peer="10.0.0.7")
+        assert sec.get_client_ip(req) == "10.0.0.7"
 
-        self._enable(monkeypatch)
-        req = self._make_request(xff="203.0.113.9, 10.1.2.3", peer="198.51.100.10")
-        assert get_client_ip(req) == "203.0.113.9"
+    def test_unparseable_selected_entry_falls_back_to_peer(self, monkeypatch):
+        """Junk at the counted position can't poison a rate-limit key."""
+        sec = self._patch(monkeypatch, hops=2)
+        req = self._make_request(xff="not-an-ip<script>, 203.0.113.9", peer="10.0.0.7")
+        assert sec.get_client_ip(req) == "10.0.0.7"
 
-    def test_trusted_peer_single_entry_is_the_client(self, monkeypatch):
-        from app.security import get_client_ip
+    def test_strips_ipv4_port(self, monkeypatch):
+        sec = self._patch(monkeypatch, hops=2)
+        req = self._make_request(xff="203.0.113.9:5678, 104.22.17.40")
+        assert sec.get_client_ip(req) == "203.0.113.9"
 
-        self._enable(monkeypatch)
-        req = self._make_request(xff="203.0.113.9", peer="198.51.100.10")
-        assert get_client_ip(req) == "203.0.113.9"
+    def test_ipv6_address_preserved(self, monkeypatch):
+        sec = self._patch(monkeypatch, hops=2)
+        req = self._make_request(xff="2001:db8::1, 2606:4700::6810:1129")
+        assert sec.get_client_ip(req) == "2001:db8::1"
 
-    def test_trusted_peer_all_entries_trusted_falls_back_leftmost(self, monkeypatch):
-        """A purely internal (all-trusted) chain falls back to the leftmost entry."""
-        from app.security import get_client_ip
+    def test_no_client_falls_back_to_unknown(self, monkeypatch):
+        sec = self._patch(monkeypatch, hops=0)
+        req = self._make_request(xff=None, peer=None)
+        assert sec.get_client_ip(req) == "unknown"
 
-        self._enable(monkeypatch)
-        req = self._make_request(xff="10.1.1.1, 10.2.2.2", peer="198.51.100.10")
-        assert get_client_ip(req) == "10.1.1.1"
 
-    def test_trusted_peer_junk_entries_skipped(self, monkeypatch):
-        """Malformed entries can't poison the parse or the resulting key."""
-        from app.security import get_client_ip
+class TestEdgeProxyHops:
+    """Requests proxied by our own Vercel frontend carry one more hop
+    (browser → Vercel → Cloudflare → Render). That hop is granted ONLY to
+    requests carrying a valid EDGE_PROXY_AUTH secret, so a client cannot ask
+    for it and shift the count onto an entry it controls."""
 
-        self._enable(monkeypatch)
-        req = self._make_request(xff="1.2.3.4, not-an-ip, 203.0.113.9", peer="198.51.100.10")
-        assert get_client_ip(req) == "203.0.113.9"
+    @staticmethod
+    def _make_request(xff=None, peer="198.51.100.10", auth=None):
+        from starlette.requests import Request
 
-    def test_trusted_peer_no_xff_uses_peer(self, monkeypatch):
-        from app.security import get_client_ip
+        headers = []
+        if xff is not None:
+            headers.append((b"x-forwarded-for", xff.encode()))
+        if auth is not None:
+            headers.append((b"x-edge-proxy-auth", auth.encode()))
+        scope = {"type": "http", "headers": headers, "client": (peer, 12345)}
+        return Request(scope)
 
-        self._enable(monkeypatch)
-        req = self._make_request(xff=None, peer="198.51.100.10")
-        assert get_client_ip(req) == "198.51.100.10"
+    @staticmethod
+    def _patch(monkeypatch, auth_secret: str, hops: int = 2, auth_hops: int = 1):
+        from types import SimpleNamespace
 
-    def test_trusted_peer_ipv6_client(self, monkeypatch):
-        """IPv6 client addresses pass through untouched (colons preserved)."""
-        from app.security import get_client_ip
+        from app import security
 
-        self._enable(monkeypatch)
-        req = self._make_request(xff="2001:db8::1", peer="198.51.100.10")
-        assert get_client_ip(req) == "2001:db8::1"
+        ns = SimpleNamespace(
+            trusted_proxy_hops=hops,
+            edge_proxy_auth=auth_secret,
+            edge_proxy_auth_hops=auth_hops,
+        )
+        monkeypatch.setattr(security, "get_settings", lambda: ns)
+        return security
+
+    def test_secret_adds_the_extra_hop(self, monkeypatch):
+        sec = self._patch(monkeypatch, "s3cret")
+        req = self._make_request(
+            xff="203.0.113.9, 198.51.100.77, 104.22.17.40",
+            peer="203.0.113.200",
+            auth="s3cret",
+        )
+        assert sec.get_client_ip(req) == "203.0.113.9"
+
+    def test_wrong_secret_does_not_shift_the_count(self, monkeypatch):
+        sec = self._patch(monkeypatch, "s3cret")
+        req = self._make_request(
+            xff="203.0.113.9, 198.51.100.77, 104.22.17.40",
+            peer="203.0.113.200",
+            auth="nope",
+        )
+        # Unauthenticated → normal Render chain → entries[-2].
+        assert sec.get_client_ip(req) == "198.51.100.77"
+
+    def test_missing_header_does_not_shift_the_count(self, monkeypatch):
+        sec = self._patch(monkeypatch, "s3cret")
+        req = self._make_request(xff="203.0.113.9, 104.22.17.40", peer="203.0.113.200")
+        assert sec.get_client_ip(req) == "203.0.113.9"
+
+    def test_secret_unset_never_adds_a_hop(self, monkeypatch):
+        """EDGE_PROXY_AUTH unset → the header can never match (empty secret)."""
+        sec = self._patch(monkeypatch, "")
+        req = self._make_request(
+            xff="203.0.113.9, 198.51.100.77, 104.22.17.40",
+            peer="203.0.113.200",
+            auth="",
+        )
+        assert sec.get_client_ip(req) == "198.51.100.77"
+
+    def test_short_chain_with_secret_falls_back_to_peer(self, monkeypatch):
+        sec = self._patch(monkeypatch, "s3cret")
+        req = self._make_request(xff="203.0.113.9, 104.22.17.40", peer="10.0.0.7", auth="s3cret")
+        assert sec.get_client_ip(req) == "10.0.0.7"
+
+    def test_zero_hops_stays_zero_even_with_secret(self, monkeypatch):
+        """If the base chain is untrusted (0), the +1 hop must not resurrect
+        header parsing out of thin air."""
+        sec = self._patch(monkeypatch, "s3cret", hops=0)
+        req = self._make_request(xff="203.0.113.9, 104.22.17.40", peer="10.0.0.7", auth="s3cret")
+        assert sec.get_client_ip(req) == "10.0.0.7"
 
 
 class TestFailClosedConfig:
@@ -523,6 +550,10 @@ class TestFailClosedConfig:
         monkeypatch.setenv("APP_ENV", "production")
         monkeypatch.setenv("APP_URL", "https://www.torrentcdn.store")
         monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
+        # Production boot also requires an explicit host allow-list and a real
+        # hook secret now; set them so these tests exercise the admin gate only.
+        monkeypatch.setenv("TRUSTED_HOSTS", "www.torrentcdn.store,.onrender.com")
+        monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "test-hook-secret-0123456789")
         monkeypatch.setenv("ADMIN_SETUP_ENABLED", "true")
         monkeypatch.delenv("ADMIN_SETUP_TOKEN", raising=False)
         with pytest.raises(ValueError) as exc:
@@ -538,6 +569,10 @@ class TestFailClosedConfig:
         monkeypatch.setenv("APP_ENV", "production")
         monkeypatch.setenv("APP_URL", "https://www.torrentcdn.store")
         monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
+        # Production boot also requires an explicit host allow-list and a real
+        # hook secret now; set them so these tests exercise the admin gate only.
+        monkeypatch.setenv("TRUSTED_HOSTS", "www.torrentcdn.store,.onrender.com")
+        monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "test-hook-secret-0123456789")
         monkeypatch.setenv("ADMIN_SETUP_ENABLED", "true")
         monkeypatch.setenv("ADMIN_SETUP_TOKEN", "super-secret-bootstrap")
         with caplog.at_level(logging.ERROR, logger="app.config"):
@@ -561,6 +596,8 @@ class TestProductionAppUrlGuard:
         monkeypatch.delenv("JWT_VERIFY_SECRET", raising=False)
         monkeypatch.delenv("JWT_RESET_SECRET", raising=False)
         monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
+        monkeypatch.setenv("TRUSTED_HOSTS", "www.torrentcdn.store,.onrender.com")
+        monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "test-hook-secret-0123456789")
         from app.config import get_settings
         get_settings.cache_clear()
         return get_settings
@@ -680,48 +717,6 @@ class TestProductionAppUrlGuard:
         get_settings = self._fresh_prod_settings(monkeypatch, "https://www.torrentcdn.store")
         settings = get_settings()
         assert settings.email_verification_required is True
-        get_settings.cache_clear()
-
-
-class TestTrustedProxiesConfigGuard:
-    """In production, an unset TRUSTED_PROXIES must warn loudly: per-IP rate
-    limits keep trusting the first X-Forwarded-For entry from ANY peer, so a
-    direct connection to the backend can forge the header to rotate past
-    login/register/upload limits until the proxy CIDRs are configured."""
-
-    GOOD_SECRET = "this-is-a-32-char-secret-for-testing-only!!"
-
-    @staticmethod
-    def _fresh_prod_settings(monkeypatch):
-        from app.config import get_settings
-
-        monkeypatch.setenv("APP_ENV", "production")
-        monkeypatch.setenv("JWT_SECRET", TestTrustedProxiesConfigGuard.GOOD_SECRET)
-        monkeypatch.setenv("APP_URL", "https://www.torrentcdn.store")
-        monkeypatch.delenv("JWT_VERIFY_SECRET", raising=False)
-        monkeypatch.delenv("JWT_RESET_SECRET", raising=False)
-        monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
-        monkeypatch.delenv("TRUSTED_PROXIES", raising=False)
-        get_settings.cache_clear()
-        return get_settings
-
-    def test_unset_trusted_proxies_logs_warning(self, monkeypatch, caplog):
-        import logging
-
-        get_settings = self._fresh_prod_settings(monkeypatch)
-        with caplog.at_level(logging.WARNING, logger="app.config"):
-            get_settings()
-        assert any("TRUSTED_PROXIES is unset" in r.message for r in caplog.records)
-        get_settings.cache_clear()
-
-    def test_configured_trusted_proxies_no_warning(self, monkeypatch, caplog):
-        import logging
-
-        get_settings = self._fresh_prod_settings(monkeypatch)
-        monkeypatch.setenv("TRUSTED_PROXIES", "198.51.100.0/24, 203.0.113.0/24")
-        with caplog.at_level(logging.WARNING, logger="app.config"):
-            get_settings()
-        assert not any("TRUSTED_PROXIES is unset" in r.message for r in caplog.records)
         get_settings.cache_clear()
 
 
@@ -906,8 +901,11 @@ class TestInMemoryRateLimitFallbacks:
         assert "password reset link has been sent" in resp.json()["detail"]
 
     def test_forgot_password_in_memory_keyed_on_xff(self, client, monkeypatch):
-        """In-memory forgot-password limit keys on the X-Forwarded-For client IP."""
+        """In-memory forgot-password limit keys on the resolved XFF client IP."""
         import app.routes.auth as auth_route
+        from app.config import get_settings
+
+        monkeypatch.setattr(get_settings(), "trusted_proxy_hops", 2)
         self._disable_redis(monkeypatch, auth_route)
 
         saved = dict(auth_route._forgot_requests)
@@ -918,7 +916,7 @@ class TestInMemoryRateLimitFallbacks:
             resp = client.post(
                 self.FORGOT_URL,
                 json={"email": "user@example.com"},
-                headers={"X-Forwarded-For": "203.0.113.9"},
+                headers={"X-Forwarded-For": "203.0.113.9, 104.22.17.40"},
             )
             assert resp.status_code == 429
             assert "Please wait" in resp.json()["detail"]
@@ -1212,72 +1210,3 @@ class TestInMemoryRateLimitFallbacks:
         return None
 
 
-class TestEdgeProxyAuth:
-    """EDGE_PROXY_AUTH mode: a request carrying the shared proxy secret takes
-    the RIGHTMOST XFF entry (the edge-observed client) — this is what keeps
-    per-IP rate limiting per-USER behind the Vercel proxy, whose egress IPs
-    are dynamic and cannot be allow-listed (without it every proxied user
-    collapses into ONE shared bucket)."""
-
-    @staticmethod
-    def _make_request(xff, peer="198.51.100.10", auth=None):
-        from types import SimpleNamespace
-
-        from starlette.requests import Request
-
-        headers = []
-        if xff is not None:
-            headers.append((b"x-forwarded-for", xff.encode()))
-        if auth is not None:
-            headers.append((b"x-edge-proxy-auth", auth.encode()))
-        scope = {"type": "http", "headers": headers, "client": (peer, 12345)}
-        return Request(scope), SimpleNamespace(
-            edge_proxy_auth="", trusted_proxies=""
-        )
-
-    def _patch(self, monkeypatch, auth_secret: str):
-        """Point app.security's get_settings() at a per-test namespace
-        (config.get_settings is lru_cached — env patches can't reach it)."""
-        from types import SimpleNamespace
-
-        from app import security
-
-        ns = SimpleNamespace(edge_proxy_auth=auth_secret, trusted_proxies="")
-        monkeypatch.setattr(security, "get_settings", lambda: ns)
-        return security
-
-    def test_secret_takes_rightmost_xff(self, monkeypatch):
-        sec = self._patch(monkeypatch, "s3cret")
-        req, _ = self._make_request(
-            xff="203.0.113.9, 198.51.100.77", peer="203.0.113.200", auth="s3cret"
-        )
-        assert sec.get_client_ip(req) == "198.51.100.77"
-
-    def test_wrong_secret_ignores_header(self, monkeypatch):
-        sec = self._patch(monkeypatch, "s3cret")
-        req, _ = self._make_request(
-            xff="203.0.113.9, 198.51.100.77", peer="203.0.113.200", auth="nope"
-        )
-        # Falls back to legacy first-entry behavior (no trusted proxies set).
-        assert sec.get_client_ip(req) == "203.0.113.9"
-
-    def test_no_secret_header_unchanged(self, monkeypatch):
-        sec = self._patch(monkeypatch, "s3cret")
-        req, _ = self._make_request(xff="203.0.113.9", peer="203.0.113.200")
-        assert sec.get_client_ip(req) == "203.0.113.9"
-
-    def test_feature_off_unchanged(self, monkeypatch):
-        sec = self._patch(monkeypatch, "")
-        req, _ = self._make_request(
-            xff="203.0.113.9, 198.51.100.77", peer="203.0.113.200", auth="s3cret"
-        )
-        assert sec.get_client_ip(req) == "203.0.113.9"
-
-    def test_malformed_entries_skipped_rightmost_valid_wins(self, monkeypatch):
-        sec = self._patch(monkeypatch, "s3cret")
-        req, _ = self._make_request(
-            xff="203.0.113.9, not-an-ip, 198.51.100.77",
-            peer="203.0.113.200",
-            auth="s3cret",
-        )
-        assert sec.get_client_ip(req) == "198.51.100.77"
