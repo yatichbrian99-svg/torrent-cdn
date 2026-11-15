@@ -81,11 +81,15 @@ CREATE TABLE IF NOT EXISTS users (
     referral_code VARCHAR(20) UNIQUE,
     referred_by UUID REFERENCES users(id),
     referral_bonus_gb FLOAT DEFAULT 0,
-    -- Two-factor authentication: the base32 TOTP secret + SHA-256 hashes of the
-    -- single-use backup codes (JSON array). Both NULL until setup completes.
+    -- Two-factor authentication: the base32 TOTP secret + HMAC-SHA256 hashes
+    -- of the single-use backup codes (JSON array, keyed with an app pepper).
+    -- Both NULL until setup completes. mfa_last_totp_step is the newest
+    -- 30-second step this user has spent — a code is not replayable once its
+    -- step is recorded here (V-07).
     mfa_secret TEXT,
     mfa_enabled BOOLEAN DEFAULT FALSE,
     mfa_backup_codes TEXT,
+    mfa_last_totp_step BIGINT,
     -- Session-revocation marker (authoritative, Redis-free): bumped to NOW() on
     -- password reset / MFA enable-disable / admin privilege changes. JWTs whose
     -- iat predates this stamp are rejected, so a pre-change token can never

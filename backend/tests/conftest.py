@@ -39,7 +39,11 @@ def mock_conn():
     conn.fetch = AsyncMock(return_value=[])
     conn.fetchrow = AsyncMock(return_value=None)
     conn.fetchval = AsyncMock(return_value=0)
-    conn.execute = AsyncMock(return_value=None)
+    # asyncpg's execute() returns a status string ("UPDATE 1", "UPDATE 0", …),
+    # and the app relies on it for atomic claims (share-link quota, MFA backup
+    # codes, TOTP step). Default to the "one row matched" form; a test that
+    # cares about the losing branch sets "UPDATE 0" explicitly.
+    conn.execute = AsyncMock(return_value="UPDATE 1")
 
     # Model asyncpg's transaction(): a SYNCHRONOUS call returning an async
     # context manager (calling an AsyncMock here would return a coroutine and

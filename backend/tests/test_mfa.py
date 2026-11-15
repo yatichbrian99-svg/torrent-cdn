@@ -10,6 +10,7 @@ Tests for two-factor authentication (TOTP):
 import asyncio
 import hashlib
 import json
+import time
 from unittest.mock import MagicMock
 from uuid import UUID
 
@@ -17,12 +18,14 @@ import pytest
 
 from app.mfa import (
     backup_code_matches,
+    consume_backup_code,
     create_mfa_token,
     decode_mfa_token,
     generate_backup_codes,
     generate_totp_secret,
     hash_backup_codes,
     totp_code,
+    totp_step,
     verify_totp,
 )
 
@@ -79,6 +82,112 @@ class TestBackupCodes:
     def test_wrong_code_rejected(self):
         hashes = hash_backup_codes(generate_backup_codes())
         assert backup_code_matches(hashes, "WRONGCODE1") is False
+
+
+class TestBackupCodePepper:
+    """V-07: `sha256(code)` with no pepper is offline-crackable once the table
+    leaks (10 chars from a 32-symbol alphabet, and the hashes carry no salt or
+    key). The stored form is now HMAC-SHA256 under a key derived from the app
+    secret, with the legacy form still accepted so nobody is locked out."""
+
+    def test_the_stored_hash_is_keyed_not_a_bare_sha256(self):
+        code = generate_backup_codes()[0]
+        stored = hash_backup_codes([code])[0]
+        assert stored != hashlib.sha256(code.encode()).hexdigest()
+        assert stored.startswith("hmac-sha256$")
+
+    def test_a_bare_sha256_hash_stored_before_the_change_still_verifies(self):
+        code = "ABCDEFGHJK"
+        legacy = [hashlib.sha256(code.encode()).hexdigest()]
+        assert backup_code_matches(legacy, code) is True
+
+    def test_a_legacy_hash_is_upgraded_and_consumed(self):
+        code = "ABCDEFGHJK"
+        legacy = hashlib.sha256(code.encode()).hexdigest()
+        remaining = consume_backup_code([legacy, "hmac-sha256$deadbeef"], code)
+        assert remaining == ["hmac-sha256$deadbeef"]
+
+    def test_hashes_do_not_transfer_between_installations(self, monkeypatch):
+        """A leak from one deployment is worthless against another: the pepper
+        is the app secret, so the same code hashes differently."""
+        from app.config import get_settings
+
+        code = generate_backup_codes()[0]
+        stored = hash_backup_codes([code])
+        monkeypatch.setattr(get_settings(), "jwt_secret", "y" * 40)
+        assert backup_code_matches(stored, code) is False
+
+
+class TestTotpReplayProtection:
+    """V-07 (second half): a TOTP value is valid for the whole 30-second step
+    plus the ±1 window, so it could be replayed by anyone who observed it.
+    `totp_step` names the step that matched, and a claim on that step is
+    monotonic per user."""
+
+    LOGIN_URL = "/auth/login"
+    CONFIRM_URL = "/auth/mfa/confirm"
+    USER = "11111111-1111-4111-8111-111111111111"
+
+    def _login(self, client, mock_conn):
+        from app.auth import hash_password
+
+        secret = generate_totp_secret()
+        mock_conn.fetchrow.return_value = {
+            "id": UUID(self.USER),
+            "email": "user@example.com",
+            "password_hash": hash_password("securePass123"),
+            "verified": True,
+            "mfa_enabled": True,
+        }
+        login = client.post(
+            self.LOGIN_URL,
+            json={"email": "user@example.com", "password": "securePass123"},
+        ).json()
+        return secret, login
+
+    def test_totp_step_returns_the_matched_step_boundary(self):
+        secret = generate_totp_secret()
+        now = int(time.time())
+        step = totp_step(secret, totp_code(secret, now), at_epoch=now)
+        assert step == (now // 30) * 30
+
+    def test_totp_step_is_none_for_a_wrong_code(self):
+        secret = generate_totp_secret()
+        assert totp_step(secret, "000000", at_epoch=int(time.time())) is None
+
+    def test_a_replayed_totp_code_is_refused_at_confirm(self, client, mock_conn):
+        """Login confirm with a code whose step the user already spent: the
+        claim UPDATE reports 0 rows and the response is 401, even though the
+        code is still inside its window."""
+        secret, login = self._login(client, mock_conn)
+        mock_conn.fetchrow.return_value = {
+            "mfa_enabled": True,
+            "mfa_secret": secret,
+            "mfa_backup_codes": None,
+        }
+        mock_conn.execute.return_value = "UPDATE 0"  # step already claimed
+        resp = client.post(self.CONFIRM_URL, json={
+            "mfa_token": login["mfa_token"], "code": totp_code(secret),
+        })
+        assert resp.status_code == 401
+        assert "Invalid authentication code" in resp.json()["detail"]
+
+    def test_a_fresh_totp_step_is_claimed_once(self, client, mock_conn):
+        secret, login = self._login(client, mock_conn)
+        mock_conn.fetchrow.return_value = {
+            "mfa_enabled": True,
+            "mfa_secret": secret,
+            "mfa_backup_codes": None,
+        }
+        mock_conn.execute.return_value = "UPDATE 1"
+        resp = client.post(self.CONFIRM_URL, json={
+            "mfa_token": login["mfa_token"], "code": totp_code(secret),
+        })
+        assert resp.status_code == 200
+        sql = mock_conn.execute.call_args.args[0]
+        assert "mfa_last_totp_step" in sql
+        # Monotonic claim: it only wins when the stored step is older/NULL.
+        assert "mfa_last_totp_step IS NULL OR mfa_last_totp_step <" in sql
 
 
 class TestMfaToken:
@@ -166,7 +275,11 @@ class TestLoginSecondFactor:
         })
         assert resp.status_code == 200
         assert resp.json()["access_token"]
-        mock_conn.execute.assert_not_called()  # TOTP path never touches backups
+        # The TOTP path now claims its 30-second step (V-07 replay refusal) and
+        # never touches the backup-code column.
+        sql = mock_conn.execute.call_args.args[0]
+        assert "mfa_last_totp_step" in sql
+        assert "mfa_backup_codes" not in sql
 
     def test_confirm_with_backup_code_consumes_it(self, client, mock_conn):
         _, codes = self._mfa_user(mock_conn)
@@ -190,7 +303,7 @@ class TestLoginSecondFactor:
         # (user_uuid, json_remaining_hashes, stored_raw) — the JSON is index 1.
         sql, params = mock_conn.execute.call_args.args[0], mock_conn.execute.call_args.args[1:]
         assert "mfa_backup_codes" in sql
-        used_hash = hashlib.sha256(code.encode()).hexdigest()
+        used_hash = hash_backup_codes([code])[0]
         assert used_hash not in json.loads(params[1])
         assert used_hash in json.loads(mock_conn.fetchrow.return_value["mfa_backup_codes"])
 
