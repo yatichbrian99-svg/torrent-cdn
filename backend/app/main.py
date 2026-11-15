@@ -18,7 +18,7 @@ import threading
 
 from .ai import routes as ai_routes
 from .ai.config import get_ai_settings
-from .ai.errors import AIError
+from .ai.errors import AIError, PayloadTooLarge
 from .ai.routes import ai_error_handler
 from .ai.store import AI_TABLES_DDL
 from .config import check_clock_skew
@@ -779,7 +779,14 @@ class MaxBodySizeMiddleware:
         headers below are the subset that does not depend on a per-request
         nonce — a JSON error body has no scripts to whitelist.
         """
-        response = JSONResponse({"detail": "Request too large"}, status_code=413)
+        # The TCDN-AI gateway promises OpenAI-shaped errors (SDKs branch on
+        # error.code), so its oversized-body response must keep that envelope
+        # even though it is produced out here, before any AI route runs.
+        if scope.get("path", "").startswith("/api/ai/v1"):
+            body = PayloadTooLarge("Request body too large").as_body()
+            response = JSONResponse(body, status_code=PayloadTooLarge.status_code)
+        else:
+            response = JSONResponse({"detail": "Request too large"}, status_code=413)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"

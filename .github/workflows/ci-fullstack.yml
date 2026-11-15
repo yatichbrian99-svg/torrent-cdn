@@ -95,6 +95,11 @@ jobs:
           # minio` without a value. CI-only dummy — the mediamtx service is not
           # started by this job.
           MEDIAMTX_HOOK_SECRET: "ci-test-hook-secret"
+          # Production mode refuses the localhost APP_URL default (generated
+          # links would point at localhost), so the prod-shaped smoke test gets
+          # a real-shaped origin. Nothing here resolves this host — only the
+          # links the app generates use it.
+          APP_URL: "https://ci.torrentcdn.invalid"
         run: |
           docker compose build backend
           APP_ENV="production" \

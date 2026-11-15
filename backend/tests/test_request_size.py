@@ -11,6 +11,9 @@ back 413 whether it declares its size or streams without one.
 
 from __future__ import annotations
 
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
+
 MB = 1024 * 1024
 
 
@@ -79,6 +82,33 @@ class TestPerRouteCaps:
             headers={"x-paystack-signature": "whatever"},
         )
         assert _too_large(resp)
+
+    def test_a_gateway_body_keeps_the_openai_error_envelope(self):
+        """The cap is outermost, so it answers before any AI route runs — but
+        the TCDN-AI surface promises OpenAI-shaped errors, and its SDKs branch
+        on ``error.code``. A generic ``{"detail": ...}`` there breaks them.
+
+        Driven through a minimal app so this holds with the AI flag off, which
+        is the shipped default (the full gateway route is covered by
+        ``test_ai_api.py::test_body_size_limit`` in the flag-on job).
+        """
+        from app.main import MaxBodySizeMiddleware
+
+        inner = FastAPI()
+
+        @inner.post("/api/ai/v1/placements")
+        async def _echo(request: Request):
+            return {"read": len(await request.body())}
+
+        guarded = TestClient(MaxBodySizeMiddleware(inner))
+        resp = guarded.post(
+            "/api/ai/v1/placements",
+            content=b"x" * (2 * MB),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 413
+        assert resp.json()["error"]["code"] == "body_too_large"
+        assert resp.headers["x-content-type-options"] == "nosniff"
 
     def test_the_multipart_upload_route_keeps_its_generous_ceiling(self, client, auth_headers, mock_conn):
         """The direct upload is the product; its cap stays at the old 2GB, so a

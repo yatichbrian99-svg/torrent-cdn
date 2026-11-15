@@ -529,6 +529,11 @@ jobs:
         env:
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
           APP_ENV: "production"
+          # The production config refuses to boot with the localhost default
+          # APP_URL (verification links would point at localhost), so the
+          # audit runs against the real public origin. Headers do not depend
+          # on the host, so the assertions are unchanged.
+          APP_URL: "https://www.torrentcdn.store"
 
       # AST-based SQL-injection gate: every asyncpg call must pass a plain
       # string literal with $1/$2 placeholders and values as separate args
