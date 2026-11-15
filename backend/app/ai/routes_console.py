@@ -37,6 +37,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..auth import get_current_user_id
+from ..checkout_url import is_safe_checkout_url
 from ..config import get_settings as get_host_settings
 from ..database import get_db_pool
 from . import console
@@ -478,10 +479,25 @@ async def start_checkout(
         raise HTTPException(
             status_code=502, detail="Could not start checkout. Please try again."
         )
+    # Handed to the browser as a redirect target, so it is validated first:
+    # https + Paystack's checkout host only (app/checkout_url.py). The response
+    # body is not signed, so an off-host value would make this an open redirect
+    # inside a payment flow.
+    authorization_url = payload.get("data", {}).get("authorization_url")
+    if not is_safe_checkout_url(authorization_url):
+        logger.error(
+            "paystack initialize returned an unacceptable authorization_url for "
+            "account=%s reference=%s — refusing to redirect the browser",
+            account,
+            reference,
+        )
+        raise HTTPException(
+            status_code=502, detail="Could not start checkout. Please try again."
+        )
     return {
         "mode": "test",
         "reference": reference,
-        "authorization_url": payload["data"]["authorization_url"],
+        "authorization_url": authorization_url,
         "pack_id": pack["id"],
         "credit_micro": pack["credit_micro"],
         "kes": pack["kes"],

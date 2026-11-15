@@ -26,6 +26,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..auth import get_current_user_id
+from ..checkout_url import is_safe_checkout_url
 from ..config import get_settings
 from ..database import get_db_pool, get_redis
 from ..models import BillingStatus, CheckoutRequest, CheckoutResponse
@@ -250,7 +251,21 @@ async def create_checkout(
             raise HTTPException(
                 status_code=502, detail="Checkout failed. Please try again."
             )
-        return CheckoutResponse(url=body["data"]["authorization_url"])
+        # The browser is redirected to this URL, so it is validated before it
+        # leaves the server: https + Paystack's checkout host only. The response
+        # body is not signed, so a hostile or downgraded value here would make
+        # our checkout flow an open redirect (app/checkout_url.py).
+        authorization_url = body.get("data", {}).get("authorization_url")
+        if not is_safe_checkout_url(authorization_url):
+            logger.error(
+                "Paystack initialize returned an unacceptable authorization_url "
+                "for user %s — refusing to redirect the browser",
+                user_id,
+            )
+            raise HTTPException(
+                status_code=502, detail="Checkout failed. Please try again."
+            )
+        return CheckoutResponse(url=authorization_url)
     except httpx.HTTPError as e:
         logger.error("Paystack checkout session failed for user %s: %s", user_id, e)
         raise HTTPException(

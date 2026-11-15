@@ -93,6 +93,30 @@ class TestCreateCheckout:
         assert body["metadata"] == {"user_id": str(USER_ID), "plan": "pro"}
         assert body["callback_url"].endswith("/billing?success=true")
 
+    def test_a_checkout_url_outside_paystack_is_refused(
+        self, client, auth_headers, mock_conn, monkeypatch
+    ):
+        """The browser is redirected to whatever the provider returns, so the
+        URL is validated: https + an allowlisted Paystack host. An off-host or
+        plain-http value is a provider compromise / MITM symptom (the response
+        is signed by TLS, not by the body), and handing it to a browser would
+        turn our checkout into an open redirect."""
+        mock_conn.fetchrow.return_value = {"email": "user@example.com"}
+
+        for hostile in (
+            "http://checkout.paystack.com/xyz",  # downgraded scheme
+            "https://paystack.evil.example/xyz",  # lookalike host
+            "https://checkout.paystack.com.evil.example/xyz",  # suffix confusion
+            "https://user:pass@evil.example/xyz",  # credentials smuggling
+        ):
+            fake_post, _, _ = self._fake_post(
+                {"status": True, "data": {"authorization_url": hostile}}
+            )
+            monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+            resp = client.post(self.URL, json={"plan": "pro"}, headers=auth_headers)
+            assert resp.status_code == 502, hostile
+            assert "url" not in resp.json(), hostile
+
     def test_paystack_error_returns_502(self, client, auth_headers, mock_conn, monkeypatch):
         mock_conn.fetchrow.return_value = {"email": "user@example.com"}
 
