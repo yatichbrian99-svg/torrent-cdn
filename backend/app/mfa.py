@@ -7,8 +7,9 @@ dependency-minimal (see requirements.txt). Standard 30-second window, 6 digits,
 SHA-1 — interoperable with Google Authenticator, Authy, 1Password, etc.
 
 Backup codes are single-use recovery credentials (10 × 10 chars, unambiguous
-alphabet). Only their SHA-256 hashes are stored, so a database leak never
-exposes usable codes — the same hashing stance as API keys.
+alphabet). Only HMAC-SHA256 hashes are stored, keyed with a pepper derived from
+the app secret, so a database leak exposes neither usable codes nor anything
+that can be cracked offline (V-07).
 """
 import base64
 import hashlib
@@ -23,6 +24,7 @@ import jwt
 from jwt.exceptions import InvalidTokenError
 
 from .config import get_settings
+from .keyderivation import derive_purpose_key
 
 # 10-char codes, alphabet without 0/O/1/I (no ambiguous characters when typed
 # by hand or read aloud).
@@ -49,15 +51,29 @@ def totp_code(secret: str, at_epoch: float | None = None) -> str:
     return f"{binary % 1_000_000:06d}"
 
 
+def totp_step(
+    secret: str, code: str, window: int = 1, at_epoch: float | None = None
+) -> int | None:
+    """The 30-second step boundary `code` matched, or None.
+
+    Returning the step rather than a bare bool is what makes replay refusal
+    possible: a code stays valid for its whole step plus ±`window` of drift, so
+    "the code is still correct" is not the same as "this code has not been used"
+    (V-07). The caller claims the step and refuses anything not newer.
+    """
+    if not code or len(code) != 6 or not code.isdigit():
+        return None
+    now = int(at_epoch if at_epoch is not None else time.time())
+    for step in range(-window, window + 1):
+        boundary = (now + step * 30) // 30 * 30
+        if hmac.compare_digest(totp_code(secret, now + step * 30), code):
+            return boundary
+    return None
+
+
 def verify_totp(secret: str, code: str, window: int = 1) -> bool:
     """Verify a 6-digit code with ±`window` steps (30s each) of clock drift."""
-    if not code or len(code) != 6 or not code.isdigit():
-        return False
-    now = int(time.time())
-    for step in range(-window, window + 1):
-        if hmac.compare_digest(totp_code(secret, now + step * 30), code):
-            return True
-    return False
+    return totp_step(secret, code, window=window) is not None
 
 
 def generate_backup_codes(count: int = BACKUP_CODE_COUNT) -> list[str]:
@@ -68,8 +84,38 @@ def generate_backup_codes(count: int = BACKUP_CODE_COUNT) -> list[str]:
     ]
 
 
+#: Prefix on the stored form, so a legacy bare-SHA-256 entry (written before
+#: V-07 was fixed) is distinguishable from a keyed one and can still verify.
+BACKUP_CODE_HASH_PREFIX = "hmac-sha256$"
+
+
+def _backup_code_key() -> bytes:
+    """Pepper for backup-code hashes.
+
+    Derived from `JWT_SECRET` with a purpose label instead of being the secret
+    itself: rotating the JWT secret invalidates outstanding backup codes (they
+    are re-issuable from the console, and they were going to be invalidated by
+    the session rotation that comes with the change anyway), and no other use of
+    the secret can produce this key. Read on every call, not cached, so a
+    rotation takes effect without a restart.
+    """
+    return derive_purpose_key(
+        get_settings().jwt_secret, "mfa-backup-codes"  # type: ignore[arg-type]
+    )
+
+
 def hash_backup_code(code: str) -> str:
-    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+    """HMAC-SHA256 of `code` under the app pepper — not a bare hash.
+
+    A leaked `users` table used to hand an attacker `sha256(10-char code)`: a
+    32-symbol alphabet and ~2^50 space is crackable with a GPU rig, and every
+    hash was independent evidence. Keyed, the same table is useless without the
+    app secret, which is not in the database (V-07).
+    """
+    digest = hmac.new(
+        _backup_code_key(), code.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return BACKUP_CODE_HASH_PREFIX + digest
 
 
 def hash_backup_codes(codes: list[str]) -> list[str]:
@@ -77,11 +123,44 @@ def hash_backup_codes(codes: list[str]) -> list[str]:
 
 
 def backup_code_matches(stored_hashes: list[str], code: str) -> bool:
-    """Constant-time-ish membership check of `code` against stored SHA-256 hashes."""
+    """Constant-time-ish membership check against keyed (or legacy) hashes."""
     if not code:
         return False
-    target = hash_backup_code(code)
-    return any(hmac.compare_digest(target, h) for h in stored_hashes)
+    keyed = hash_backup_code(code)
+    legacy = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    for stored in stored_hashes:
+        if not isinstance(stored, str):
+            continue
+        if stored.startswith(BACKUP_CODE_HASH_PREFIX):
+            if hmac.compare_digest(keyed, stored):
+                return True
+        elif hmac.compare_digest(legacy, stored):
+            # Pre-V-07 row: the only way it can still match. Accepted so no
+            # user loses the recovery path on deploy; removed on first use.
+            return True
+    return False
+
+
+def consume_backup_code(stored_hashes: list[str], code: str) -> list[str] | None:
+    """Remaining hashes with the matching one removed, or None if no match.
+
+    Single place that decides which stored entry a submitted code consumed, so
+    the two verification paths (login confirm and the MFA-disable flow) cannot
+    drift — one of them used to do its own bare `sha256` comparison.
+    """
+    if not code:
+        return None
+    keyed = hash_backup_code(code)
+    legacy = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    for index, stored in enumerate(stored_hashes):
+        if not isinstance(stored, str):
+            continue
+        if stored.startswith(BACKUP_CODE_HASH_PREFIX):
+            if hmac.compare_digest(keyed, stored):
+                return stored_hashes[:index] + stored_hashes[index + 1 :]
+        elif hmac.compare_digest(legacy, stored):
+            return stored_hashes[:index] + stored_hashes[index + 1 :]
+    return None
 
 
 def otpauth_uri(secret: str, email: str) -> str:
