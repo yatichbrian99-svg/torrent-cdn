@@ -11,6 +11,7 @@ MediaMTX external auth contract (v1.x, authMethod: http) — POST JSON:
 challenge flow) — we answer 401 so MediaMTX re-asks with credentials.
 """
 import hmac
+import ipaddress
 import logging
 import os
 import re
@@ -19,6 +20,7 @@ import time
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from ..config import get_settings
 from ..database import get_db_pool
 from ..live_models import hash_stream_key
 from ..live_state import (
@@ -27,6 +29,7 @@ from ..live_state import (
     register_segment,
     set_channel_meta,
 )
+from ..security import get_client_ip
 from ..security_events import record as record_event
 
 logger = logging.getLogger(__name__)
@@ -121,7 +124,54 @@ def _reject_public(request: Request) -> None:
         raise HTTPException(status_code=404, detail="Not Found")
 
 
+def _source_allowed(request: Request) -> bool:
+    """Optional source restriction (`MEDIAMTX_HOOK_ALLOWED_IPS`).
+
+    The secret must travel in a URL (MediaMTX's auth hook cannot send a header),
+    so it can end up in a proxy log; this gate means a leaked secret is not
+    enough on its own. Compared against the RESOLVED client IP — behind Render
+    the socket peer is Cloudflare, so a peer list could only name Cloudflare.
+    A malformed entry makes the whole gate fail closed rather than silently
+    allowing everyone; an empty setting (the default) leaves behaviour
+    unchanged so an existing deployment does not lose ingest on deploy.
+    """
+    raw = (get_settings().mediamtx_hook_allowed_ips or "").strip()
+    if not raw:
+        return True
+
+    def _networks():
+        networks = []
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                networks.append(ipaddress.ip_network(part, strict=False))
+            except ValueError:
+                continue
+        return networks
+
+    networks = _networks()
+    if not networks:
+        # Configured but unusable (every entry malformed) — refuse everyone.
+        logger.error(
+            "MEDIAMTX_HOOK_ALLOWED_IPS=%r contains no valid IP/CIDR — all "
+            "MediaMTX hook calls will be refused until it is fixed.",
+            raw,
+        )
+        return False
+    client_ip = get_client_ip(request)
+    try:
+        addr = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    return any(addr in net for net in networks)
+
+
 def _check_hook_secret(request: Request) -> None:
+    if not _source_allowed(request):
+        # 404, not 403: an unlisted caller learns nothing about the route.
+        raise HTTPException(status_code=404, detail="Not Found")
     secret = _hook_secret()
     if not secret:
         if os.environ.get("APP_ENV") == "production":

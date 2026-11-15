@@ -171,6 +171,20 @@ class Settings(BaseSettings):
 
     # Live stack (mediamtx / RTMP) — shared with the worker in local-dev only.
     mediamtx_hook_secret: str = _DEFAULT_HOOK_SECRET
+    # Optional source restriction for /api/internal/mediamtx/* (comma-separated
+    # IPs/CIDRs). Empty = no restriction (an existing deployment keeps working).
+    #
+    # The hook secret is the only barrier between the internet and those routes
+    # on Render, and it has to travel in a URL: MediaMTX 1.11's auth hook is a
+    # URL and cannot carry a custom header (verified against the MediaMTX docs
+    # for 1.11-1.21 — the request is a URL plus a fixed JSON body). So a proxy
+    # log somewhere will contain it. Set this to the media edge's public IP and
+    # a leaked secret alone is no longer enough to reach the hook.
+    #
+    # Checked against the RESOLVED client IP (get_client_ip / V-03), not the
+    # socket peer: the peer at the app is Cloudflare's edge, so a peer-based
+    # list could only ever name Cloudflare. A malformed entry fails closed.
+    mediamtx_hook_allowed_ips: str = ""
     live_token_rate_limit: int = 60000
     mediamtx_rtmp_bind: str = "0.0.0.0"
 

@@ -110,6 +110,50 @@ MEDIAMTX_API_PASS    = <the value bootstrap.sh printed>
 Save → backend redeploys. The dashboard's OBS card and player URLs are built
 from these, so every channel instantly shows the permanent public endpoints.
 
+### Restrict hook callers to this VM (recommended)
+
+MediaMTX 1.11's external auth hook is a **URL plus a fixed JSON body** — the
+protocol has no field for custom headers (checked against the MediaMTX
+documentation for 1.11 through 1.21). The ready/notReady hooks are shell
+commands, so they already send `X-Hook-Secret` as a header; the auth hook
+cannot, so its secret has to travel as `?secret=` and will exist in some proxy
+log. Application-side access-log redaction is already in place, but that only
+covers this app's log.
+
+Set the VM's public IP as the second gate:
+
+```
+MEDIAMTX_HOOK_ALLOWED_IPS = <the VM's public IP>
+```
+
+With that set, a leaked secret alone is not enough: a call from any other source
+is refused before the secret is even compared. It is matched against the
+**resolved client IP** (the hop-count resolver), because the socket peer on
+Render is Cloudflare, never the caller. Empty (the default) means no source
+restriction. A malformed entry fails closed — every hook call is refused until
+it is fixed, and the backend logs an error naming the variable.
+
+`grep 'IpAddress'` on the VM (or the Oracle console) gives the address; it does
+not change for an Always-Free VM unless the instance is rebuilt.
+
+### Rotating the hook secret
+
+Rotating this value stops live ingest until both sides agree, so do it in this
+order:
+
+1. Pick a moment with no live streams. Nothing revokes the old value, so both
+   sides must be updated before the next publish.
+2. Generate: `openssl rand -hex 24`.
+3. Set `MEDIAMTX_HOOK_SECRET` on the Render service (Environment → Edit → Save).
+   The backend redeploys; existing MediaMTX hooks now get 403.
+4. Put the **same** value in the VM's `.env`, then
+   `docker compose up -d --force-recreate mediamtx`.
+5. Verify: publish with ffmpeg (Step 5.3). A 200 from the auth hook in the
+   backend log (`ai`/`uvicorn` access line, secret redacted) plus the dashboard
+   going LIVE means the two sides match. A 403 means they do not — fix the VM's
+   `.env` and recreate again; do not roll Render back.
+6. `MEDIAMTX_HOOK_ALLOWED_IPS` does not change during a rotation.
+
 Also set on **Vercel** (frontend): `NEXT_PUBLIC_LIVE_HLS_ORIGIN =
 https://hls.torrentcdn.store` — it is already in `vercel.json`'s `env` block,
 so a normal push-deploy carries it; it feeds the page CSP's `connect-src` so

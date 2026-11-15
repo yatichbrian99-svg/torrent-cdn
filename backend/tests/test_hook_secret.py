@@ -75,6 +75,59 @@ class TestHookSecretComparison:
         assert "hmac.compare_digest" in source
 
 
+class TestHookSourceRestriction:
+    """The hook secret is the only thing standing between the internet and
+    ``/api/internal/mediamtx/*`` on Render, and MediaMTX 1.11's auth hook is a
+    URL — it cannot carry a header, so ``?secret=`` has to keep working and the
+    value inevitably reaches a proxy log. ``MEDIAMTX_HOOK_ALLOWED_IPS`` is the
+    second gate: when it is set, only the media edge's address may call the
+    hooks even with the correct secret. It is checked against the RESOLVED
+    client IP (V-03), not the socket peer, because the socket peer is Cloudflare.
+    """
+
+    URL = "/api/internal/mediamtx/auth"
+
+    @staticmethod
+    def _patch_setting(monkeypatch, allowed: str, client_ip: str = "203.0.113.9"):
+        from app.config import get_settings
+
+        settings = get_settings()
+        monkeypatch.setattr(settings, "mediamtx_hook_allowed_ips", allowed)
+        monkeypatch.setattr(live_internal, "get_client_ip", lambda request: client_ip)
+        return settings
+
+    def test_an_unlisted_source_is_refused_even_with_the_right_secret(self, monkeypatch):
+        self._patch_setting(monkeypatch, "198.51.100.7")
+        with pytest.raises(HTTPException) as exc:
+            live_internal._check_hook_secret(_request({"X-Hook-Secret": SECRET}))
+        # 404, not 403: an unlisted caller should not learn that the endpoint
+        # exists but is filtered.
+        assert exc.value.status_code == 404
+
+    def test_a_listed_source_with_the_right_secret_is_accepted(self, monkeypatch):
+        self._patch_setting(monkeypatch, "198.51.100.0/24, 203.0.113.9")
+        live_internal._check_hook_secret(_request({"X-Hook-Secret": SECRET}))
+
+    def test_the_query_form_is_restricted_the_same_way(self, monkeypatch):
+        self._patch_setting(monkeypatch, "198.51.100.7")
+        with pytest.raises(HTTPException) as exc:
+            live_internal._check_hook_secret(_request(query=f"secret={SECRET}".encode()))
+        assert exc.value.status_code == 404
+
+    def test_unset_means_no_source_restriction(self, monkeypatch):
+        """Default behaviour is unchanged, so an existing deployment does not
+        lose ingest when this is not configured."""
+        self._patch_setting(monkeypatch, "")
+        live_internal._check_hook_secret(_request({"X-Hook-Secret": SECRET}))
+
+    def test_a_malformed_allowlist_fails_closed(self, monkeypatch):
+        """A typo'd CIDR must not silently widen the gate to everyone."""
+        self._patch_setting(monkeypatch, "not-an-ip")
+        with pytest.raises(HTTPException) as exc:
+            live_internal._check_hook_secret(_request({"X-Hook-Secret": SECRET}))
+        assert exc.value.status_code == 404
+
+
 class TestAccessLogRedaction:
     def test_the_secret_query_value_is_redacted(self):
         assert redact_url("/api/internal/mediamtx/auth?secret=abc123&x=1") == (
