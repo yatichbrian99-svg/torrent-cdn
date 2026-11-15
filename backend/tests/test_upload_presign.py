@@ -69,6 +69,34 @@ class TestPresign:
         assert kwargs["ExpiresIn"] == upload_route.PRESIGN_URL_TTL
         _cleanup_session(data["upload_id"])
 
+    def test_presigned_url_binds_the_declared_length(self, client, auth_headers, mock_conn, mock_s3_client):
+        """The URL must be signed for the DECLARED size, not just the key.
+
+        Content-Type alone leaves the body length unsigned, so a client could
+        presign a 1 MB video and PUT a 2 GB object to the same key: the bytes
+        land in the bucket and only finalize's head_object check notices. Signing
+        ContentLength makes storage reject the wrong-length body at the edge, so
+        an oversized object is never written in the first place.
+        """
+        mock_conn.fetchrow.side_effect = [None, TEST_USER, None]
+        mock_s3_client.generate_presigned_url.return_value = "https://storage.example/put"
+
+        declared = 1024 * 1024
+        resp = client.post(
+            PRESIGN_URL,
+            headers=auth_headers,
+            json={
+                "filename": "movie.mp4",
+                "file_size": declared,
+                "content_type": "video/mp4",
+                "idempotency_key": "presign-length-key",
+            },
+        )
+        assert resp.status_code == 200
+        params = mock_s3_client.generate_presigned_url.call_args.kwargs["Params"]
+        assert params["ContentLength"] == declared
+        _cleanup_session(resp.json()["upload_id"])
+
     def test_presign_ensures_bucket_with_browser_cors(self, client, auth_headers, mock_conn, mock_s3_client):
         """The presign path bootstraps the bucket + browser-CORS rules so the
         direct browser -> storage PUT isn't blocked by CORS preflight (the
@@ -266,6 +294,39 @@ class TestPresignFinalize:
             Bucket=upload_route.settings.minio_bucket, Key=key
         )
         mock_s3_client.create_multipart_upload.assert_not_called()
+        _cleanup_session(upload_id)
+
+    def test_finalize_rechecks_quota_after_the_session_was_issued(
+        self, client, auth_headers, mock_conn, mock_s3_client, monkeypatch
+    ):
+        """A presign issued while the account was in budget must not finalize
+        after the budget is gone (another upload finishing, a plan downgrade or
+        an admin plan change between the two calls). The issue-time check is
+        advisory; finalize re-runs it and refuses, leaving the object for the
+        orphan sweep instead of recording an over-quota upload.
+        """
+        from fastapi import HTTPException
+
+        from app.routes import upload as upload_route
+
+        # presign: dedup(None) -> user -> usage.  finalize: dedup(None) -> user,
+        # then the patched usage check refuses before anything is written.
+        mock_conn.fetchrow.side_effect = [None, TEST_USER, None, None, TEST_USER]
+        upload_id = self._presign(client, auth_headers, mock_conn, mock_s3_client, size=1024)
+        mock_s3_client.head_object.return_value = {"ContentLength": 1024}
+
+        async def _over_quota(*args, **kwargs):
+            raise HTTPException(status_code=402, detail="Usage limit exceeded")
+
+        monkeypatch.setattr(upload_route, "_check_usage_limit", _over_quota)
+        resp = client.post(f"{PRESIGN_URL}/finalize/{upload_id}", headers=auth_headers)
+        assert resp.status_code == 402
+        assert "Usage limit exceeded" in resp.json()["detail"]
+        # No uploads row was created for an upload the account could not store.
+        assert not any(
+            call.args and "INSERT INTO uploads" in str(call.args[0])
+            for call in mock_conn.execute.call_args_list
+        )
         _cleanup_session(upload_id)
 
     def test_finalize_rejects_missing_object(self, client, auth_headers, mock_conn, mock_s3_client):

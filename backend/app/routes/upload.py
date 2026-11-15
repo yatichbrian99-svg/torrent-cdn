@@ -491,7 +491,11 @@ def _ensure_bucket(s3) -> None:
                         # webseed silently never engages.
                         "AllowedOrigins": ["*"],
                         "AllowedMethods": ["GET", "HEAD", "PUT"],
-                        "AllowedHeaders": ["Content-Type", "Range"],
+                        # Content-Length is signed on the presigned PUT (see
+                        # presign_upload); browsers set it from the body and
+                        # never let JS choose it, but an S3-compatible provider
+                        # may still surface it in the preflight, so allow it.
+                        "AllowedHeaders": ["Content-Type", "Content-Length", "Range"],
                         "MaxAgeSeconds": 3600,
                     }
                 ]
@@ -1826,12 +1830,21 @@ async def presign_upload(
     # ContentType is a SIGNED header: the browser MUST send exactly this value
     # in its PUT (the frontend echoes presign.content_type back). Signing it
     # guarantees the stored object's type is deterministic and never sniffed.
+    #
+    # ContentLength is signed for the same reason, one step further: with only
+    # the key and type bound, a client could presign a 1 MB video and PUT 2 GB
+    # to the same key. The bytes would land in the bucket and only
+    # presign_finalize's head_object check would notice — after the storage was
+    # paid for. Signing the length makes storage refuse a wrong-length body, so
+    # the declared size is enforced where the bytes are written, and the
+    # finalize check becomes the second line rather than the only one.
     presigned_url = s3.generate_presigned_url(
         ClientMethod="put_object",
         Params={
             "Bucket": settings.minio_bucket,
             "Key": object_key,
             "ContentType": content_type,
+            "ContentLength": body.file_size,
         },
         ExpiresIn=PRESIGN_URL_TTL,
         HttpMethod="PUT",
