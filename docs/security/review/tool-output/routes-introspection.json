@@ -1,0 +1,1893 @@
+[
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/.well-known/security.txt",
+  "name": "security_txt",
+  "module": "app.main",
+  "func": "security_txt",
+  "deps": [],
+  "doc": "RFC 9116 security contact for researchers (also served on the frontend).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/admin/analytics",
+  "name": "admin_analytics",
+  "module": "app.routes.admin",
+  "func": "admin_analytics",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Get platform-wide analytics.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/admin/health",
+  "name": "admin_health",
+  "module": "app.routes.admin",
+  "func": "admin_health",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Security + infrastructure health dashboard payload.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/admin/health/status",
+  "name": "admin_health",
+  "module": "app.routes.admin",
+  "func": "admin_health",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Security + infrastructure health dashboard payload.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/admin/stats",
+  "name": "admin_stats",
+  "module": "app.routes.admin",
+  "func": "admin_stats",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Platform-wide stats for the admin dashboard.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/admin/users",
+  "name": "admin_list_users",
+  "module": "app.routes.admin",
+  "func": "admin_list_users",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "List users with their usage stats. Paginated envelope: {users, total, page, pages}.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "DELETE"
+  ],
+  "path": "/admin/users/{user_id}",
+  "name": "admin_delete_user",
+  "module": "app.routes.admin",
+  "func": "admin_delete_user",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Delete a user and all their data. Admin accounts cannot be deleted.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/admin/users/{user_id}",
+  "name": "admin_get_user",
+  "module": "app.routes.admin",
+  "func": "admin_get_user",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Get a single user's details.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/admin/users/{user_id}/plan",
+  "name": "admin_update_plan_post",
+  "module": "app.routes.admin",
+  "func": "admin_update_plan_post",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Update a user's subscription plan (POST alias).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "PUT"
+  ],
+  "path": "/admin/users/{user_id}/plan",
+  "name": "admin_update_plan",
+  "module": "app.routes.admin",
+  "func": "admin_update_plan",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Update a user's subscription plan.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/admin/users/{user_id}/toggle-admin",
+  "name": "admin_toggle_admin",
+  "module": "app.routes.admin",
+  "func": "admin_toggle_admin",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Toggle a user's admin flag.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/admin/users/{user_id}/verify",
+  "name": "admin_verify_user",
+  "module": "app.routes.admin",
+  "func": "admin_verify_user",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Manually verify a user's email. Admin-only.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/analytics/bandwidth-history",
+  "name": "get_bandwidth_history",
+  "module": "app.routes.analytics",
+  "func": "get_bandwidth_history",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Daily origin bandwidth (GB) for the current user over the last 7 days.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/analytics/event",
+  "name": "track_event",
+  "module": "app.routes.analytics",
+  "func": "track_event",
+  "deps": [],
+  "doc": "Track an analytics event. Public endpoint \u2014 no auth required.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/analytics/public/{file_id}",
+  "name": "get_public_analytics",
+  "module": "app.routes.analytics",
+  "func": "get_public_analytics",
+  "deps": [],
+  "doc": "Public delivery stats for the demo/embed pages \u2014 no auth required.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/analytics/{file_id}",
+  "name": "get_analytics",
+  "module": "app.routes.analytics",
+  "func": "get_analytics",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Get analytics for a file. Auth required, ownership-scoped.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/admin/api-keys",
+  "name": "create_api_key",
+  "module": "app.ai.routes",
+  "func": "create_api_key",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/admin/kill-switch",
+  "name": "read_kill_switch",
+  "module": "app.ai.routes",
+  "func": "read_kill_switch",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "Current state of the money-out switch (checklist 5.9).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/admin/kill-switch",
+  "name": "set_kill_switch",
+  "module": "app.ai.routes",
+  "func": "set_kill_switch",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "Pause or resume refunds and payouts, with an audited reason.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/admin/payments-live",
+  "name": "read_payments_live",
+  "module": "app.ai.routes",
+  "func": "read_payments_live",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "Live-purchase posture: flag, allowlist size, caps and the switch.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/admin/payments-live",
+  "name": "set_payments_live",
+  "module": "app.ai.routes",
+  "func": "set_payments_live",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "Pause or resume real credit purchases (money in), with an audited reason.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/admin/refunds",
+  "name": "refund_credits",
+  "module": "app.ai.routes",
+  "func": "refund_credits",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "Credit an account as a double-entry ledger transaction (row 4.6).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/admin/verification",
+  "name": "record_verification",
+  "module": "app.ai.routes",
+  "func": "record_verification",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "Record independent execution hashes for a sampled job.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/attestations",
+  "name": "submit_attestation",
+  "module": "app.ai.routes",
+  "func": "submit_attestation",
+  "deps": [
+   "authenticate",
+   "get_coordinator",
+   "get_coordinator",
+   "enforce_body_size",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/balance",
+  "name": "balance",
+  "module": "app.ai.routes",
+  "func": "balance",
+  "deps": [
+   "authenticate",
+   "get_coordinator",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/billing/webhook",
+  "name": "payment_webhook",
+  "module": "app.ai.routes",
+  "func": "payment_webhook",
+  "deps": [
+   "get_coordinator",
+   "enforce_body_size",
+   "get_coordinator"
+  ],
+  "doc": "Signed provider webhook. No API key: the signature *is* the authority.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/console/billing/checkout",
+  "name": "start_checkout",
+  "module": "app.ai.routes_console",
+  "func": "start_checkout",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/console/billing/checkout/{reference}",
+  "name": "checkout_status",
+  "module": "app.ai.routes_console",
+  "func": "checkout_status",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/console/billing/checkout/{reference}/simulate",
+  "name": "simulate_checkout",
+  "module": "app.ai.routes_console",
+  "func": "simulate_checkout",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "Test seam: complete a simulated checkout. Never available in production.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/console/billing/packs",
+  "name": "billing_packs",
+  "module": "app.ai.routes_console",
+  "func": "billing_packs",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/console/jobs/{job_id}",
+  "name": "console_job",
+  "module": "app.ai.routes_console",
+  "func": "console_job",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/console/keys",
+  "name": "list_keys",
+  "module": "app.ai.routes_console",
+  "func": "list_keys",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/console/keys",
+  "name": "create_key",
+  "module": "app.ai.routes_console",
+  "func": "create_key",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "Mint one key. The raw value is returned here and nowhere else, ever.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/console/keys/{key_id}/revoke",
+  "name": "revoke_key",
+  "module": "app.ai.routes_console",
+  "func": "revoke_key",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/console/models",
+  "name": "console_models",
+  "module": "app.ai.routes_console",
+  "func": "console_models",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "Catalogue with tier labels. Standard is selectable; confidential is not.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/console/status",
+  "name": "console_status",
+  "module": "app.ai.routes_console",
+  "func": "console_status",
+  "deps": [
+   "get_coordinator"
+  ],
+  "doc": "Public, detail-free status with the one thing the ops page needs extra:",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/console/summary",
+  "name": "console_summary",
+  "module": "app.ai.routes_console",
+  "func": "console_summary",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/console/usage",
+  "name": "console_usage",
+  "module": "app.ai.routes_console",
+  "func": "console_usage",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/jobs/{job_id}/ack",
+  "name": "submit_ack",
+  "module": "app.ai.routes",
+  "func": "submit_ack",
+  "deps": [
+   "authenticate",
+   "get_coordinator",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/jobs/{job_id}/receipt",
+  "name": "submit_receipt",
+  "module": "app.ai.routes",
+  "func": "submit_receipt",
+  "deps": [
+   "get_coordinator",
+   "enforce_body_size",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/keys/coordinator",
+  "name": "coordinator_keys",
+  "module": "app.ai.routes",
+  "func": "coordinator_keys",
+  "deps": [
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/models",
+  "name": "list_models",
+  "module": "app.ai.routes",
+  "func": "list_models",
+  "deps": [
+   "authenticate",
+   "get_coordinator",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/nodes/heartbeat",
+  "name": "heartbeat",
+  "module": "app.ai.routes",
+  "func": "heartbeat",
+  "deps": [
+   "get_coordinator",
+   "enforce_body_size",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/nodes/register",
+  "name": "register_node",
+  "module": "app.ai.routes",
+  "func": "register_node",
+  "deps": [
+   "authenticate",
+   "get_coordinator",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/nodes/{node_id}/attestation-nonce",
+  "name": "attestation_nonce",
+  "module": "app.ai.routes",
+  "func": "attestation_nonce",
+  "deps": [
+   "authenticate",
+   "get_coordinator",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/ai/v1/placements",
+  "name": "create_placement",
+  "module": "app.ai.routes",
+  "func": "create_placement",
+  "deps": [
+   "authenticate",
+   "get_coordinator",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/status",
+  "name": "deployment_status",
+  "module": "app.ai.routes",
+  "func": "deployment_status",
+  "deps": [
+   "get_coordinator"
+  ],
+  "doc": "Unauthenticated liveness surface: build, flag, dependencies, workers.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/ai/v1/usage",
+  "name": "usage",
+  "module": "app.ai.routes",
+  "func": "usage",
+  "deps": [
+   "authenticate",
+   "get_coordinator",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/health/live",
+  "name": "live_health",
+  "module": "app.main",
+  "func": "live_health",
+  "deps": [],
+  "doc": "Live pipeline health \u2014 the coarse status a monitoring probe needs.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/internal/mediamtx/auth",
+  "name": "mediamtx_auth",
+  "module": "app.routes.live_internal",
+  "func": "mediamtx_auth",
+  "deps": [],
+  "doc": "External authentication for MediaMTX (publish + read).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/internal/mediamtx/channels/{slug}/peers",
+  "name": "channel_peer_dump",
+  "module": "app.routes.live_internal",
+  "func": "channel_peer_dump",
+  "deps": [],
+  "doc": "Internal diagnostics: peers currently active for a channel. INTERNAL",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/internal/mediamtx/ingest",
+  "name": "mediamtx_ingest",
+  "module": "app.routes.live_internal",
+  "func": "mediamtx_ingest",
+  "deps": [],
+  "doc": "Segment-registration webhook (optional hardening).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/internal/mediamtx/not-ready",
+  "name": "mediamtx_not_ready",
+  "module": "app.routes.live_internal",
+  "func": "mediamtx_not_ready",
+  "deps": [],
+  "doc": "Stream-end webhook (MediaMTX runOnNotReady hook).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/internal/mediamtx/ready",
+  "name": "mediamtx_ready",
+  "module": "app.routes.live_internal",
+  "func": "mediamtx_ready",
+  "deps": [],
+  "doc": "Stream-ready webhook (MediaMTX runOnReady hook).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/internal/mediamtx/shutdown",
+  "name": "mediamtx_shutdown",
+  "module": "app.routes.live_internal",
+  "func": "mediamtx_shutdown",
+  "deps": [],
+  "doc": "Stream-end webhook: publisher disconnected / path torn down.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/live/channels",
+  "name": "list_channels",
+  "module": "app.routes.live",
+  "func": "list_channels",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/live/channels",
+  "name": "create_channel",
+  "module": "app.routes.live",
+  "func": "create_channel",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": 201
+ },
+ {
+  "methods": [
+   "DELETE"
+  ],
+  "path": "/api/live/channels/{channel_id}",
+  "name": "delete_channel",
+  "module": "app.routes.live",
+  "func": "delete_channel",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/live/channels/{channel_id}",
+  "name": "get_channel",
+  "module": "app.routes.live",
+  "func": "get_channel",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "PATCH"
+  ],
+  "path": "/api/live/channels/{channel_id}",
+  "name": "update_channel",
+  "module": "app.routes.live",
+  "func": "update_channel",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/live/channels/{channel_id}/analytics",
+  "name": "channel_analytics",
+  "module": "app.routes.live",
+  "func": "channel_analytics",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/live/channels/{channel_id}/disable",
+  "name": "disable_channel",
+  "module": "app.routes.live",
+  "func": "disable_channel",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/live/channels/{channel_id}/enable",
+  "name": "enable_channel",
+  "module": "app.routes.live",
+  "func": "enable_channel",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/live/channels/{channel_id}/ingest",
+  "name": "channel_ingest_diagnostics",
+  "module": "app.routes.live",
+  "func": "channel_ingest_diagnostics",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Ingest diagnostics for the channel owner (spec \u00a713).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/live/channels/{channel_id}/playback",
+  "name": "channel_playback",
+  "module": "app.routes.live",
+  "func": "channel_playback",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Owner dashboard playback info (mints a fresh playback token).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/live/channels/{channel_id}/rotate-key",
+  "name": "rotate_key",
+  "module": "app.routes.live",
+  "func": "rotate_key",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Regenerate the stream key \u2014 the old key stops working immediately",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/live/channels/{channel_id}/segments",
+  "name": "channel_segments",
+  "module": "app.routes.live",
+  "func": "channel_segments",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Segment availability map (owner-only): which peers hold which segment",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/live/channels/{channel_id}/status",
+  "name": "channel_status",
+  "module": "app.routes.live",
+  "func": "channel_status",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/live/heartbeat",
+  "name": "heartbeat",
+  "module": "app.routes.live",
+  "func": "heartbeat",
+  "deps": [],
+  "doc": "Viewer heartbeat: presence + counters (upload/download bytes, segments",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/live/leave",
+  "name": "leave_session",
+  "module": "app.routes.live",
+  "func": "leave_session",
+  "deps": [],
+  "doc": "Viewer leave: end the session row + drop presence immediately.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/live/play/{slug}",
+  "name": "public_playback",
+  "module": "app.routes.live",
+  "func": "public_playback",
+  "deps": [],
+  "doc": "Public playback info by slug for enabled channels.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/live/segment/availability",
+  "name": "segment_availability",
+  "module": "app.routes.live",
+  "func": "segment_availability",
+  "deps": [],
+  "doc": "Viewer availability report: what this peer holds (haves) + measured",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/api/live/segments/{slug}/{seq}/identity",
+  "name": "segment_identity",
+  "module": "app.routes.live",
+  "func": "segment_identity",
+  "deps": [],
+  "doc": "P2P swarm identity for one live segment (playback-token gated).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/live/session",
+  "name": "join_session",
+  "module": "app.routes.live",
+  "func": "join_session",
+  "deps": [],
+  "doc": "Viewer join. The playback token (issued by /play or /playback) must be",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/api/live/token",
+  "name": "mint_viewer_token",
+  "module": "app.routes.live",
+  "func": "mint_viewer_token",
+  "deps": [],
+  "doc": "Exchange owner credentials for a viewer token (embed/SDK use).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "DELETE"
+  ],
+  "path": "/auth/api-key",
+  "name": "revoke_api_key",
+  "module": "app.routes.auth",
+  "func": "revoke_api_key",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Revoke the current user's API key. Subsequent uses return 401.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/auth/api-key",
+  "name": "get_api_key",
+  "module": "app.routes.auth",
+  "func": "get_api_key",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Return API-key metadata WITHOUT the secret \u2014 the plaintext is stored only",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/api-key",
+  "name": "create_api_key",
+  "module": "app.routes.auth",
+  "func": "create_api_key",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Generate (or rotate) the current user's API key.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/forgot-password",
+  "name": "forgot_password",
+  "module": "app.routes.auth",
+  "func": "forgot_password",
+  "deps": [],
+  "doc": "Request a password reset email.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/login",
+  "name": "login",
+  "module": "app.routes.auth",
+  "func": "login",
+  "deps": [],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/logout",
+  "name": "logout",
+  "module": "app.routes.auth",
+  "func": "logout",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Invalidate the current session token (JWT blocklist via Redis).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "DELETE"
+  ],
+  "path": "/auth/me",
+  "name": "delete_own_account",
+  "module": "app.routes.auth",
+  "func": "delete_own_account",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Delete the current user's own account and all associated data.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/auth/me",
+  "name": "get_me",
+  "module": "app.routes.auth",
+  "func": "get_me",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/auth/mfa",
+  "name": "mfa_status",
+  "module": "app.routes.auth",
+  "func": "mfa_status",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Current MFA state (enabled + whether the user is an admin) plus how many",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/mfa/confirm",
+  "name": "mfa_confirm",
+  "module": "app.routes.auth",
+  "func": "mfa_confirm",
+  "deps": [],
+  "doc": "Complete a pending MFA login: verify the code and mint the real session",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/mfa/disable",
+  "name": "mfa_disable",
+  "module": "app.routes.auth",
+  "func": "mfa_disable",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Turn MFA off. Requires a CURRENT code (TOTP or backup) so a stolen",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/mfa/enable",
+  "name": "mfa_enable",
+  "module": "app.routes.auth",
+  "func": "mfa_enable",
+  "deps": [
+   "get_mfa_setup_user",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Flip MFA on, but only after the caller proves they hold the authenticator",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/mfa/setup",
+  "name": "mfa_setup",
+  "module": "app.routes.auth",
+  "func": "mfa_setup",
+  "deps": [
+   "get_mfa_setup_user",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Begin MFA enrollment: mint a TOTP secret + single-use backup codes.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/auth/referral",
+  "name": "get_referral",
+  "module": "app.routes.auth",
+  "func": "get_referral",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Return the current user's referral code and referral stats.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/register",
+  "name": "register",
+  "module": "app.routes.auth",
+  "func": "register",
+  "deps": [],
+  "doc": "Create a new account.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/resend-verification",
+  "name": "resend_verification",
+  "module": "app.routes.verification",
+  "func": "resend_verification",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Resend the verification email to the current user (max once per 60 seconds).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/reset-password",
+  "name": "reset_password",
+  "module": "app.routes.auth",
+  "func": "reset_password",
+  "deps": [],
+  "doc": "Reset password using a valid reset token.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/setup",
+  "name": "setup_first_admin",
+  "module": "app.routes.auth",
+  "func": "setup_first_admin",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Promote a user to admin.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/auth/verification-status",
+  "name": "verification_status",
+  "module": "app.routes.verification",
+  "func": "verification_status",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Check if the current user's email is verified.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/auth/verify-email",
+  "name": "verify_email",
+  "module": "app.routes.verification",
+  "func": "verify_email",
+  "deps": [],
+  "doc": "Verify a user's email using a token sent via email.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/billing/create-checkout",
+  "name": "create_checkout",
+  "module": "app.routes.billing",
+  "func": "create_checkout",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Create a Paystack checkout session against a recurring plan.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/billing/payouts",
+  "name": "list_payouts",
+  "module": "app.routes.payouts",
+  "func": "list_payouts",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Recent payouts, newest first.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/billing/payouts",
+  "name": "initiate_payout",
+  "module": "app.routes.payouts",
+  "func": "initiate_payout",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Initiate a transfer from the Paystack balance to a stored recipient.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/billing/payouts/balance",
+  "name": "payout_balance",
+  "module": "app.routes.payouts",
+  "func": "payout_balance",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Available Paystack balance for the configured currency (KES).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/billing/payouts/recipients",
+  "name": "list_recipients",
+  "module": "app.routes.payouts",
+  "func": "list_recipients",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "All stored transfer recipients (active and deactivated).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/billing/payouts/recipients",
+  "name": "create_recipient",
+  "module": "app.routes.payouts",
+  "func": "create_recipient",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Create an M-PESA transfer recipient on Paystack and store it locally.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "DELETE"
+  ],
+  "path": "/billing/payouts/recipients/{recipient_code}",
+  "name": "deactivate_recipient",
+  "module": "app.routes.payouts",
+  "func": "deactivate_recipient",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Deactivate a transfer recipient (local soft-deactivate + Paystack).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/billing/payouts/{reference}/approve",
+  "name": "approve_payout",
+  "module": "app.routes.payouts",
+  "func": "approve_payout",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Second-admin approval for a transfer above the review threshold.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/billing/payouts/{transfer_code}",
+  "name": "fetch_payout",
+  "module": "app.routes.payouts",
+  "func": "fetch_payout",
+  "deps": [
+   "require_admin_jwt",
+   "get_current_user_id_jwt_only",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Fetch a transfer from Paystack and refresh the local status.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/billing/status",
+  "name": "get_billing_status",
+  "module": "app.routes.billing",
+  "func": "get_billing_status",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/billing/webhook",
+  "name": "paystack_webhook",
+  "module": "app.routes.billing",
+  "func": "paystack_webhook",
+  "deps": [],
+  "doc": "Handle Paystack webhook events.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/csp-report",
+  "name": "csp_report_endpoint",
+  "module": "app.routes.csp",
+  "func": "csp_report_endpoint",
+  "deps": [],
+  "doc": "Receive CSP violation reports from browsers.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/files",
+  "name": "list_files",
+  "module": "app.routes.files",
+  "func": "list_files",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "DELETE"
+  ],
+  "path": "/files/links/{link_id}",
+  "name": "revoke_share_link",
+  "module": "app.routes.files",
+  "func": "revoke_share_link",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Revoke a link: blocks ALL future access through it (immediate).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/files/public/{file_id}",
+  "name": "get_public_file",
+  "module": "app.routes.files",
+  "func": "get_public_file",
+  "deps": [],
+  "doc": "Public endpoint for embed player \u2014 no auth required.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/files/share/{token}",
+  "name": "access_share_link",
+  "module": "app.routes.files",
+  "func": "access_share_link",
+  "deps": [],
+  "doc": "Public resolve of a share link.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "DELETE"
+  ],
+  "path": "/files/{file_id}",
+  "name": "delete_file",
+  "module": "app.routes.files",
+  "func": "delete_file",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/files/{file_id}",
+  "name": "get_file",
+  "module": "app.routes.files",
+  "func": "get_file",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "PATCH"
+  ],
+  "path": "/files/{file_id}",
+  "name": "rename_file",
+  "module": "app.routes.files",
+  "func": "rename_file",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Rename and/or move a file (DFS M1).",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/files/{file_id}/links",
+  "name": "list_share_links",
+  "module": "app.routes.files",
+  "func": "list_share_links",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/files/{file_id}/links",
+  "name": "create_share_link",
+  "module": "app.routes.files",
+  "func": "create_share_link",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Create a share link (owner-only). Plaintext token returned exactly once.",
+  "status_code": 201
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/health",
+  "name": "health_check",
+  "module": "app.main",
+  "func": "health_check",
+  "deps": [],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/notifications",
+  "name": "list_notifications",
+  "module": "app.routes.notifications",
+  "func": "list_notifications",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "List notifications for the current user, newest first.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/notifications/mark-read/{notification_id}",
+  "name": "mark_notification_read",
+  "module": "app.routes.notifications",
+  "func": "mark_notification_read",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Mark a single notification as read.",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/upload",
+  "name": "upload_file",
+  "module": "app.routes.upload",
+  "func": "upload_file",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/upload/chunk/{upload_id}/{index}",
+  "name": "upload_chunk",
+  "module": "app.routes.upload",
+  "func": "upload_chunk",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Append one \u22644MB chunk to the session's assembly file. Chunks may arrive",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/upload/finalize/{upload_id}",
+  "name": "finalize_upload",
+  "module": "app.routes.upload",
+  "func": "finalize_upload",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Assemble + validate the chunked file, then run the shared storage pipeline",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/upload/import",
+  "name": "import_from_url",
+  "module": "app.routes.upload",
+  "func": "import_from_url",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Import a media file by URL. The server downloads a copy (SSRF-guarded,",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/upload/presign",
+  "name": "presign_upload",
+  "module": "app.routes.upload",
+  "func": "presign_upload",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Issue a short-lived presigned PUT URL so the browser can ship the file",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/upload/presign/finalize/{upload_id}",
+  "name": "presign_finalize",
+  "module": "app.routes.upload",
+  "func": "presign_finalize",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Verify + finalize a presigned direct upload. The browser already PUT the",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/upload/session",
+  "name": "create_upload_session",
+  "module": "app.routes.upload",
+  "func": "create_upload_session",
+  "deps": [
+   "get_current_user_id",
+   "<fastapi.security.http.HTTPBearer object at 0x7f882b3da3c0>"
+  ],
+  "doc": "Start a chunked upload (the client-side chunking fallback). Validates the",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "POST"
+  ],
+  "path": "/v1/chat/completions",
+  "name": "chat_completions",
+  "module": "app.ai.routes_openai",
+  "func": "chat_completions",
+  "deps": [
+   "authenticate",
+   "get_coordinator",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ },
+ {
+  "methods": [
+   "GET"
+  ],
+  "path": "/v1/models",
+  "name": "list_models",
+  "module": "app.ai.routes_openai",
+  "func": "list_models",
+  "deps": [
+   "authenticate",
+   "get_coordinator",
+   "get_coordinator"
+  ],
+  "doc": "",
+  "status_code": null
+ }
+]

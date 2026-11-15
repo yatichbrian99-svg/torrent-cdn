@@ -1,0 +1,33 @@
+               
+               
+┌─────────────┐
+│ Scan Status │
+└─────────────┘
+  Scanning 140 files tracked by git with 599 Code rules:
+                                                                                                                        
+  Language      Rules   Files          Origin      Rules                                                                
+ ─────────────────────────────        ───────────────────                                                               
+  <multilang>      40     140          Community     599                                                                
+  python          151     111                                                                                           
+  bash              1      15                                                                                           
+  js               65       1                                                                                           
+  dockerfile        4       1                                                                                           
+  json              3       1                                                                                           
+                                                                                                                        
+                
+                
+┌──────────────┐
+│ Scan Summary │
+└──────────────┘
+✅ Scan completed successfully.
+ • Findings: 20 (20 blocking)
+ • Rules run: 264
+ • Targets scanned: 140
+ • Parsed lines: ~99.9%
+ • Scan skipped: 
+   ◦ Files matching .semgrepignore patterns: 83
+ • Scan was limited to files tracked by git
+ • For a detailed list of skipped files and lines, run semgrep with the --verbose flag
+Ran 264 rules on 140 files: 20 findings.
+
+A new version of Semgrep is available. See https://semgrep.dev/docs/upgrading
