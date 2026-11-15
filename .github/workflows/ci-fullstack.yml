@@ -323,6 +323,11 @@ jobs:
       - name: Official JavaScript client against a live gateway (row 2.1)
         env:
           ENABLE_TCDN_AI: "true"
+          # The harness boots the app in-process, so it needs APP_ENV: unset is
+          # treated as PRODUCTION now (fail closed) and the production boot
+          # checks — hook secret, TRUSTED_HOSTS, APP_URL — would refuse to
+          # start. This lane is a development-shaped echo/gateway harness.
+          APP_ENV: "development"
           TCDN_AI_ENVIRONMENT: development
           TCDN_AI_API_KEY_PEPPER: ci-test-ai-pepper-32-chars-ok!!!
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
