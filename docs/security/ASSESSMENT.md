@@ -43,6 +43,11 @@ long-lived CDN API key can satisfy.
 | Low | 6 | V-05 … V-10 |
 | Informational | 4 | V-11 … V-14 |
 
+**V-15** was added after this table was first written (the session token lives in
+`localStorage`, so any XSS reads it — §D.2 residual risk, now its own finding at **Medium**
+because the cookie migration needs CSRF protection to go with it). The counts above are the
+pre-migration numbers.
+
 V-02 and V-03 are conditional on configuration/runtime behaviour that I could not observe
 from inside the repo (see §B.3). V-04 is hygiene with a real but indirect consequence.
 
@@ -494,6 +499,23 @@ replay** (another worker rejects a nonce it does not know) but a silent availabi
 quota-accuracy degradation, plus a ticket-claim path that needs review before TCDN-AI is
 enabled in production. **CWE:** CWE-1188, CWE-636 (Not Failing Securely).
 **Fix:** log at ERROR and expose a readiness flag; make the fallback explicit and opt-in.
+
+---
+
+### V-15 — Session token in `localStorage`; no CSRF model  ·  **Medium** (added 2026-11-15)
+
+`frontend/lib/auth.ts` keeps the 14-day JWT in `localStorage`/`sessionStorage`, so a single
+XSS reads a credential that no server-side revocation can invalidate (there is no token
+denylist), and the same class of script can exfiltrate it from any tab. This was originally
+the residual-risk bullet in §D.2 ("consider moving to httpOnly cookies with CSRF tokens"), promoted to a finding because the migration has a cost the bullet hid: a cookie is sent
+by the browser automatically, so every cookie-authenticated mutation needs CSRF protection,
+and the `Authorization` header path (API clients, `tcdn_` keys, the Python SDK) must stay
+outside that check or API clients break.
+
+**CWE:** CWE-522, CWE-352.
+**Fix:** see the `security/session-cookie` PR — httpOnly + `Secure` + `SameSite=Lax` cookie,
+Origin/Referer check plus a double-submit token on mutating routes, and a rollout flag that
+defaults to today's behaviour. Not a one-commit change.
 
 ---
 
