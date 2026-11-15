@@ -477,6 +477,20 @@ economically pointless.
 **CWE:** CWE-799, CWE-20. **Fix:** none strictly required; if metrics drive money, sign the
 event or accept only server-derived counters.
 
+**Status 2026-11-15 — accepted risk, no code change.** The endpoint has to stay
+unauthenticated: it is called by players embedded on third-party pages, so a session or an
+API key would break the product. And the counters it writes are display-only — credits and
+payouts come from separate ledgers (`ai_credits_ledger`, `payouts`), neither of which reads
+an analytics row, so inflating a P2P byte total buys nothing but a nicer number on a page.
+
+The bounds this acceptance leans on are enforced, not just described:
+`tests/test_analytics.py::TestAnalyticsEventValidation` (negative bytes, per-event size cap,
+and a byte total above 10× the file's size rejected as tampering) and
+`::test_per_file_limit_holds_when_redis_down` (the 30/min per-IP-per-file cap survives a
+Redis outage, which is the case that would otherwise leave the 600/min IP budget as the only
+bound on one file). If analytics ever feeds a price, ranking, or payout, this entry has to be
+reopened — that is the trigger, written down so it is not a judgement call later.
+
 ---
 
 ### V-10 — `/auth/setup` self-promotion when the flag is on and the token is absent  ·  **Low (conditional)**
