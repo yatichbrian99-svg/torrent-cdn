@@ -540,6 +540,21 @@ outside that check or API clients break.
 Origin/Referer check plus a double-submit token on mutating routes, and a rollout flag that
 defaults to today's behaviour. Not a one-commit change.
 
+**Status 2026-11-15 — Scheduled, plan written; the finding is NOT fixed.** The migration plan
+is `docs/security/SESSION_COOKIE_PLAN.md` and it is the description of draft PR #74: which
+cookie attributes and why (host-only, no `Domain`, `__Host-` in production), every flow
+(login, logout, remember-me, MFA, refresh — there is no refresh endpoint today), the
+cross-origin matrix for `www.torrentcdn.store` / `torrent-cdn.vercel.app` /
+`torrent-cdn.onrender.com` / `hls.torrentcdn.store`, the exact functions in
+`backend/app/auth.py` and the frontend client that change, the CSRF model and its
+registered exemptions, the `AUTH_COOKIE_MODE` flag (`off`/`dual`/`cookie`, default `off`),
+the staging-first rollout and the rollback. **This status closes the documentation gap, not
+the finding:** V-15 stays open until the final rollout step (`cookie` mode in production,
+§8 step 4 of the plan) has run, and the plan's §11 records what it will still not fix
+(XSS can act as the user even when it cannot read the cookie). Reopen trigger: if the
+migration is abandoned, the residual XSS-exfiltration risk returns unchanged and this
+entry must go back to Open with that rationale.
+
 ---
 
 ### V-13 — Three committed audit archives in `dist/`  ·  **Info**
