@@ -36,6 +36,17 @@ jobs:
         working-directory: backend
         run: ruff check app tests scripts
 
+      # V-04's fix only holds while the lock is the thing CI and the image
+      # install AND it is regenerated when a range changes. A stale lock installs
+      # fine (the pinned version is still in range), so nothing else would fail.
+      - name: Lockfiles agree with the requirement files
+        working-directory: backend
+        run: |
+          python scripts/check_lockfile.py
+          python scripts/check_lockfile.py \
+            --requirements requirements-dev.txt \
+            --lock requirements-dev.lock
+
   # ── TCDN-AI: formatting + types (scoped on purpose) ──
   # The AI package and its SDK are new code and are held to `ruff format` and a
   # non-strict mypy. The legacy backend is NOT: it is unannotated by design and
@@ -56,7 +67,7 @@ jobs:
       # pre-warmed venv, dependencies resolved from the committed requirement
       # files only.
       - name: Install dev dependencies from scratch
-        run: pip install -r backend/requirements-dev.txt
+        run: pip install --require-hashes -r backend/requirements-dev.lock
 
       - name: Formatting (app/ai + SDK)
         working-directory: backend

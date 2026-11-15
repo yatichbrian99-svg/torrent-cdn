@@ -250,7 +250,8 @@ jobs:
           set -euo pipefail
           cd backend
           python -m venv .venv
-          .venv/bin/pip install --quiet -r requirements.txt -r requirements-dev.txt
+          .venv/bin/pip install --quiet --require-hashes -r requirements.lock
+          .venv/bin/pip install --quiet --require-hashes -r requirements-dev.lock
 
       # The paths below are relative to backend/ (the step's cwd). They used to
       # be prefixed with `backend/`, which pytest resolved to

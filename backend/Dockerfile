@@ -17,15 +17,26 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies
-COPY requirements.txt constraints.txt ./
+# Install Python dependencies from the HASH-LOCKED lockfile.
+#
+# `requirements.txt` states intent (ranges, with the reason for each pin), and
+# `requirements.lock` states the exact artefact: every package pinned to one
+# version with the SHA-256 of every distribution this image may install.
+# `--require-hashes` makes pip refuse anything that does not match, so the code
+# that runs here is the code the audit saw (V-04) — a fresh resolve at build
+# time is exactly what made "pip-audit -r requirements.txt is green" meaningless.
+#
+# Regenerate with: docs/security/ASSESSMENT.md §V-04 (pip-compile with the
+# Python 3.11 base image). `scripts/check_lockfile.py` fails CI if the two files
+# disagree, so the lock cannot silently drift behind the ranges.
+COPY requirements.txt requirements.lock constraints.txt ./
 # pip/setuptools/wheel come from the base image and age with it (the blocking
 # scan flagged wheel 0.44.0); upgrade the toolchain before installing anything.
-# constraints.txt carries the security floors for transitive packages the scan
-# flagged — a fresh resolve is not a fix if the index still offers the old one.
+# The lock carries the security floors from constraints.txt as concrete versions
+# (pip-compile was run with -c constraints.txt), so nothing here is a range.
 RUN pip install --upgrade pip setuptools wheel \
-    && pip install --no-cache-dir --default-timeout=120 \
-        -c constraints.txt -r requirements.txt
+    && pip install --no-cache-dir --default-timeout=120 --require-hashes \
+        -r requirements.lock
 
 # Drop the installer from the runtime image. The service installs nothing at
 # run time, so pip is dead weight — and it is what the blocking Trivy gate kept
