@@ -1794,10 +1794,23 @@ class Coordinator:
                 "balance_micro": await self.store.balance_micro(event.account_id),
                 "duplicate": True,
             }
-        await self._authorise_live_payment(event)
+        # The stored expectation is read before the caps so a KES charge is
+        # measured by the USD-pegged credits it buys, not by an amount the
+        # webhook claims. The local read cannot fail a flag-off deployment:
+        # the live gate inside _authorise_live_payment still runs first.
+        checkout = (
+            await self.store.get_checkout(event.reference)
+            if event.provider == "paystack"
+            else None
+        )
+        await self._authorise_live_payment(
+            event,
+            credit_micro=(int(checkout["credit_micro"]) if checkout else None),
+        )
+        credited_micro = await self._resolve_credit_amount(event, checkout)
         await self.store.credit(
             event.account_id,
-            event.amount_micro,
+            credited_micro,
             source=f"gateway:{event.provider}:clearing",
             idempotency_key=f"payment:{event.provider}:{event.reference}",
             kind="credit_purchase",
@@ -1806,14 +1819,100 @@ class Coordinator:
             "billing.credit_purchase",
             actor=event.account_id,
             subject=event.reference,
-            detail={"micro": event.amount_micro, "provider": event.provider},
+            detail={"micro": credited_micro, "provider": event.provider},
         )
         return {
             "status": "credited",
             "reference": event.reference,
-            "amount_micro": event.amount_micro,
+            "amount_micro": credited_micro,
             "balance_micro": await self.store.balance_micro(event.account_id),
         }
+
+    async def _resolve_credit_amount(
+        self, event: PaymentEvent, checkout: dict[str, Any] | None = None
+    ) -> int:
+        """What this charge is worth, decided from our own records.
+
+        Three independent checks, in increasing cost:
+
+        1. the reference is one we minted (``ai_checkouts`` row);
+        2. the signed event's account, currency and amount equal the stored
+           expectation — a KES charge for a KES pack passes, a USD-labelled KES
+           amount does not;
+        3. the provider, asked server-side, agrees the reference was paid for
+           that exact amount in that exact currency.
+
+        Only then is the pack's own ``credit_micro`` credited. The amount in the
+        webhook is never the price, so a tampered or mislabelled event cannot
+        change what a purchase is worth.
+
+        The fake provider is exempt: it is a development double with no checkout
+        row and no real money behind it.
+        """
+        if event.provider != "paystack":
+            return event.amount_micro
+
+        if checkout is None:
+            checkout = await self.store.get_checkout(event.reference)
+        if checkout is None:
+            await self.store.audit(
+                "billing.checkout_unknown",
+                actor=event.account_id,
+                subject=event.reference,
+                detail={"currency": event.currency, "amount_minor": event.amount_minor},
+            )
+            raise ValidationError(
+                "charge does not match a checkout we created",
+                code="unknown_checkout",
+            )
+
+        if (
+            checkout["account_id"] != event.account_id
+            or checkout["currency"] != event.currency.upper()
+            or int(checkout["amount_minor"]) != int(event.amount_minor)
+        ):
+            await self.store.audit(
+                "billing.checkout_mismatch",
+                actor=event.account_id,
+                subject=event.reference,
+                detail={
+                    "expected_currency": checkout["currency"],
+                    "expected_amount_minor": checkout["amount_minor"],
+                    "expected_account": checkout["account_id"],
+                    "seen_currency": event.currency,
+                    "seen_amount_minor": event.amount_minor,
+                    "seen_account": event.account_id,
+                },
+            )
+            raise ValidationError(
+                "charge does not match the checkout it names",
+                code="checkout_mismatch",
+            )
+
+        verified = await self.payment_provider.verify_transaction(event.reference)
+        if (
+            not verified
+            or str(verified.get("status", "")) != "success"
+            or int(verified.get("amount") or -1) != int(checkout["amount_minor"])
+            or str(verified.get("currency", "")).upper() != checkout["currency"]
+            or str(verified.get("reference", "")) != event.reference
+        ):
+            await self.store.audit(
+                "billing.verification_failed",
+                actor=event.account_id,
+                subject=event.reference,
+                detail={"verified": verified or {}, "expected": dict(checkout)},
+            )
+            raise ValidationError(
+                "the provider does not confirm this charge",
+                code="payment_not_verified",
+            )
+
+        credited_micro = int(checkout["credit_micro"])
+        await self.store.mark_checkout_credited(
+            event.reference, credited_micro=credited_micro
+        )
+        return credited_micro
 
     async def refund_credits(
         self, *, account_id: str, amount_micro: int, reason: str, reference: str
@@ -1943,7 +2042,9 @@ class Coordinator:
             "daily_cap_micro": self.settings.payments_live_daily_cap_micro,
         }
 
-    async def _authorise_live_payment(self, event: PaymentEvent) -> None:
+    async def _authorise_live_payment(
+        self, event: PaymentEvent, *, credit_micro: int | None = None
+    ) -> None:
         """Refuse a verified provider event before it can touch the ledger.
 
         Order matters: the kill switch and the feature flag are checked before
@@ -1967,7 +2068,10 @@ class Coordinator:
                 "account is not on the live-purchase allowlist",
                 code="payments_account_not_allowlisted",
             )
-        if event.amount_micro > self.settings.payments_live_max_purchase_micro:
+        # A KES charge carries no USD amount, so the cap is measured by the
+        # credits the stored pack sells (USD-pegged) whenever we have them.
+        capped_micro = credit_micro if credit_micro is not None else event.amount_micro
+        if capped_micro > self.settings.payments_live_max_purchase_micro:
             raise ValidationError(
                 "purchase exceeds the per-transaction cap",
                 code="payment_above_cap",
@@ -1976,10 +2080,7 @@ class Coordinator:
         now = int(self.clock())
         since = now - (now % 86_400)
         credited_today = await self.store.credited_purchases_since(since)
-        if (
-            credited_today + event.amount_micro
-            > self.settings.payments_live_daily_cap_micro
-        ):
+        if credited_today + capped_micro > self.settings.payments_live_daily_cap_micro:
             raise LimitExceeded(
                 "the daily live-purchase cap has been reached",
                 code="payment_daily_cap_reached",

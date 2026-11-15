@@ -55,8 +55,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       # Note: compose interpolates the whole file, so JWT_SECRET must be set here
       # too even though the backend service isn't started in this step.
       - name: Start infrastructure (Postgres, Redis, MinIO)
@@ -96,6 +95,15 @@ jobs:
           # minio` without a value. CI-only dummy — the mediamtx service is not
           # started by this job.
           MEDIAMTX_HOOK_SECRET: "ci-test-hook-secret"
+          # Production mode refuses the localhost APP_URL default (generated
+          # links would point at localhost), so the prod-shaped smoke test gets
+          # a real-shaped origin. Nothing here resolves this host — only the
+          # links the app generates use it.
+          APP_URL: "https://ci.torrentcdn.invalid"
+          # Production mode also refuses an empty TRUSTED_HOSTS (an empty
+          # allow-list would accept any Host header). The smoke test talks to
+          # the container over localhost.
+          TRUSTED_HOSTS: "localhost,127.0.0.1,testserver,ci.torrentcdn.invalid"
         run: |
           docker compose build backend
           APP_ENV="production" \
@@ -149,8 +157,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Build backend image
         run: docker build -t tcdn-backend:ci backend
 
@@ -193,8 +200,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Start infrastructure (Postgres, Redis)
         env:
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
@@ -227,7 +233,7 @@ jobs:
           docker compose exec -T redis redis-cli ping
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
           cache: pip
@@ -317,6 +323,11 @@ jobs:
       - name: Official JavaScript client against a live gateway (row 2.1)
         env:
           ENABLE_TCDN_AI: "true"
+          # The harness boots the app in-process, so it needs APP_ENV: unset is
+          # treated as PRODUCTION now (fail closed) and the production boot
+          # checks — hook secret, TRUSTED_HOSTS, APP_URL — would refuse to
+          # start. This lane is a development-shaped echo/gateway harness.
+          APP_ENV: "development"
           TCDN_AI_ENVIRONMENT: development
           TCDN_AI_API_KEY_PEPPER: ci-test-ai-pepper-32-chars-ok!!!
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"

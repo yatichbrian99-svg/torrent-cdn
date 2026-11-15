@@ -26,6 +26,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..auth import get_current_user_id
+from ..checkout_url import is_safe_checkout_url
 from ..config import get_settings
 from ..database import get_db_pool, get_redis
 from ..models import BillingStatus, CheckoutRequest, CheckoutResponse
@@ -38,6 +39,95 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/billing", tags=["billing"])
 
 PAYSTACK_API_BASE = "https://api.paystack.co"
+
+#: Events that mean a paid plan is no longer being paid for. The plan ends NOW:
+#: the charge failed, the subscription was disabled by the customer or Paystack,
+#: or the money was disputed. Not downgrading on these is how a cancelled
+#: subscription quietly keeps its entitlements forever.
+_IMMEDIATE_END_EVENTS = {
+    "subscription.disable",
+    "invoice.payment_failed",
+    "charge.failed",
+    "charge.dispute.create",
+    "charge.dispute.created",
+}
+
+#: The customer turned off renewal but has already paid for the current period,
+#: so access continues until the period ends (deferred, not revoked).
+_DEFERRED_END_EVENTS = {"subscription.not_renew"}
+
+
+def _period_end(data: dict) -> datetime | None:
+    """The end of the period already paid for, if the provider tells us one."""
+    raw = (data.get("subscription") or {}).get("next_payment_date") or data.get(
+        "next_payment_date"
+    )
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+async def downgrade_expired_plans() -> int:
+    """Downgrade every plan whose paid period has ended. Idempotent.
+
+    Run at startup and after each plan-ending event, so a deployment that was
+    down when a period expired still ends the plan on the next boot.
+    """
+    try:
+        pool = await get_db_pool()
+        async with pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE users SET plan = 'free', plan_ends_at = NULL "
+                "WHERE plan_ends_at IS NOT NULL AND plan_ends_at <= NOW() "
+                "AND plan <> 'free'"
+            )
+    except Exception:
+        logger.exception("Plan-expiry sweep failed")
+        return 0
+    try:
+        return int(str(result).split()[-1])
+    except (ValueError, IndexError):
+        return 0
+
+
+async def _end_plan(conn, user_id: UUID, when: datetime) -> None:
+    """End (or schedule the end of) one user's paid plan.
+
+    One statement, guarded so a retry is a no-op: a plan that already expired
+    is free, and a later expiry never moves backwards.
+    """
+    await conn.execute(
+        "UPDATE users SET "
+        "plan = CASE WHEN $2 <= NOW() THEN 'free' ELSE plan END, "
+        "plan_ends_at = CASE WHEN $2 <= NOW() THEN NULL ELSE $2 END "
+        "WHERE id = $1 AND plan <> 'free'",
+        user_id,
+        when,
+    )
+
+
+async def _plan_event_user(conn, data: dict) -> UUID | None:
+    """Resolve the account a plan-ending event is about.
+
+    Subscription events do not always carry our metadata, but they do carry the
+    customer's email. Both paths are validated before use.
+    """
+    raw = (data.get("metadata") or {}).get("user_id")
+    if raw:
+        try:
+            return UUID(str(raw))
+        except (ValueError, TypeError, AttributeError):
+            return None
+    email = (data.get("customer") or {}).get("email")
+    if email:
+        found = await conn.fetchval(
+            "SELECT id FROM users WHERE lower(email) = lower($1)", str(email)
+        )
+        return found
+    return None
 
 PLANS = {
     "free": {"name": "Free", "limit_gb": 100, "plan_code": None, "amount": 0},
@@ -161,7 +251,21 @@ async def create_checkout(
             raise HTTPException(
                 status_code=502, detail="Checkout failed. Please try again."
             )
-        return CheckoutResponse(url=body["data"]["authorization_url"])
+        # The browser is redirected to this URL, so it is validated before it
+        # leaves the server: https + Paystack's checkout host only. The response
+        # body is not signed, so a hostile or downgraded value here would make
+        # our checkout flow an open redirect (app/checkout_url.py).
+        authorization_url = body.get("data", {}).get("authorization_url")
+        if not is_safe_checkout_url(authorization_url):
+            logger.error(
+                "Paystack initialize returned an unacceptable authorization_url "
+                "for user %s — refusing to redirect the browser",
+                user_id,
+            )
+            raise HTTPException(
+                status_code=502, detail="Checkout failed. Please try again."
+            )
+        return CheckoutResponse(url=authorization_url)
     except httpx.HTTPError as e:
         logger.error("Paystack checkout session failed for user %s: %s", user_id, e)
         raise HTTPException(
@@ -257,6 +361,31 @@ async def paystack_webhook(request: Request):
                 )
             await mark_processed()
             return {"detail": "Webhook received"}
+
+        # Plan-ending events. Nothing used to write 'free', so a cancelled,
+        # failed or disputed subscription kept its entitlements forever.
+        if event_type in _IMMEDIATE_END_EVENTS or event_type in _DEFERRED_END_EVENTS:
+            pool = await get_db_pool()
+            async with pool.acquire() as conn:
+                user_id = await _plan_event_user(conn, data)
+                if user_id is None:
+                    logger.warning(
+                        "Paystack %s with no identifiable account — ignoring",
+                        event_type,
+                    )
+                    await mark_processed()
+                    return {"detail": "Unknown account, ignoring"}
+                if event_type in _DEFERRED_END_EVENTS:
+                    # Already paid for the current period: keep access until it
+                    # ends. With no date from the provider, deferring forever
+                    # would be the old bug, so end it now.
+                    when = _period_end(data) or datetime.now(UTC)
+                else:
+                    when = datetime.now(UTC)
+                await _end_plan(conn, user_id, when)
+            await downgrade_expired_plans()
+            await mark_processed()
+            return {"detail": "Plan ending recorded"}
 
         # Paystack Transfers events (admin payouts to M-PESA) — keep the local
         # payout status in sync and notify the admin who initiated the

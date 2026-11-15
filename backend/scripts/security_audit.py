@@ -9,6 +9,11 @@ import sys
 
 os.environ["JWT_SECRET"] = "this-is-a-32-char-secret-for-testing-only!!"
 os.environ.setdefault("APP_ENV", "production")
+# Production boot refuses to start without an explicit host allow-list and a
+# non-default MediaMTX hook secret. This audit only inspects response headers,
+# so give it CI-shaped values instead of requiring a real deployment.
+os.environ.setdefault("TRUSTED_HOSTS", "testserver,localhost,127.0.0.1")
+os.environ.setdefault("MEDIAMTX_HOOK_SECRET", "security-audit-hook-secret-0123")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from starlette.testclient import TestClient

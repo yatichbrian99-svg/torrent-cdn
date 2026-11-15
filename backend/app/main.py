@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
@@ -17,7 +18,7 @@ import threading
 
 from .ai import routes as ai_routes
 from .ai.config import get_ai_settings
-from .ai.errors import AIError
+from .ai.errors import AIError, PayloadTooLarge
 from .ai.routes import ai_error_handler
 from .ai.store import AI_TABLES_DDL
 from .config import check_clock_skew
@@ -33,6 +34,7 @@ from .database import (
     close_redis,
     get_db_pool,
 )
+from .log_redaction import install_access_log_redaction
 from .routes import (
     admin,
     analytics,
@@ -170,8 +172,17 @@ async def run_startup_migrations():
             logger.error("TCDN-AI schema migration failed: %s", e)
 
 
+# Keep shared secrets out of the access log. Installed at import, before the
+# first request; the hook paths carry ?secret= for MediaMTX compatibility.
+install_access_log_redaction()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Uvicorn configures logging around import order differently under
+    # --reload and under gunicorn, so attach again on startup (idempotent).
+    install_access_log_redaction()
+
     # Startup: run migrations before accepting requests
     await run_startup_migrations()
 
@@ -180,7 +191,7 @@ async def lifespan(app: FastAPI):
     # the local clock; a badly drifted instance silently breaks token lifetimes.
     # Runs in a daemon thread so an unreachable NTP reference can never delay
     # readiness, and so tests (which run in development mode) never hit the network.
-    if settings.app_env == "production":
+    if settings.strict_env:
         threading.Thread(target=check_clock_skew, daemon=True).start()
 
     # Pre-warm the public-file metadata cache so the first viewers after a
@@ -198,12 +209,30 @@ async def lifespan(app: FastAPI):
 
     asyncio.create_task(_warm_cache())
 
+    # Startup: end any plan whose paid period expired while we were down.
+    # A subscription cancelled during a deploy must not keep its entitlements
+    # until the next webhook happens to arrive. Not started in development, so
+    # the tests (TestClient lifespan) stay hermetic — same rule as the orphan
+    # storage sweep below.
+    async def _sweep_expired_plans():
+        try:
+            from .routes.billing import downgrade_expired_plans
+
+            ended = await downgrade_expired_plans()
+            if ended:
+                logger.info("Downgraded %s expired plan(s) at startup", ended)
+        except Exception as e:
+            logger.warning("Plan expiry sweep failed: %s", e)
+
+    if settings.app_env != "development":
+        asyncio.create_task(_sweep_expired_plans())
+
     # Production-only background task: periodically delete storage objects that
     # were PUT but never finalized (presign session expired / DB insert failed).
     # Never started in development so the tests (TestClient lifespan) stay
     # hermetic and never list/delete from storage.
     orphan_sweep_task = None
-    if settings.app_env == "production":
+    if settings.strict_env:
         orphan_sweep_task = asyncio.create_task(upload.run_orphan_sweep_loop())
         logger.info(
             "Orphan storage sweep started (every %ss)",
@@ -256,7 +285,7 @@ async def lifespan(app: FastAPI):
 # Exposing the full schema in production gives attackers a precise route map
 # before their first request (OWASP API3:2019 — Excessive Data Exposure).
 # Enabled outside production by default, or explicitly via ENABLE_API_DOCS=true.
-docs_enabled = settings.app_env != "production" or settings.api_docs_enabled
+docs_enabled = not settings.strict_env or settings.api_docs_enabled
 
 app = FastAPI(
     title="Torrent CDN API",
@@ -286,7 +315,7 @@ cors_origins = [
 # Allow localhost only in development — production never serves pages from
 # localhost, so an allow-list entry would grant credential-bearing cross-origin
 # reads to anyone who discovers the direct backend URL.
-if settings.app_env != "production":
+if not settings.strict_env:
     cors_origins.append("http://localhost:3000")
 
 extra = os.getenv("CORS_ORIGINS", "")
@@ -302,7 +331,7 @@ app.add_middleware(
 )
 
 # Trusted host middleware — restrict in production, allow all in development
-if settings.app_env == "production":
+if settings.strict_env:
     # Build trusted hosts from env var + auto-detect common platforms
     trusted_hosts = [h.strip() for h in settings.trusted_hosts.split(",") if h.strip()]
     # Auto-add the hostname from APP_URL (frontend domain, e.g. torrent-cdn.vercel.app)
@@ -326,7 +355,7 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts)
 class CSPMiddleware(BaseHTTPMiddleware):
     def __init__(self, app):
         super().__init__(app)
-        self._is_production = settings.app_env == "production"
+        self._is_production = settings.strict_env
         self._csp = self._build_csp(self._is_production)
         self._csp_report_only = settings.csp_report_only
         self._report_uri = settings.csp_report_url
@@ -638,33 +667,148 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-# Request size limit middleware
-class MaxBodySizeMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        # Check Content-Length header (will only be present for non-chunked requests)
-        content_length = request.headers.get("content-length")
-        max_bytes = 2 * 1024 * 1024 * 1024  # 2GB
-        if content_length:
-            try:
-                if int(content_length) > max_bytes:
-                    return JSONResponse(
-                        {"detail": "Request too large"}, status_code=413
-                    )
-            except (ValueError, TypeError):
-                pass  # Invalid content-length header — let other checks handle it
+# ── Request size limits ─────────────────────────────────────────────────────
+#
+# The old middleware only looked at Content-Length, with a single 2GB ceiling.
+# A chunked request has no Content-Length at all, and any client can declare 5
+# then send 5GB — so the limit was advisory in both directions. This counts the
+# bytes as they arrive and rejects at the cap, before a route can buffer them.
+MB = 1024 * 1024
 
-        # For chunked transfer encoding, we can't know size upfront,
-        # but the upload route has its own file size check via seek(0, 2)
-        # which reads the full file before processing
-        return await call_next(request)
+#: (path pattern, method pattern or None, cap). First match wins; the default
+#: applies to everything else. JSON routes get a generous 1 MiB, which is far
+#: more than any of them accept; the media paths get their own ceilings.
+_BODY_LIMITS = (
+    # A direct multipart upload: the product's whole point. Matches the old 2GB
+    # ceiling, now actually enforced while streaming.
+    (re.compile(r"^/upload/?$"), "POST", 2048 * MB),
+    # One chunk of a chunked upload (the route also caps its own chunk size).
+    (re.compile(r"^/upload/chunk/"), "POST", 8 * MB),
+    # Signed provider webhooks: small JSON, and a large body is an attack.
+    (re.compile(r"^/billing/webhook$"), "POST", MB),
+    (re.compile(r"^/api/ai/v1/billing/webhook$"), "POST", MB),
+)
+_DEFAULT_BODY_LIMIT = MB
+
+
+class _BodyTooLarge(Exception):
+    """Raised from the counting receive() to unwind the app cleanly."""
+
+
+def _is_body_too_large(exc: BaseException) -> bool:
+    """True if this exception is (or wraps) our size breach.
+
+    Starlette's BaseHTTPMiddleware runs the inner app in a task group and
+    re-raises whatever escapes as an ``ExceptionGroup``, so by the time the
+    unwind reaches this (outermost) middleware the original exception is one
+    level down.
+    """
+    if isinstance(exc, _BodyTooLarge):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_is_body_too_large(inner) for inner in exc.exceptions)
+    return False
+
+
+def _body_limit_for(path: str, method: str) -> int:
+    for pattern, expected_method, limit in _BODY_LIMITS:
+        if pattern.search(path) and expected_method in (None, method):
+            return limit
+    return _DEFAULT_BODY_LIMIT
+
+
+class MaxBodySizeMiddleware:
+    """Pure-ASGI body cap that counts what actually arrives.
+
+    Deliberately not BaseHTTPMiddleware: that buffers the request to build a
+    ``Request``, which is the allocation this middleware exists to prevent.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        limit = _body_limit_for(
+            scope.get("path", ""), scope.get("method", "").upper()
+        )
+        state = {"received": 0, "started": False, "rejected": False}
+
+        async def send_wrapper(message):
+            if state["rejected"]:
+                # Our 413 is already on the wire; the app's own error response
+                # (FastAPI turns the receive failure into a 400) is discarded.
+                return
+            if message["type"] == "http.response.start":
+                state["started"] = True
+            await send(message)
+
+        async def counting_receive():
+            message = await receive()
+            if message["type"] == "http.request":
+                state["received"] += len(message.get("body", b""))
+                if state["received"] > limit:
+                    # Answer here rather than relying on the exception: several
+                    # request-body readers (FastAPI's included) catch anything
+                    # raised out of receive and turn it into a generic 400.
+                    state["rejected"] = True
+                    await self._reject(scope, receive, send)
+                    raise _BodyTooLarge
+            return message
+
+        try:
+            await self.app(scope, counting_receive, send_wrapper)
+        except BaseException as exc:
+            if not _is_body_too_large(exc):
+                raise
+            if state["rejected"]:
+                return
+            if state["started"]:
+                # A response was already streaming; the only safe move is to stop.
+                return
+            await self._reject(scope, receive, send)
+
+    @staticmethod
+    async def _reject(scope, receive, send) -> None:
+        """413 with the static security headers.
+
+        This middleware is outermost (see add_middleware order below), so the
+        CSP middleware never sees this response and cannot decorate it. The
+        headers below are the subset that does not depend on a per-request
+        nonce — a JSON error body has no scripts to whitelist.
+        """
+        # The TCDN-AI gateway promises OpenAI-shaped errors (SDKs branch on
+        # error.code), so its oversized-body response must keep that envelope
+        # even though it is produced out here, before any AI route runs.
+        if scope.get("path", "").startswith("/api/ai/v1"):
+            body = PayloadTooLarge("Request body too large").as_body()
+            response = JSONResponse(body, status_code=PayloadTooLarge.status_code)
+        else:
+            response = JSONResponse({"detail": "Request too large"}, status_code=413)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        await response(scope, receive, send)
 
 
 # CSPMiddleware must be OUTERMOST (added last in Starlette's prepend-order)
 # so 429 rate-limit and 413 body-size rejections — which short-circuit BELOW
 # it — still carry the full security-header set (CSP, no-store, X-XSS, …).
+# Order matters (Starlette prepends, so the last added is outermost):
+#   MaxBodySize → RateLimit → CSP → app
+# MaxBodySize is outermost because it is the only pure-ASGI middleware here; a
+# BaseHTTPMiddleware above it runs the app in a task group, which re-wraps the
+# "too large" unwind into an ExceptionGroup and loses the clean 413. CSP used to
+# be outermost for the same reason the comment below gives — this middleware
+# attaches the static security headers to its own 413 instead.
 app.add_middleware(RateLimitMiddleware)
-app.add_middleware(MaxBodySizeMiddleware)
 app.add_middleware(CSPMiddleware)
+app.add_middleware(MaxBodySizeMiddleware)
 
 
 # ── Server header ──────────────────────────────────────────────────────────

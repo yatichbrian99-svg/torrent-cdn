@@ -14,7 +14,14 @@ PyJWT>=2.8.0,<3.0.0
 bcrypt>=4.0.1,<5.0.0
 # Paystack (Kenya billing — Stripe unavailable to Kenyan merchants). Called
 # via httpx (already a dependency); no SDK needed.
-torrentool>=1.2.0
+# Pinned exactly: 1.3.0 changed the piece-length rule (16 KiB baseline where
+# 1.2.0 used 32 KiB/256 KiB steps), which changes the bencoded info dict and
+# therefore the infohash. app/torrent_builder.torrentool_piece_length encodes
+# the 1.2.0 rule so the streaming builder stays byte-identical to
+# Torrent.create_from (browser seeders rebuild the info dict from the magnet —
+# a divergence forks the swarm). Bumping this REQUIRES updating that rule and
+# the byte-identity tests in tests/test_upload.py together.
+torrentool==1.2.0
 httpx>=0.25.2
 pytest>=8.0.0
 pytest-asyncio>=0.23.0

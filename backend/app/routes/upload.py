@@ -31,6 +31,7 @@ from fastapi import (
     status,
 )
 
+from ..ai.ssrf import BLOCKED_HOSTNAMES, address_allowed
 from ..auth import get_current_user_id
 from ..config import get_settings
 from ..database import get_db_pool, get_redis
@@ -490,7 +491,11 @@ def _ensure_bucket(s3) -> None:
                         # webseed silently never engages.
                         "AllowedOrigins": ["*"],
                         "AllowedMethods": ["GET", "HEAD", "PUT"],
-                        "AllowedHeaders": ["Content-Type", "Range"],
+                        # Content-Length is signed on the presigned PUT (see
+                        # presign_upload); browsers set it from the body and
+                        # never let JS choose it, but an S3-compatible provider
+                        # may still surface it in the preflight, so allow it.
+                        "AllowedHeaders": ["Content-Type", "Content-Length", "Range"],
                         "MaxAgeSeconds": 3600,
                     }
                 ]
@@ -792,31 +797,51 @@ async def _insert_upload_record(
     insert races via the partial unique index on (user_id, idempotency_key),
     and fire 50/80/95% usage-alert notifications. Returns the UploadResponse."""
     try:
-        async with pool.acquire() as conn:
-            await conn.fetchrow(
-                """INSERT INTO uploads (id, user_id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, idempotency_key, content_hash)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                   RETURNING id""",
-                uuid.UUID(file_id),
-                user_id,
-                safe_filename,
-                minio_http_url,
-                magnet_link,
-                round(file_size_mb, 2),
-                thumbnail_url,
-                idempotency_key or None,
-                content_hash,
-            )
+        async with pool.acquire() as conn:  # noqa: SIM117 - the tx belongs to the connection
+            async with conn.transaction():
+                await conn.fetchrow(
+                    """INSERT INTO uploads (id, user_id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, idempotency_key, content_hash)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                       RETURNING id""",
+                    uuid.UUID(file_id),
+                    user_id,
+                    safe_filename,
+                    minio_http_url,
+                    magnet_link,
+                    round(file_size_mb, 2),
+                    thumbnail_url,
+                    idempotency_key or None,
+                    content_hash,
+                )
 
-            await conn.execute(
-                """INSERT INTO usage_records (user_id, month, total_gb_used)
-                   VALUES ($1, $2, $3)
-                   ON CONFLICT (user_id, month)
-                   DO UPDATE SET total_gb_used = usage_records.total_gb_used + $3""",
-                user_id,
-                month,
-                round(file_size_mb / 1024, 4),
-            )
+                # The plan check and the usage increment are ONE statement.
+                # Reading the total and then incrementing it let two concurrent
+                # finalizes both pass the earlier check and both be accounted,
+                # blowing through the monthly cap. The WHERE on the upsert makes
+                # the limit authoritative: no row back means the increment was
+                # refused, and the transaction rolls the upload row back.
+                incremented = await conn.fetchval(
+                    """INSERT INTO usage_records (user_id, month, total_gb_used)
+                       VALUES ($1, $2, $3)
+                       ON CONFLICT (user_id, month)
+                       DO UPDATE SET total_gb_used = usage_records.total_gb_used
+                                                    + EXCLUDED.total_gb_used
+                       WHERE usage_records.total_gb_used
+                             + EXCLUDED.total_gb_used <= $4
+                       RETURNING total_gb_used""",
+                    user_id,
+                    month,
+                    round(file_size_mb / 1024, 4),
+                    limit_gb,
+                )
+                if incremented is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                        detail=(
+                            f"Usage limit exceeded ({limit_gb}GB/month). "
+                            "Please upgrade your plan."
+                        ),
+                    )
     except UniqueViolationError:
         # A concurrent request with the same key won the insert race — return
         # its completed upload instead of failing (the partial unique index on
@@ -1181,29 +1206,44 @@ async def _store_and_finalize(
 # answering a public IP at check time and a private one at connect time gets
 # exactly one chance — its private answer is never connected to. The fetch is
 # also time-boxed and size-capped so it can't be abused as a long-lived proxy.
-_PRIVATE_IP_NETS = [
-    ipaddress.ip_network("0.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("100.64.0.0/10"),  # CGNAT
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("169.254.0.0/16"),  # link-local incl. cloud metadata
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.0.0.0/24"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("198.18.0.0/15"),  # benchmarking
-    ipaddress.ip_network("224.0.0.0/4"),  # multicast
-    ipaddress.ip_network("240.0.0.0/4"),  # reserved
-    ipaddress.ip_network("::/128"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),  # unique-local IPv6
-    ipaddress.ip_network("fe80::/10"),  # link-local IPv6
-    ipaddress.ip_network("100::/64"),  # discard-only IPv6
-]
-
+# The address classifier is shared with the TCDN-AI outbound fetch: one
+# implementation of "may we connect here", so the two cannot drift apart. It
+# covers loopback, private, link-local, CGNAT, multicast, reserved, cloud
+# metadata, and the IPv6 forms that embed an IPv4 address (IPv4-mapped, NAT64
+# 64:ff9b::/96, 6to4 2002::/16, Teredo 2001::/32) — the last group is what the
+# old local net list missed, so 2002:7f00:0001:: reached 127.0.0.1.
 # Hostname suffixes that must never be imported regardless of what they resolve
 # to (defense in depth on top of the IP check — e.g. "metadata" services that
 # might not resolve cleanly to a blocked literal).
 _IMPORT_BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".lan")
+
+#: Imports are the most expensive thing an authenticated user can ask for
+#: (server-side fetch + full media pipeline). Cap how many one account can run
+#: at once so a burst cannot occupy every worker.
+IMPORT_MAX_CONCURRENT_PER_USER = 2
+_import_inflight: dict[str, int] = {}
+_import_inflight_lock = asyncio.Lock()
+
+
+async def _acquire_import_slot(user_id: UUID) -> None:
+    key = str(user_id)
+    async with _import_inflight_lock:
+        if _import_inflight.get(key, 0) >= IMPORT_MAX_CONCURRENT_PER_USER:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many imports in progress — wait for one to finish",
+            )
+        _import_inflight[key] = _import_inflight.get(key, 0) + 1
+
+
+async def _release_import_slot(user_id: UUID) -> None:
+    key = str(user_id)
+    async with _import_inflight_lock:
+        remaining = _import_inflight.get(key, 0) - 1
+        if remaining > 0:
+            _import_inflight[key] = remaining
+        else:
+            _import_inflight.pop(key, None)
 IMPORT_MAX_REDIRECTS = 5
 # Wall-clock cap for the WHOLE import download (per-request httpx timeouts
 # alone don't bound a slow trickle — 1 byte per 29s would stream for hours).
@@ -1227,14 +1267,17 @@ def _import_pinned_address(url: str) -> tuple | None:
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return None
     host = parsed.hostname.rstrip(".").lower()
-    if host == "localhost" or host.endswith(_IMPORT_BLOCKED_HOST_SUFFIXES):
+    if (
+        host in BLOCKED_HOSTNAMES
+        or host.endswith(_IMPORT_BLOCKED_HOST_SUFFIXES)
+    ):
         return None
     try:
         addr = ipaddress.ip_address(host)  # IP literal → no DNS needed
     except ValueError:
         addr = None
     if addr is not None:
-        if any(addr in net for net in _PRIVATE_IP_NETS):
+        if not address_allowed(addr):
             return None
         return host, str(addr)
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -1253,7 +1296,7 @@ def _import_pinned_address(url: str) -> tuple | None:
         if ip in seen:
             continue
         seen.add(ip)
-        if any(ipaddress.ip_address(ip) in net for net in _PRIVATE_IP_NETS):
+        if not address_allowed(ipaddress.ip_address(ip)):
             return None  # one private answer poisons the whole check
         public.append(ip)
     if not public:
@@ -1419,7 +1462,13 @@ async def import_from_url(
         temp_dir = tempfile.mkdtemp(prefix="torrentcd-import-")
         temp_path = os.path.join(temp_dir, "download.bin")
 
-        content_type, total = await _download_import_url(body.url, temp_path, max_bytes)
+        await _acquire_import_slot(user_id)
+        try:
+            content_type, total = await _download_import_url(
+                body.url, temp_path, max_bytes
+            )
+        finally:
+            await _release_import_slot(user_id)
         if total == 0:
             raise HTTPException(
                 status_code=400, detail="Import URL returned an empty file"
@@ -1781,12 +1830,21 @@ async def presign_upload(
     # ContentType is a SIGNED header: the browser MUST send exactly this value
     # in its PUT (the frontend echoes presign.content_type back). Signing it
     # guarantees the stored object's type is deterministic and never sniffed.
+    #
+    # ContentLength is signed for the same reason, one step further: with only
+    # the key and type bound, a client could presign a 1 MB video and PUT 2 GB
+    # to the same key. The bytes would land in the bucket and only
+    # presign_finalize's head_object check would notice — after the storage was
+    # paid for. Signing the length makes storage refuse a wrong-length body, so
+    # the declared size is enforced where the bytes are written, and the
+    # finalize check becomes the second line rather than the only one.
     presigned_url = s3.generate_presigned_url(
         ClientMethod="put_object",
         Params={
             "Bucket": settings.minio_bucket,
             "Key": object_key,
             "ContentType": content_type,
+            "ContentLength": body.file_size,
         },
         ExpiresIn=PRESIGN_URL_TTL,
         HttpMethod="PUT",

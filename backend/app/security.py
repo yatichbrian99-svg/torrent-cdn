@@ -8,7 +8,6 @@ import hmac
 import ipaddress
 import logging
 import struct
-from functools import lru_cache
 
 from .config import get_settings
 
@@ -346,110 +345,85 @@ def _normalize_ip(candidate: str) -> str | None:
     return candidate
 
 
-@lru_cache(maxsize=16)
-def _parse_trusted_proxy_networks(raw: str) -> tuple:
-    """Parse the TRUSTED_PROXIES setting (comma-separated IPs/CIDRs) into
-    ip_network objects. Invalid entries are skipped — a malformed config value
-    must never crash request handling (and a bare IP means its host mask)."""
-    nets = []
-    for part in (raw or "").split(","):
-        part = part.strip()
-        if not part:
-            continue
-        try:
-            if "/" in part:
-                nets.append(ipaddress.ip_network(part, strict=False))
-            else:
-                nets.append(ipaddress.ip_network(part))
-        except ValueError:
-            continue
-    return tuple(nets)
+def _edge_authenticated(request, secret: str) -> bool:
+    """True when the request carries our own frontend's edge-proxy secret.
 
-
-def _trusted_proxy_networks() -> tuple:
-    """The configured trusted-proxy networks (parsed, cached by raw string)."""
-    return _parse_trusted_proxy_networks(get_settings().trusted_proxies)
-
-
-def _is_trusted_proxy(ip: str, trusted: tuple) -> bool:
-    """True when `ip` falls inside one of the trusted proxy networks."""
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
+    The secret is a shared value only the deployed frontend proxy knows, so a
+    client cannot claim the "I came through our frontend" extra hop. Comparison
+    is constant-time and an unset secret never matches.
+    """
+    if not secret:
         return False
-    return any(addr in net for net in trusted)
+    return hmac.compare_digest(
+        (request.headers.get("x-edge-proxy-auth") or "").strip(), secret
+    )
 
 
 def get_client_ip(request) -> str:
-    """Best-effort real client IP for per-IP rate limiting.
+    """Resolve the real client IP to a fixed HOP COUNT from the right.
 
-    Trusted-proxy-aware X-Forwarded-For parsing. ``X-Forwarded-For`` is only
-    authoritative when the DIRECT peer (``request.client.host``) is a trusted
-    proxy (see ``settings.trusted_proxies``) — otherwise the header is
-    attacker-forgeable and ignored, and the peer IP is used. When the peer IS
-    a trusted proxy, the chain is walked right-to-left (the entry the nearest
-    proxy appended) skipping trusted hops, so a client's forged entries to the
-    left of the trusted boundary are never believed.
+    ``X-Forwarded-For`` is an append-only log: each proxy adds the address it
+    saw to the END. Every entry a client can influence is therefore to the
+    LEFT of the entries our own infrastructure added. So the client is
+    ``entries[-hops]`` where ``hops`` is how many proxies this deployment
+    actually has in front of it — never the first (leftmost) entry, which is
+    pure client-supplied text.
 
-    Compatibility: when no trusted proxies are configured (the local/dev
-    default), the legacy behavior is preserved — the first XFF entry wins —
-    and production logs a startup warning to configure TRUSTED_PROXIES (see
-    get_settings). Values are always validated with :func:`ipaddress.ip_address`
-    and IPv4 ports stripped, so forged junk can't poison rate-limit keys or
-    in-memory stores. Falls back to the direct peer (or "unknown") when the
-    header is absent or malformed.
+    This deployment's verified chain (Render):
+
+        client → Cloudflare edge → Render load balancer → app
+
+    Render appends the connecting IP and does not strip inbound headers, so the
+    app receives ``<client>, <cloudflare edge>`` with a private 10.x socket
+    peer: two hops, client = ``entries[-2]``.
+
+    Requests proxied by our own Vercel frontend add one hop
+    (browser → Vercel edge → Cloudflare → Render), so ``entries[-3]``. That
+    extra hop is ONLY applied when the request carries a valid EDGE_PROXY_AUTH
+    header — the shared secret proves it really came through our frontend; no
+    client can ask for the extra hop by itself.
+
+    Fail-closed behaviour:
+    * ``TRUSTED_PROXY_HOPS=0`` (default) — trust nothing, return the socket peer
+      and never look at XFF.
+    * Fewer entries than the hop count — return the socket peer; never fall
+      back to an earlier (client-influenced) entry.
+    * The selected entry does not parse as an IP — return the socket peer.
+
+    Values are validated with :func:`ipaddress.ip_address` and IPv4 ports are
+    stripped, so junk cannot poison rate-limit keys or in-memory stores.
     """
     peer = "unknown"
     if request and request.client and request.client.host:
         peer = request.client.host
-
-    trusted = _trusted_proxy_networks()
-    xff = (request.headers.get("x-forwarded-for") or "").strip()
-
-    # Same-origin proxy authentication (EDGE_PROXY_AUTH): our own frontend
-    # middleware proved the direct peer is the app's trusted edge by carrying
-    # the shared secret. In this mode the real client is the RIGHTMOST valid
-    # XFF entry — the client IP the edge itself observed. (The edge APPENDS
-    # its hop; a client-forged entry sits LEFT of it and is never reached.
-    # Browsers cannot set XFF at all, so this only matters for raw clients,
-    # for whom the rightmost entry is their own real IP.) This bypasses the
-    # network walk because Vercel's egress IPs are dynamic/unpublished and
-    # cannot be allow-listed — when the walk stops at an unlisted edge hop,
-    # every proxied user collapses into one shared rate-limit bucket.
-    edge_secret = (get_settings().edge_proxy_auth or "").strip()
-    if edge_secret and hmac.compare_digest(
-        (request.headers.get("x-edge-proxy-auth") or "").strip(), edge_secret
-    ):
-        entries_auth = [e for e in (_normalize_ip(p) for p in xff.split(",")) if e]
-        return entries_auth[-1] if entries_auth else peer
-
-    # Legacy mode (nothing configured): first XFF entry wins, validated.
-    if not trusted:
-        if not xff:
-            return peer
-        return _normalize_ip(xff.split(",")[0]) or peer
-
-    # Trusted mode: a request that did NOT arrive from a trusted proxy cannot
-    # be trusted to have set XFF — a direct client can forge the header to
-    # rotate past per-IP limits. Ignore it entirely and use the peer.
-    if not _is_trusted_proxy(peer, trusted):
+    if request is None:
         return peer
+
+    settings = get_settings()
+    hops = settings.trusted_proxy_hops
+    if hops < 1:
+        # Nothing is trusted to have written XFF — a direct client could send
+        # anything in it.
+        return peer
+
+    if _edge_authenticated(request, (settings.edge_proxy_auth or "").strip()):
+        hops += max(settings.edge_proxy_auth_hops, 0)
+
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
     if not xff:
         return peer
 
-    entries = [e for e in (_normalize_ip(part) for part in xff.split(",")) if e]
-    # Right-to-left: the rightmost entry was appended by the hop closest to
-    # this server. Skip trusted proxy hops; the first untrusted entry is the
-    # real client. (Vercel appends the real client, so a forged client-supplied
-    # "X-Forwarded-For" lands left of it and is never reached.)
-    #
-    # ASSUMPTION: this requires APPEND-style proxies (Vercel, nginx, Express
-    # standard). A prepend-style proxy would place the real client to the LEFT
-    # of a forged entry, letting the forged one win — such a proxy must not be
-    # used with this parsing.
-    for entry in reversed(entries):
-        if not _is_trusted_proxy(entry, trusted):
-            return entry
-    # Every entry is a trusted proxy (e.g. a purely internal chain) — fall
-    # back to the leftmost valid entry, else the peer.
-    return entries[0] if entries else peer
+    # Keep the RAW positions: entries are counted from the right exactly as the
+    # proxies appended them, so a malformed entry can shift the count at most
+    # into the peer fallback below — never silently onto a valid entry that the
+    # client controls.
+    entries = [part.strip() for part in xff.split(",")]
+    if len(entries) < hops:
+        # The header is shorter than the chain we expect. Something between us
+        # and the internet is not appending as assumed — do not guess.
+        return peer
+
+    # Nth from the right, where N counts our proxies. An un-forged 2-hop chain
+    # is literally `<client>, <cloudflare edge>`, so this is entries[-2].
+    candidate = _normalize_ip(entries[-hops])
+    return candidate or peer

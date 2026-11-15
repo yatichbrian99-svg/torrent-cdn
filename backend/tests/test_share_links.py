@@ -171,15 +171,47 @@ class TestResolveShareLink:
 
     def test_valid_link_returns_metadata_and_counts(self, client, mock_conn):
         mock_conn.fetchrow.return_value = _link_row()
+        mock_conn.fetchval.return_value = 1  # the atomic claim won
         resp = client.post(f"{self.URL}/{TOKEN}", json={})
         assert resp.status_code == 200
         body = resp.json()
         assert body["filename"] == "video.mp4"
         assert "minio_url" in body and "magnet_link" in body
-        # download_count increment ran
-        exec_sql, exec_args = mock_conn.execute.call_args[0][0], mock_conn.execute.call_args[0][1:]
-        assert "download_count = download_count + 1" in exec_sql
-        assert exec_args[0] == _link_row()["id"]
+        # The counting is the atomic claim itself, not a separate UPDATE.
+        claim_sql, claim_args = mock_conn.fetchval.call_args[0][0], mock_conn.fetchval.call_args[0][1:]
+        assert "download_count = download_count + 1" in claim_sql
+        assert claim_args[0] == _link_row()["id"]
+
+    def test_the_quota_check_and_increment_are_one_statement(self, client, mock_conn):
+        """The old shape read download_count, then incremented outside a lock.
+
+        Two concurrent requests could both see one slot left and both pass. The
+        predicate and the increment are now a single UPDATE ... RETURNING, so the
+        check cannot go stale between reading and writing.
+        """
+        mock_conn.fetchrow.return_value = _link_row(max_downloads=1, download_count=0)
+        mock_conn.fetchval.return_value = 1
+        resp = client.post(f"{self.URL}/{TOKEN}", json={})
+        assert resp.status_code == 200
+
+        sql = mock_conn.fetchval.call_args[0][0]
+        assert "download_count = download_count + 1" in sql
+        assert "download_count < max_downloads" in sql
+        assert "RETURNING download_count" in sql
+        # No second, non-atomic increment anywhere on the path.
+        increments = [
+            c for c in mock_conn.execute.call_args_list
+            if "download_count = download_count + 1" in c.args[0]
+        ]
+        assert increments == []
+
+    def test_losing_the_race_gets_410(self, client, mock_conn):
+        """The claim returns no row when someone else took the last slot."""
+        mock_conn.fetchrow.return_value = _link_row(max_downloads=1, download_count=0)
+        mock_conn.fetchval.return_value = None
+        resp = client.post(f"{self.URL}/{TOKEN}", json={})
+        assert resp.status_code == 410
+        assert "download limit" in resp.json()["detail"]
 
     def test_wrong_password_401(self, client, mock_conn):
         mock_conn.fetchrow.return_value = _link_row(password_hash="$2b$12$fakehashfakehashfakehash")

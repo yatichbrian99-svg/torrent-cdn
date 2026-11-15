@@ -10,6 +10,8 @@ MediaMTX external auth contract (v1.x, authMethod: http) — POST JSON:
 2xx allows; anything else rejects. Empty user/password is normal (RTSP/RTMP
 challenge flow) — we answer 401 so MediaMTX re-asks with credentials.
 """
+import hmac
+import ipaddress
 import logging
 import os
 import re
@@ -18,6 +20,7 @@ import time
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from ..config import get_settings
 from ..database import get_db_pool
 from ..live_models import hash_stream_key
 from ..live_state import (
@@ -26,6 +29,7 @@ from ..live_state import (
     register_segment,
     set_channel_meta,
 )
+from ..security import get_client_ip
 from ..security_events import record as record_event
 
 logger = logging.getLogger(__name__)
@@ -120,7 +124,54 @@ def _reject_public(request: Request) -> None:
         raise HTTPException(status_code=404, detail="Not Found")
 
 
+def _source_allowed(request: Request) -> bool:
+    """Optional source restriction (`MEDIAMTX_HOOK_ALLOWED_IPS`).
+
+    The secret must travel in a URL (MediaMTX's auth hook cannot send a header),
+    so it can end up in a proxy log; this gate means a leaked secret is not
+    enough on its own. Compared against the RESOLVED client IP — behind Render
+    the socket peer is Cloudflare, so a peer list could only name Cloudflare.
+    A malformed entry makes the whole gate fail closed rather than silently
+    allowing everyone; an empty setting (the default) leaves behaviour
+    unchanged so an existing deployment does not lose ingest on deploy.
+    """
+    raw = (get_settings().mediamtx_hook_allowed_ips or "").strip()
+    if not raw:
+        return True
+
+    def _networks():
+        networks = []
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                networks.append(ipaddress.ip_network(part, strict=False))
+            except ValueError:
+                continue
+        return networks
+
+    networks = _networks()
+    if not networks:
+        # Configured but unusable (every entry malformed) — refuse everyone.
+        logger.error(
+            "MEDIAMTX_HOOK_ALLOWED_IPS=%r contains no valid IP/CIDR — all "
+            "MediaMTX hook calls will be refused until it is fixed.",
+            raw,
+        )
+        return False
+    client_ip = get_client_ip(request)
+    try:
+        addr = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    return any(addr in net for net in networks)
+
+
 def _check_hook_secret(request: Request) -> None:
+    if not _source_allowed(request):
+        # 404, not 403: an unlisted caller learns nothing about the route.
+        raise HTTPException(status_code=404, detail="Not Found")
     secret = _hook_secret()
     if not secret:
         if os.environ.get("APP_ENV") == "production":
@@ -130,8 +181,15 @@ def _check_hook_secret(request: Request) -> None:
         return  # dev/docker — network isolation (compose-internal) covers it
     presented = request.headers.get("x-hook-secret") or ""
     if not presented:
-        presented = (request.query_params.get("secret") or "")
-    if presented == secret:
+        # MediaMTX 1.11's auth hook is a URL and cannot carry a custom header,
+        # so the query form has to keep working or ingest goes down. It is the
+        # weaker form — the value lands in proxy/access logs — so the header is
+        # preferred, and app.log_redaction keeps the parameter out of the log
+        # line either way. Move the deployments to the header, then delete this.
+        presented = request.query_params.get("secret") or ""
+    # Constant-time: `==` returns on the first differing byte, which leaks the
+    # secret's prefix to an attacker who can time the hook.
+    if presented and hmac.compare_digest(presented, secret):
         return
     # Wrong/missing secret: tightly rate-limit INSTEAD of failing instantly on
     # the first bad attempt. MediaMTX retries its auth hook aggressively on

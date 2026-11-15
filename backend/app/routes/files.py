@@ -734,6 +734,8 @@ async def access_share_link(token: str, request: Request):
         if row["expires_at"] is not None and datetime.now(UTC) > row["expires_at"]:
             raise HTTPException(status_code=410, detail="This link has expired")
         if row["max_downloads"] is not None and row["download_count"] >= row["max_downloads"]:
+            # Cheap fast path only. The authoritative check is the atomic claim
+            # below: this read can be stale the instant it returns.
             raise HTTPException(status_code=410, detail="This link has reached its download limit")
 
         if row["password_hash"]:
@@ -750,15 +752,25 @@ async def access_share_link(token: str, request: Request):
             if not provided or not verify_password(provided, row["password_hash"]):
                 raise HTTPException(status_code=401, detail="Password required")
 
-        # Count the download (best-effort: a transient failure here must not
-        # block access — an undercount is safer than a failed grant).
-        try:
-            await conn.execute(
-                "UPDATE share_links SET download_count = download_count + 1 WHERE id = $1",
-                row["id"],
+        # Claim one download atomically. The quota check and the increment are
+        # ONE statement, so two concurrent requests can never both take the last
+        # slot: the row predicate fails for the loser and it gets the same 410.
+        claimed = await conn.fetchval(
+            """UPDATE share_links
+                  SET download_count = download_count + 1
+                WHERE id = $1
+                  AND revoked_at IS NULL
+                  AND (expires_at IS NULL OR expires_at > NOW())
+                  AND (max_downloads IS NULL OR download_count < max_downloads)
+                RETURNING download_count""",
+            row["id"],
+        )
+        if claimed is None:
+            # Lost the race, or the link was revoked/expired/used up in the
+            # millisecond since the read. Same answer either way.
+            raise HTTPException(
+                status_code=410, detail="This link has reached its download limit"
             )
-        except Exception as e:
-            logger.warning("Share link download count update failed: %s", e)
 
     # NOTE: response intentionally mirrors the /files/public/{id} payload so the
     # frontend share page reuses the same player/downloader component. The

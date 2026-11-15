@@ -67,4 +67,12 @@ EXPOSE 8000
 # `--config gunicorn_conf.py` replaces gunicorn's `Server: gunicorn/<version>`
 # header with a version-free product name (the app does the same for uvicorn's
 # header). See backend/gunicorn_conf.py.
-CMD ["sh", "-c", "gunicorn app.main:app --config gunicorn_conf.py --workers ${WEB_CONCURRENCY:-1} --worker-class uvicorn.workers.UvicornWorker --bind 0.0.0.0:${PORT:-8000} --timeout 120 --keep-alive 5"]
+#
+# `--forwarded-allow-ips 127.0.0.1` is pinned ON PURPOSE and must never become
+# `*`. It controls whether uvicorn's worker rewrites `request.client.host` from
+# X-Forwarded-For: behind Render the socket peer is Render's private proxy, so
+# `*` would let ANY client set its own apparent address straight from a forged
+# header, defeating the hop-count resolver in app/security.py (V-03). Pinned to
+# loopback the rewrite never happens and get_client_ip() sees the true peer plus
+# the untouched header chain, which is what it parses.
+CMD ["sh", "-c", "gunicorn app.main:app --config gunicorn_conf.py --workers ${WEB_CONCURRENCY:-1} --worker-class uvicorn.workers.UvicornWorker --bind 0.0.0.0:${PORT:-8000} --forwarded-allow-ips 127.0.0.1 --timeout 120 --keep-alive 5"]

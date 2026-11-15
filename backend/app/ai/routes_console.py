@@ -37,6 +37,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..auth import get_current_user_id
+from ..checkout_url import is_safe_checkout_url
 from ..config import get_settings as get_host_settings
 from ..database import get_db_pool
 from . import console
@@ -52,6 +53,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/ai/v1/console", tags=["tcdn-ai-console"])
 
 PAYSTACK_API_BASE = "https://api.paystack.co"
+
+#: The currency packs are priced and charged in. It is part of the stored
+#: checkout expectation, so the webhook rejects a charge in any other currency
+#: instead of silently crediting nothing.
+CHECKOUT_CURRENCY = "KES"
 
 #: Ledger idempotency prefixes the payment webhook writes. Status polling reads
 #: the same keys, so "paid" means the ledger has the entry — not that a browser
@@ -419,6 +425,18 @@ async def start_checkout(
         "pack_id": pack["id"],
         "credit_micro": pack["credit_micro"],
     }
+    # Write the expectation BEFORE asking for money. The webhook trusts this row,
+    # not its own payload: pack credit_micro is the price, and the amount,
+    # currency and account here are what the charge must match. A crash between
+    # this and the provider call leaves a pending row, which expires uncredited.
+    await coordinator.store.save_checkout(
+        reference=reference,
+        account_id=account,
+        pack_id=pack["id"],
+        credit_micro=pack["credit_micro"],
+        currency=CHECKOUT_CURRENCY,
+        amount_minor=pack["kes_minor"],
+    )
     try:
         async with httpx.AsyncClient(
             base_url=PAYSTACK_API_BASE,
@@ -430,7 +448,7 @@ async def start_checkout(
                 json={
                     "email": await _account_email(account),
                     "amount": pack["kes_minor"],
-                    "currency": "KES",
+                    "currency": CHECKOUT_CURRENCY,
                     "reference": reference,
                     "callback_url": f"{callback}?pending={reference}",
                     "metadata": metadata,
@@ -461,10 +479,25 @@ async def start_checkout(
         raise HTTPException(
             status_code=502, detail="Could not start checkout. Please try again."
         )
+    # Handed to the browser as a redirect target, so it is validated first:
+    # https + Paystack's checkout host only (app/checkout_url.py). The response
+    # body is not signed, so an off-host value would make this an open redirect
+    # inside a payment flow.
+    authorization_url = payload.get("data", {}).get("authorization_url")
+    if not is_safe_checkout_url(authorization_url):
+        logger.error(
+            "paystack initialize returned an unacceptable authorization_url for "
+            "account=%s reference=%s — refusing to redirect the browser",
+            account,
+            reference,
+        )
+        raise HTTPException(
+            status_code=502, detail="Could not start checkout. Please try again."
+        )
     return {
         "mode": "test",
         "reference": reference,
-        "authorization_url": payload["data"]["authorization_url"],
+        "authorization_url": authorization_url,
         "pack_id": pack["id"],
         "credit_micro": pack["credit_micro"],
         "kes": pack["kes"],

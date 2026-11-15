@@ -13,12 +13,30 @@ from pydantic_settings import BaseSettings
 
 logger = logging.getLogger(__name__)
 
+# The development default for MEDIAMTX_HOOK_SECRET (see Settings); production
+# treats it as "no secret at all".
+_DEFAULT_HOOK_SECRET = "local-dev-hook-secret-0123456789abcdef"
+
+# Environments that get every safety gate. "staging" is listed so a service
+# can declare itself honestly instead of pretending to be production, without
+# getting the relaxed development behaviour.
+_STRICT_ENVS = frozenset({"production", "staging"})
+
 
 class Settings(BaseSettings):
     model_config = ConfigDict(env_file=".env", case_sensitive=False)
 
     # App
-    app_env: str = "development"
+    # One of production / staging / development. Anything else — including an
+    # UNSET value — is treated as production at startup (fail closed), because
+    # the difference between the three is which safety gates run, and a typo
+    # must not silently switch them off. See get_settings().
+    app_env: str = ""
+    # True when this process is a Render pull-request preview (Render sets
+    # IS_PULL_REQUEST=true). Derived in get_settings(); a preview runs the
+    # strict gates but must never enable the one-time /auth/setup bootstrap or
+    # hold a live payment key.
+    is_preview: bool = False
     app_url: str = "http://localhost:3000"
     # Custom domain for production (e.g. https://torrentcdn.com)
 
@@ -81,6 +99,15 @@ class Settings(BaseSettings):
     paystack_amount_pro: int = 400000
     paystack_amount_business: int = 1200000
 
+    # Payout guard rails (KES cents). A single admin action must not be able to
+    # drain the balance: one transfer is capped, the day's total is capped, and
+    # anything above the approval threshold is recorded but NOT sent until a
+    # second admin approves it. Override with PAYOUT_MAX_CENTS,
+    # PAYOUT_DAILY_CAP_CENTS, PAYOUT_APPROVAL_THRESHOLD_CENTS.
+    payout_max_cents: int = 5_000_000  # KES 50,000 per transfer
+    payout_daily_cap_cents: int = 20_000_000  # KES 200,000 per day
+    payout_approval_threshold_cents: int = 2_000_000  # KES 20,000
+
     # Resend (transactional email)
     resend_api_key: str = ""
     # From: address for every system email. Any local part at the Resend-verified
@@ -96,36 +123,68 @@ class Settings(BaseSettings):
 
     # CORS
     cors_origins: str = "http://localhost:3000,http://frontend:3000"
-    trusted_hosts: str = "localhost,127.0.0.1,frontend,*.onrender.com,*.vercel.app"
-    # Trusted reverse proxies that set X-Forwarded-For for proxied traffic
-    # (Vercel edge, a CDN, Caddy, the e2e local proxy...) — comma-separated
-    # IPs and/or CIDRs. get_client_ip() only parses XFF when the DIRECT peer is
-    # one of these; a request arriving from any other source is rate-limited by
-    # its peer IP, because a client connecting straight to this backend can
-    # forge XFF to rotate past per-IP limits. When empty, the legacy behavior
-    # is kept (first XFF entry trusted from any peer) with a production startup
-    # warning — see get_settings().
-    trusted_proxies: str = ""
+    # Empty by default ON PURPOSE: development accepts any Host header anyway, and
+    # in production/staging an empty list is a boot failure (see get_settings())
+    # rather than a silent fallback to "allow everything" or, worse, a stale
+    # wildcard like *.vercel.app that lets any Vercel deployment through.
+    trusted_hosts: str = ""
+    # How many reverse proxies sit between the public internet and this
+    # process. get_client_ip() reads the Nth entry FROM THE RIGHT of
+    # X-Forwarded-For and nothing else, so a client-supplied entry on the left
+    # can never become "the client".
+    #
+    # Verified chain (2026-11, see docs/security/ASSESSMENT.md §V-03):
+    #   client → Cloudflare edge → Render load balancer → this process
+    # Render APPENDS the connecting IP and never strips an inbound header, and
+    # Cloudflare appends the client's real IP, so the header arrives as
+    #   <client>, <cloudflare edge>
+    # and the socket peer is a private 10.x Render address. Hence 2.
+    #
+    # 0 (the default) trusts NOTHING: the socket peer is used and X-Forwarded-For
+    # is ignored entirely. That is safe behind a proxy but collapses every user
+    # into the proxy's single bucket, so production must set it explicitly.
+    # If the header carries fewer entries than the configured hops, the peer is
+    # used (never an earlier, client-influenced entry).
+    trusted_proxy_hops: int = 0
+
+    # Extra proxies this deployment's OWN same-origin frontend inserts when it
+    # proxies a request here (the Vercel rewrite: browser → Vercel edge →
+    # Cloudflare → Render). Only applied to requests that carry a VALID
+    # EDGE_PROXY_AUTH header — the shared secret, so the extra hop cannot be
+    # claimed by a client. Set to 0 if the frontend stops proxying.
+    edge_proxy_auth_hops: int = 1
 
     # Same-origin proxy authentication (EDGE_PROXY_AUTH). The app's own
     # frontend middleware injects this shared secret as the
     # `x-edge-proxy-auth` header on every request it proxies to this backend
-    # (Vercel rewrite → Render). When a request carries the correct secret,
-    # get_client_ip() takes the RIGHTMOST valid X-Forwarded-For entry — the
-    # client IP as seen by the edge — instead of doing the trusted-proxy
-    # network walk. This is what makes per-IP rate limiting work behind the
-    # Vercel proxy: Vercel's egress IPs are dynamic and never published, so
-    # they cannot be allow-listed in TRUSTED_PROXIES — and when the walk
-    # stops at an unlisted edge hop, EVERY user collapses into ONE shared
-    # rate-limit bucket (the 429-everywhere bug). The secret is unforgeable
-    # by clients, and the rightmost-entry rule means a forged client-supplied
-    # XFF entry (left of Vercel's appended hop) is never believed. Must be a
-    # long random string; set the SAME value on frontend (EDGE_PROXY_AUTH)
-    # and backend. Empty = feature off, legacy behavior preserved.
+    # (Vercel rewrite → Render). A request carrying the correct secret is
+    # known to have passed through our frontend, so get_client_ip() counts
+    # `edge_proxy_auth_hops` extra hops for it — the browser is then one entry
+    # further from the right than it is for a direct request. Without it, all
+    # browser traffic resolves to the Vercel egress hop (dynamic, unpublished,
+    # cannot be hop-counted away) and every user shares one rate-limit bucket.
+    # The secret is unforgeable by clients, so they cannot claim the extra hop
+    # and shift the count onto an entry they control. Must be a long random
+    # string; set the SAME value on frontend (EDGE_PROXY_AUTH) and backend.
+    # Empty = the extra hop can never be claimed.
     edge_proxy_auth: str = ""
 
     # Live stack (mediamtx / RTMP) — shared with the worker in local-dev only.
-    mediamtx_hook_secret: str = "local-dev-hook-secret-0123456789abcdef"
+    mediamtx_hook_secret: str = _DEFAULT_HOOK_SECRET
+    # Optional source restriction for /api/internal/mediamtx/* (comma-separated
+    # IPs/CIDRs). Empty = no restriction (an existing deployment keeps working).
+    #
+    # The hook secret is the only barrier between the internet and those routes
+    # on Render, and it has to travel in a URL: MediaMTX 1.11's auth hook is a
+    # URL and cannot carry a custom header (verified against the MediaMTX docs
+    # for 1.11-1.21 — the request is a URL plus a fixed JSON body). So a proxy
+    # log somewhere will contain it. Set this to the media edge's public IP and
+    # a leaked secret alone is no longer enough to reach the hook.
+    #
+    # Checked against the RESOLVED client IP (get_client_ip / V-03), not the
+    # socket peer: the peer at the app is Cloudflare's edge, so a peer-based
+    # list could only ever name Cloudflare. A malformed entry fails closed.
+    mediamtx_hook_allowed_ips: str = ""
     live_token_rate_limit: int = 60000
     mediamtx_rtmp_bind: str = "0.0.0.0"
 
@@ -239,10 +298,61 @@ class Settings(BaseSettings):
 
     # model_config is defined at the top of the class (Pydantic v2 style)
 
+    @property
+    def strict_env(self) -> bool:
+        """True for production and staging — every safety gate applies.
+
+        Development is the only relaxed environment, and it can only be
+        entered by declaring APP_ENV=development explicitly (get_settings()
+        maps an unset/unknown value to production).
+        """
+        return self.app_env in _STRICT_ENVS
+
+
+# Accepted APP_ENV values and their aliases. Anything not in here is NOT an
+# environment this code knows how to relax for, so it is treated as production.
+_APP_ENV_ALIASES = {
+    "production": "production",
+    "prod": "production",
+    "staging": "staging",
+    "stage": "staging",
+    "development": "development",
+    "dev": "development",
+}
+
+
+def _normalize_app_env(settings: Settings) -> str:
+    """Resolve APP_ENV to one of production/staging/development, failing closed.
+
+    Strictness is gated on an explicit APP_ENV, never on "does this look like
+    Render": the env var is what the operator declares, and an unset, empty,
+    misspelled or unknown value is treated as PRODUCTION rather than as a safe
+    default. Otherwise a typo (APP_ENV=prodduction) or a missing variable would
+    silently drop every production gate — fail-open exactly where the gates
+    matter most.
+    """
+    raw = (settings.app_env or "").strip().lower()
+    resolved = _APP_ENV_ALIASES.get(raw)
+    if resolved is None:
+        logger.warning(
+            "APP_ENV=%r is not one of production/staging/development — treating this "
+            "process as PRODUCTION (fail closed). Set APP_ENV explicitly.",
+            settings.app_env,
+        )
+        resolved = "production"
+    settings.app_env = resolved
+    return resolved
+
 
 @lru_cache
 def get_settings() -> Settings:
     settings = Settings()
+    _normalize_app_env(settings)
+    # Render marks pull-request previews with IS_PULL_REQUEST=true. A preview
+    # copies its base service's settings, so it is the one place where the
+    # production bootstrap flag and production payment keys can leak into a
+    # throwaway instance that anyone with a PR can reach.
+    settings.is_preview = os.environ.get("IS_PULL_REQUEST", "").strip().lower() == "true"
     # Fail closed: never allow the default/placeholder JWT secret, in ANY environment.
     # An attacker who can forge JWTs can impersonate any user, including admins.
     if settings.jwt_secret == "changeme" or len(settings.jwt_secret) < 32:
@@ -260,7 +370,7 @@ def get_settings() -> Settings:
         settings.jwt_reset_secret = hashlib.sha256(
             (settings.jwt_secret + "__reset__").encode()
         ).hexdigest()
-    if settings.app_env == "production":
+    if settings.strict_env:
         # ── Staging safety gate ─────────────────────────────────────────────
         # Staging runs the same production gates on purpose (APP_ENV=production,
         # TCDN_AI_ENVIRONMENT=production) so the deployed code path is the one
@@ -270,18 +380,35 @@ def get_settings() -> Settings:
         # to boot with a Paystack LIVE key in either key slot. A live key here
         # would take real card payments and, with the payout code enabled, sign
         # real transfers — a staging flag is exactly the mistake this prevents.
-        if os.environ.get("STAGING_DEPLOYMENT", "").strip().lower() in {"1", "true", "yes"}:
+        staging_deployment = os.environ.get("STAGING_DEPLOYMENT", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if staging_deployment or settings.is_preview:
             live = [
                 name
                 for name in ("PAYSTACK_SECRET_KEY", "TCDN_AI_PAYSTACK_SECRET_KEY")
                 if os.environ.get(name, "").strip().startswith("sk_live_")
             ]
             if live:
+                where = "a pull-request preview" if settings.is_preview else "staging"
                 raise ValueError(
-                    "STAGING_DEPLOYMENT is on but "
+                    f"this process is {where} but "
                     + " and ".join(live)
-                    + " holds a Paystack LIVE key; staging must use sk_test_ keys"
+                    + " holds a Paystack LIVE key; non-production deployments must use sk_test_ keys"
                 )
+
+        # A preview instance is reachable by anyone who can open a pull request,
+        # so it must not carry the one-time admin bootstrap — it would hand out
+        # admin on a throwaway database, and (worse) the same flag/token pair is
+        # what promotes the FIRST admin on production.
+        if settings.is_preview and settings.admin_setup_enabled:
+            raise ValueError(
+                "refusing to start a pull-request preview with ADMIN_SETUP_ENABLED="
+                "true — /auth/setup must never be open on a preview environment. "
+                "Set ADMIN_SETUP_ENABLED=false (or use previewValue in render.yaml)."
+            )
         # Warn loudly (but don't crash) if placeholder credentials are detected
         if settings.minio_secret_key == "minioadmin":
             logger.warning(
@@ -305,29 +432,69 @@ def get_settings() -> Settings:
                 "Set REDIS_URL to your managed Redis connection string in production.",
                 redis_url or "unset",
             )
-        # Per-IP rate limits resolve the client from X-Forwarded-For only when
-        # the request arrived from a TRUSTED proxy (TRUSTED_PROXIES). Unset,
-        # the first XFF entry is trusted from ANY peer — a client hitting this
-        # backend directly (Render exposes the onrender.com URL publicly) can
-        # forge the header to rotate past login/register/upload limits. Fail
-        # loudly so an operator who forgot it sees the warning before an
-        # attacker does; Vercel's current edge CIDRs are published at
-        # https://vercel.com/docs/edge-network/regions#ip-ranges.
-        if not settings.trusted_proxies:
+        # Per-IP rate limits resolve the client from the Nth X-Forwarded-For
+        # entry from the right (TRUSTED_PROXY_HOPS). These are warnings, not
+        # boot failures: a wrong count degrades rate limiting (everyone shares
+        # the proxy's bucket, or limits key on the wrong hop) rather than
+        # opening an attack path — the resolver itself ignores a forged leading
+        # entry, which is what made the old TRUSTED_PROXIES scheme exploitable.
+        if settings.trusted_proxy_hops < 1:
             logger.warning(
-                "TRUSTED_PROXIES is unset — X-Forwarded-For is trusted from any peer "
-                "(spoofable by direct connections to this backend). Set it to your "
-                "proxy's CIDRs to make per-IP rate limits forgery-resistant."
+                "TRUSTED_PROXY_HOPS is %d — X-Forwarded-For is ignored and every request "
+                "is keyed on the socket peer. Behind Render (Cloudflare + Render LB) that "
+                "is Render's private proxy address, i.e. ONE shared rate-limit bucket for "
+                "all users. Set TRUSTED_PROXY_HOPS=2.",
+                settings.trusted_proxy_hops,
             )
+        elif settings.trusted_proxy_hops != 2:
+            logger.warning(
+                "TRUSTED_PROXY_HOPS=%d — the verified Render chain (client → Cloudflare → "
+                "Render load balancer → app) has 2 hops. Re-probe before changing this.",
+                settings.trusted_proxy_hops,
+            )
+        if not settings.edge_proxy_auth:
+            logger.warning(
+                "EDGE_PROXY_AUTH is unset — requests proxied by our own Vercel frontend "
+                "cannot be identified, so they resolve to the Vercel egress hop instead of "
+                "the browser. Rate limits then bucket all proxied traffic together."
+            )
+        # Settings that make a production deploy unsafe on their own. These
+        # REFUSE TO BOOT rather than logging an error: an error line scrolls past
+        # in a deploy log, while the process serving the open door keeps
+        # running. A refused deploy is noticed within seconds.
+        unsafe: list[str] = []
+
+        # The MediaMTX hooks (/api/internal/mediamtx/*) are internet-reachable
+        # on Render: the onrender.com subdomain is public and only the Vercel
+        # edge marker separates them from the world, which a direct request
+        # simply omits. Without the shared secret anyone could call the publish
+        # auth hook to guess stream keys or wipe a live channel's swarm state
+        # via /not-ready. A placeholder secret is the same as none.
+        if settings.mediamtx_hook_secret in ("", _DEFAULT_HOOK_SECRET):
+            unsafe.append(
+                "MEDIAMTX_HOOK_SECRET is unset or still the development default — the "
+                "publicly reachable MediaMTX hook endpoints would accept unauthenticated "
+                "publish/read/not-ready calls. Set a real secret (render.yaml generates one)."
+            )
+
+        # TrustedHostMiddleware falls back to allowing every Host header when
+        # TRUSTED_HOSTS is empty, and with no absolute-URL generation from the
+        # request there is little to gain from that latitude. Require the list
+        # explicitly so host allow-listing is a decision, not a default.
+        if not settings.trusted_hosts.strip():
+            unsafe.append(
+                "TRUSTED_HOSTS is empty — trusted host enforcement would fall back to "
+                "accepting any Host header. Set it to your real hostnames "
+                "(e.g. www.torrentcdn.store,torrent-cdn.onrender.com)."
+            )
+
         # Admin bootstrap without a token is an open admin-promotion door: any
         # authenticated user can promote themselves (or anyone) while the flag
-        # is up. Fail loudly at startup so an operator who forgot to set
-        # ADMIN_SETUP_TOKEN (or forgot to disable the flag) sees it before an
-        # attacker does.
+        # is up.
         if settings.admin_setup_enabled and not settings.admin_setup_token:
-            logger.error(
-                "ADMIN_SETUP_ENABLED=true without ADMIN_SETUP_TOKEN — POST /auth/setup is "
-                "open to ANY authenticated user. Set ADMIN_SETUP_TOKEN, or better: "
+            unsafe.append(
+                "ADMIN_SETUP_ENABLED=true without ADMIN_SETUP_TOKEN — POST /auth/setup "
+                "would be open to ANY authenticated user. Set ADMIN_SETUP_TOKEN, or "
                 "disable ADMIN_SETUP_ENABLED now that the first admin exists."
             )
 
@@ -340,10 +507,10 @@ def get_settings() -> Settings:
         app_host = (parsed.hostname or "").lower()
         app_scheme = parsed.scheme.lower()  # urllib.parse already lowercases, kept for clarity
         if app_host in ("localhost", "127.0.0.1"):
-            logger.error(
-                "APP_URL points at localhost (%s) in production — email verification/reset "
-                "links will point at localhost. Set APP_URL to your real frontend domain.",
-                settings.app_url,
+            unsafe.append(
+                f"APP_URL points at localhost ({settings.app_url}) in production — email "
+                "verification/reset links would point at localhost. Set APP_URL to your "
+                "real frontend domain."
             )
         elif app_host in ("torrentcdn.com", "www.torrentcdn.com"):
             # The apex torrentcdn.com no longer resolves (confirmed dead DNS).
@@ -358,12 +525,11 @@ def get_settings() -> Settings:
             settings.app_url = "https://www.torrentcdn.store"
         elif not app_scheme or not app_host:
             # No scheme or no hostname (e.g. empty, "torrentcdn.store", "http://") —
-            # links built from it are unresolvable. Fail loudly, never ship silently.
-            logger.error(
-                "APP_URL (%r) has no usable scheme/hostname in production — email "
-                "verification/reset links will be broken. Set APP_URL to your real "
-                "frontend domain, e.g. https://www.torrentcdn.store.",
-                settings.app_url,
+            # links built from it are unresolvable.
+            unsafe.append(
+                f"APP_URL ({settings.app_url!r}) has no usable scheme/hostname in "
+                "production — email verification/reset links would be broken. Set "
+                "APP_URL to your real frontend domain, e.g. https://www.torrentcdn.store."
             )
         elif app_scheme == "http":
             # Plain http:// in production: HSTS makes browsers block http links,
@@ -388,6 +554,16 @@ def get_settings() -> Settings:
         # walks through /auth/mfa/setup + /auth/mfa/confirm before getting a token.
         if not os.environ.get("MFA_REQUIRED"):
             settings.mfa_required = True
+
+        # Refuse to boot. Deploying with one of these is a live misconfiguration,
+        # not a preference: a startup error is seen and retried, while a running
+        # process with an open /auth/setup or a localhost APP_URL silently does
+        # the wrong thing for as long as it stays up.
+        if unsafe:
+            raise ValueError(
+                "refusing to start with an unsafe production configuration:\n  - "
+                + "\n  - ".join(unsafe)
+            )
     return settings
 
 
@@ -453,7 +629,7 @@ def check_clock_skew(settings: Settings | None = None) -> None:
     and the process continues.
     """
     s = settings or get_settings()
-    if s.app_env != "production":
+    if not s.strict_env:
         return
 
     threshold_seconds = s.clock_skew_max_minutes * 60

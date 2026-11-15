@@ -93,6 +93,30 @@ class TestCreateCheckout:
         assert body["metadata"] == {"user_id": str(USER_ID), "plan": "pro"}
         assert body["callback_url"].endswith("/billing?success=true")
 
+    def test_a_checkout_url_outside_paystack_is_refused(
+        self, client, auth_headers, mock_conn, monkeypatch
+    ):
+        """The browser is redirected to whatever the provider returns, so the
+        URL is validated: https + an allowlisted Paystack host. An off-host or
+        plain-http value is a provider compromise / MITM symptom (the response
+        is signed by TLS, not by the body), and handing it to a browser would
+        turn our checkout into an open redirect."""
+        mock_conn.fetchrow.return_value = {"email": "user@example.com"}
+
+        for hostile in (
+            "http://checkout.paystack.com/xyz",  # downgraded scheme
+            "https://paystack.evil.example/xyz",  # lookalike host
+            "https://checkout.paystack.com.evil.example/xyz",  # suffix confusion
+            "https://user:pass@evil.example/xyz",  # credentials smuggling
+        ):
+            fake_post, _, _ = self._fake_post(
+                {"status": True, "data": {"authorization_url": hostile}}
+            )
+            monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+            resp = client.post(self.URL, json={"plan": "pro"}, headers=auth_headers)
+            assert resp.status_code == 502, hostile
+            assert "url" not in resp.json(), hostile
+
     def test_paystack_error_returns_502(self, client, auth_headers, mock_conn, monkeypatch):
         mock_conn.fetchrow.return_value = {"email": "user@example.com"}
 
@@ -302,3 +326,174 @@ class TestPaystackWebhookPaymentGate:
         assert resp.status_code == 200
         assert resp.json()["detail"] == "Already processed"
         mock_conn.execute.assert_not_called()
+
+
+class TestPlanEndingEvents:
+    """A plan must end when the customer stops paying.
+
+    Only ``charge.success`` ever wrote ``users.plan``, so a cancelled, failed or
+    disputed subscription kept its entitlements forever. These tests pin the
+    events that now end it, and the difference between "end now" and "end when
+    the paid period runs out".
+    """
+
+    URL = "/billing/webhook"
+
+    def _post(self, client, event_dict):
+        from app.config import get_settings
+
+        body = json.dumps(event_dict).encode()
+        return client.post(
+            self.URL,
+            content=body,
+            headers={
+                "x-paystack-signature": _sign(
+                    body, get_settings().paystack_secret_key
+                ),
+                "content-type": "application/json",
+            },
+        )
+
+    @staticmethod
+    def _updates(mock_conn):
+        """The per-user downgrade only — not the global expiry sweep."""
+        return [
+            c for c in mock_conn.execute.call_args_list
+            if "UPDATE users SET plan = CASE WHEN" in c.args[0]
+        ]
+
+    def test_subscription_disable_ends_the_plan_now(self, client, mock_conn):
+        resp = self._post(
+            client,
+            {
+                "event": "subscription.disable",
+                "data": {
+                    "id": "sub_evt_1",
+                    "metadata": {"user_id": str(USER_ID)},
+                    "subscription": {"subscription_code": "SUB_x"},
+                },
+            },
+        )
+        assert resp.status_code == 200
+        updates = self._updates(mock_conn)
+        assert len(updates) == 1
+        assert "plan = CASE WHEN" in updates[0].args[0]
+        assert updates[0].args[1] == USER_ID
+
+    def test_failed_invoice_ends_the_plan_now(self, client, mock_conn):
+        resp = self._post(
+            client,
+            {
+                "event": "invoice.payment_failed",
+                "data": {
+                    "id": "inv_evt_1",
+                    "metadata": {"user_id": str(USER_ID)},
+                },
+            },
+        )
+        assert resp.status_code == 200
+        assert len(self._updates(mock_conn)) == 1
+
+    def test_failed_charge_ends_the_plan_now(self, client, mock_conn):
+        resp = self._post(
+            client,
+            {
+                "event": "charge.failed",
+                "data": {"id": "ch_evt_1", "metadata": {"user_id": str(USER_ID)}},
+            },
+        )
+        assert resp.status_code == 200
+        assert len(self._updates(mock_conn)) == 1
+
+    def test_dispute_ends_the_plan_now(self, client, mock_conn):
+        resp = self._post(
+            client,
+            {
+                "event": "charge.dispute.create",
+                "data": {"id": "dsp_evt_1", "metadata": {"user_id": str(USER_ID)}},
+            },
+        )
+        assert resp.status_code == 200
+        assert len(self._updates(mock_conn)) == 1
+
+    def test_not_renew_keeps_access_until_the_paid_period_ends(self, client, mock_conn):
+        """The customer already paid for this period — defer, do not revoke."""
+        resp = self._post(
+            client,
+            {
+                "event": "subscription.not_renew",
+                "data": {
+                    "id": "sub_evt_2",
+                    "metadata": {"user_id": str(USER_ID)},
+                    "subscription": {"next_payment_date": "2099-01-01T00:00:00.000Z"},
+                },
+            },
+        )
+        assert resp.status_code == 200
+        updates = self._updates(mock_conn)
+        assert len(updates) == 1
+        when = updates[0].args[2]
+        assert when.year == 2099  # deferred to the paid period end, not now
+
+    def test_not_renew_without_a_date_does_not_defer_forever(self, client, mock_conn):
+        resp = self._post(
+            client,
+            {
+                "event": "subscription.not_renew",
+                "data": {"id": "sub_evt_3", "metadata": {"user_id": str(USER_ID)}},
+            },
+        )
+        assert resp.status_code == 200
+        updates = self._updates(mock_conn)
+        assert updates and updates[0].args[2].year != 2099
+
+    def test_the_downgrade_is_guarded_so_a_retry_is_a_noop(self, client, mock_conn):
+        """Idempotent by construction: the UPDATE only touches a non-free plan."""
+        event = {
+            "event": "subscription.disable",
+            "data": {"id": "sub_evt_4", "metadata": {"user_id": str(USER_ID)}},
+        }
+        for _ in range(2):
+            resp = self._post(client, event)
+            assert resp.status_code == 200
+        updates = self._updates(mock_conn)
+        assert len(updates) == 2
+        assert all("plan <> 'free'" in u.args[0] for u in updates)
+
+    def test_an_event_with_no_identifiable_account_is_ignored(self, client, mock_conn):
+        resp = self._post(
+            client,
+            {"event": "subscription.disable", "data": {"id": "sub_evt_5"}},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["detail"] == "Unknown account, ignoring"
+        assert self._updates(mock_conn) == []
+
+    def test_the_customer_email_path_resolves_the_account(self, client, mock_conn):
+        """Subscription events often carry only the customer's email."""
+        mock_conn.fetchval.return_value = USER_ID
+        resp = self._post(
+            client,
+            {
+                "event": "subscription.disable",
+                "data": {
+                    "id": "sub_evt_6",
+                    "customer": {"email": "User@Example.com"},
+                },
+            },
+        )
+        assert resp.status_code == 200
+        assert len(self._updates(mock_conn)) == 1
+
+    def test_the_expiry_sweep_only_touches_ended_periods(self, client, mock_conn):
+        """The startup sweep is what actually applies a deferred downgrade."""
+        import asyncio
+
+        from app.routes.billing import downgrade_expired_plans
+
+        asyncio.run(downgrade_expired_plans())
+        sweeps = [
+            c for c in mock_conn.execute.call_args_list
+            if "plan_ends_at IS NOT NULL AND plan_ends_at <= NOW()" in c.args[0]
+        ]
+        assert len(sweeps) == 1

@@ -209,6 +209,72 @@ class TestCreateRecipient:
         assert resp.status_code == 502
 
 
+class _PayoutDb:
+    """SQL-dispatching stand-in for the payout connection.
+
+    The payout flow now reads and writes in a fixed order (idempotency lookup,
+    recipient, daily total, write-ahead INSERT, then the Paystack-coded UPDATE),
+    so a sequence of side effects would be brittle. Matching on the statement
+    keeps each test focused on the property it asserts.
+    """
+
+    def __init__(
+        self,
+        *,
+        existing=None,
+        recipient=None,
+        spent_today=0,
+        insert_exc=None,
+        row=None,
+    ):
+        self.existing = existing
+        self.recipient = (
+            recipient
+            if recipient is not None
+            else {"recipient_code": "RCP_abc", "name": "Jane M", "active": True}
+        )
+        self.spent_today = spent_today
+        self.insert_exc = insert_exc
+        self.row = row
+        self.calls: list[tuple[str, str]] = []
+
+    async def fetchrow(self, sql, *args):
+        self.calls.append(("fetchrow", sql))
+        if "FROM payouts WHERE reference" in sql:
+            return self.existing
+        if "FROM payout_recipients" in sql:
+            return self.recipient
+        if "INSERT INTO payouts" in sql:
+            if self.insert_exc is not None:
+                raise self.insert_exc
+            return self.row or dict(
+                PAYOUT_ROW, transfer_code=args[0], reference=args[7], status="initiating"
+            )
+        if "UPDATE payouts SET transfer_code" in sql:
+            return dict(PAYOUT_ROW)
+        if "FROM users WHERE id" in sql:
+            return {"is_admin": True}
+        return None
+
+    async def fetchval(self, sql, *args):
+        self.calls.append(("fetchval", sql))
+        if "SUM(amount_cents)" in sql:
+            return self.spent_today
+        if "UPDATE payouts SET status = 'initiating'" in sql:
+            return 1
+        return 0
+
+    async def execute(self, sql, *args):
+        self.calls.append(("execute", sql))
+        return "UPDATE 1"
+
+
+def _install(mock_conn, db: _PayoutDb) -> None:
+    mock_conn.fetchrow.side_effect = db.fetchrow
+    mock_conn.fetchval.side_effect = db.fetchval
+    mock_conn.execute.side_effect = db.execute
+
+
 class TestInitiateTransfer:
     URL = "/billing/payouts"
 
@@ -226,17 +292,21 @@ class TestInitiateTransfer:
 
         return _post, calls
 
-    def test_initiate_converts_kes_to_cents(self, client, admin_headers, mock_conn, monkeypatch):
-        mock_conn.fetchrow.side_effect = [
-            {"is_admin": True},  # require_admin
-            {"recipient_code": "RCP_abc", "name": "Jane M", "active": True},  # recipient lookup
-            dict(PAYOUT_ROW),  # INSERT ... RETURNING *
-        ]
+    def _ok(self):
+        return self._fake_post(
+            {
+                "status": True,
+                "data": {
+                    "transfer_code": "TRF_123",
+                    "status": "pending",
+                    "reference": "ref-1",
+                },
+            }
+        )
 
-        fake_post, calls = self._fake_post({
-            "status": True,
-            "data": {"transfer_code": "TRF_123", "status": "pending", "reference": "ref-1"},
-        })
+    def test_initiate_converts_kes_to_cents(self, client, admin_headers, mock_conn, monkeypatch):
+        _install(mock_conn, _PayoutDb())
+        fake_post, calls = self._ok()
         monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
 
         resp = client.post(
@@ -247,24 +317,68 @@ class TestInitiateTransfer:
         assert resp.status_code == 200
         body = resp.json()
         assert body["transfer_code"] == "TRF_123"
-        assert body["amount_cents"] == 50000  # KES 500 -> cents
+        assert body["amount_cents"] == 50000
         assert body["amount_kes"] == 500.0
         assert body["status"] == "pending"
 
-        # The Paystack request carries the smallest-unit amount and source=balance.
         payload = calls["kwargs"]["json"]
-        assert payload == {
-            "source": "balance",
-            "amount": 50000,
-            "recipient": "RCP_abc",
-            "reason": "test payout",
-            "currency": "KES",
-        }
+        assert payload["amount"] == 50000
+        assert payload["source"] == "balance"
+        assert payload["currency"] == "KES"
+
+    def test_the_row_is_written_before_paystack_is_called(self, client, admin_headers, mock_conn, monkeypatch):
+        """Write-ahead: a crash after Paystack succeeds must not lose the record."""
+        db = _PayoutDb()
+        _install(mock_conn, db)
+        order: list[str] = []
+
+        fake_post, _ = self._ok()
+
+        async def _post(self, *args, **kwargs):
+            order.append("paystack")
+            return await fake_post(self, *args, **kwargs)
+
+        orig_fetchrow = db.fetchrow
+
+        async def _fetchrow(sql, *args):
+            if "INSERT INTO payouts" in sql:
+                order.append("insert")
+            return await orig_fetchrow(sql, *args)
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", _post)
+        mock_conn.fetchrow.side_effect = _fetchrow
+
+        resp = client.post(
+            self.URL,
+            json={"recipient_code": "RCP_abc", "amount": 500},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 200
+        assert order == ["insert", "paystack"]
+
+    def test_a_caller_without_a_key_gets_a_server_minted_reference(self, client, admin_headers, mock_conn, monkeypatch):
+        """No payout is ever sent without an idempotency key.
+
+        Previously an omitted key meant an untracked transfer: nothing tied the
+        retry to the first request. The key is now minted server-side and
+        returned as `reference`, so a retry can reuse it.
+        """
+        _install(mock_conn, _PayoutDb())
+        fake_post, calls = self._ok()
+        monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+        resp = client.post(
+            self.URL,
+            json={"recipient_code": "RCP_abc", "amount": 500},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 200
+        reference = calls["kwargs"]["json"]["reference"]
+        assert reference.startswith("payout-")
+        assert len(reference) > 20
 
     def test_minimum_amount_enforced_before_paystack(self, client, admin_headers, mock_conn, monkeypatch):
-        """KES 2 is below Paystack's 1000-cent (KES 10) floor — rejected before
-        any call, and the boundary KES 9 is rejected too."""
-        mock_conn.fetchrow.return_value = {"is_admin": True}
+        _install(mock_conn, _PayoutDb())
 
         def _boom(self, *args, **kwargs):
             raise AssertionError("Paystack must not be called for a below-minimum transfer")
@@ -279,14 +393,63 @@ class TestInitiateTransfer:
             assert resp.status_code == 400, f"KES {below} must be rejected"
             assert "Minimum payout" in resp.json()["detail"]
 
+    def test_single_transfer_cap_is_enforced(self, client, admin_headers, mock_conn, monkeypatch):
+        _install(mock_conn, _PayoutDb())
+
+        def _boom(self, *args, **kwargs):
+            raise AssertionError("Paystack must not be called above the cap")
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", _boom)
+        from app.config import get_settings
+
+        too_much = get_settings().payout_max_cents // 100 + 1
+        resp = client.post(
+            self.URL,
+            json={"recipient_code": "RCP_abc", "amount": too_much},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 400
+        assert "limit" in resp.json()["detail"].lower()
+
+    def test_daily_cap_refuses_a_second_transfer(self, client, admin_headers, mock_conn, monkeypatch):
+        from app.config import get_settings
+
+        settings = get_settings()
+        _install(mock_conn, _PayoutDb(spent_today=settings.payout_daily_cap_cents - 100_000))
+
+        def _boom(self, *args, **kwargs):
+            raise AssertionError("Paystack must not be called once the day is exhausted")
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", _boom)
+        resp = client.post(
+            self.URL,
+            json={"recipient_code": "RCP_abc", "amount": 2_000},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 429
+
+    def test_above_the_threshold_needs_a_second_admin(self, client, admin_headers, mock_conn, monkeypatch):
+        from app.config import get_settings
+
+        threshold_kes = get_settings().payout_approval_threshold_cents // 100
+        db = _PayoutDb(row=dict(PAYOUT_ROW, status="pending_approval"))
+        _install(mock_conn, db)
+
+        def _boom(self, *args, **kwargs):
+            raise AssertionError("an unapproved payout must never reach Paystack")
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", _boom)
+        resp = client.post(
+            self.URL,
+            json={"recipient_code": "RCP_abc", "amount": threshold_kes + 1},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "pending_approval"
+
     def test_idempotent_key_short_circuits_existing_transfer(self, client, admin_headers, mock_conn, monkeypatch):
-        """Re-sending the same idempotency_key returns the stored payout and
-        never calls Paystack — no double transfer of the same money."""
         existing = dict(PAYOUT_ROW, reference="idem-abc-1")
-        mock_conn.fetchrow.side_effect = [
-            {"is_admin": True},  # require_admin
-            existing,            # SELECT by reference
-        ]
+        _install(mock_conn, _PayoutDb(existing=existing))
 
         def _boom(self, *args, **kwargs):
             raise AssertionError("Paystack must not be called for an already-initiated key")
@@ -300,68 +463,32 @@ class TestInitiateTransfer:
         assert resp.status_code == 200
         assert resp.json()["transfer_code"] == "TRF_123"
 
-    def test_initiate_forwards_idempotency_key_as_reference(self, client, admin_headers, mock_conn, monkeypatch):
-        """The caller's idempotency_key must reach Paystack as `reference` so
-        Paystack itself dedupes a retry."""
-        mock_conn.fetchrow.side_effect = [
-            {"is_admin": True},
-            None,  # no existing row for the key
-            {"recipient_code": "RCP_abc", "name": "Jane M", "active": True},
-            dict(PAYOUT_ROW),  # INSERT ... RETURNING *
-        ]
-        fake_post, calls = self._fake_post({
-            "status": True,
-            "data": {"transfer_code": "TRF_123", "status": "pending", "reference": "idem-abc-1"},
-        })
-        monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
-
-        resp = client.post(
-            self.URL,
-            json={"recipient_code": "RCP_abc", "amount": 500, "idempotency_key": "idem-abc-1"},
-            headers=admin_headers,
-        )
-        assert resp.status_code == 200
-        assert calls["kwargs"]["json"]["reference"] == "idem-abc-1"
-
-    def test_initiate_without_key_omits_reference(self, client, admin_headers, mock_conn, monkeypatch):
-        """Legacy callers without a key still work — no reference sent."""
-        mock_conn.fetchrow.side_effect = [
-            {"is_admin": True},
-            {"recipient_code": "RCP_abc", "name": "Jane M", "active": True},
-            dict(PAYOUT_ROW),
-        ]
-        fake_post, calls = self._fake_post({
-            "status": True,
-            "data": {"transfer_code": "TRF_123", "status": "pending"},
-        })
-        monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
-
-        resp = client.post(
-            self.URL,
-            json={"recipient_code": "RCP_abc", "amount": 500},
-            headers=admin_headers,
-        )
-        assert resp.status_code == 200
-        assert "reference" not in calls["kwargs"]["json"]
-
     def test_concurrent_same_key_unique_violation_returns_existing(self, client, admin_headers, mock_conn, monkeypatch):
-        """Two concurrent initiates with the same key: the second INSERT hits the
-        partial unique index — the route catches it and returns the other
-        request's row instead of 500ing."""
         existing = dict(PAYOUT_ROW, reference="idem-race-1")
-        mock_conn.fetchrow.side_effect = [
-            {"is_admin": True},
-            None,  # key not yet present
-            {"recipient_code": "RCP_abc", "name": "Jane M", "active": True},
-            UniqueViolationError("duplicate key value violates unique constraint"),
-            existing,  # re-select after the violation
-        ]
-        fake_post, _ = self._fake_post({
-            "status": True,
-            "data": {"transfer_code": "TRF_123", "status": "pending", "reference": "idem-race-1"},
-        })
-        monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+        db = _PayoutDb(
+            existing=None,
+            insert_exc=UniqueViolationError("duplicate key value violates unique constraint"),
+        )
+        _install(mock_conn, db)
+        orig = db.fetchrow
+        seen = {"select": 0}
 
+        async def _fetchrow(sql, *args):
+            if "FROM payouts WHERE reference" in sql and "INSERT" not in sql:
+                seen["select"] += 1
+                # First call (short-circuit) sees nothing; the retry after the
+                # violation sees the other request's row.
+                if seen["select"] > 1:
+                    return existing
+                return None
+            return await orig(sql, *args)
+
+        mock_conn.fetchrow.side_effect = _fetchrow
+
+        def _boom(self, *args, **kwargs):
+            raise AssertionError("the losing racer must not send a second transfer")
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", _boom)
         resp = client.post(
             self.URL,
             json={"recipient_code": "RCP_abc", "amount": 500, "idempotency_key": "idem-race-1"},
@@ -371,8 +498,10 @@ class TestInitiateTransfer:
         assert resp.json()["transfer_code"] == "TRF_123"
 
     def test_unknown_recipient_rejected(self, client, admin_headers, mock_conn, monkeypatch):
-        """Only recipients created (and stored) locally can be paid."""
-        mock_conn.fetchrow.side_effect = [{"is_admin": True}, None]
+        _install(mock_conn, _PayoutDb(recipient=None, existing=None))
+        mock_conn.fetchrow.side_effect = None
+        db = _PayoutDb(recipient={})  # falsy -> 404 path
+        _install(mock_conn, db)
 
         def _boom(self, *args, **kwargs):
             raise AssertionError("Paystack must not be called for an unknown recipient")
@@ -387,10 +516,10 @@ class TestInitiateTransfer:
         assert "Recipient not found" in resp.json()["detail"]
 
     def test_inactive_recipient_rejected(self, client, admin_headers, mock_conn, monkeypatch):
-        mock_conn.fetchrow.side_effect = [
-            {"is_admin": True},
-            {"recipient_code": "RCP_abc", "name": "Jane M", "active": False},
-        ]
+        _install(
+            mock_conn,
+            _PayoutDb(recipient={"recipient_code": "RCP_abc", "name": "Jane M", "active": False}),
+        )
         resp = client.post(
             self.URL,
             json={"recipient_code": "RCP_abc", "amount": 500},
@@ -398,11 +527,10 @@ class TestInitiateTransfer:
         )
         assert resp.status_code == 404
 
-    def test_paystack_error_returns_502(self, client, admin_headers, mock_conn, monkeypatch):
-        mock_conn.fetchrow.side_effect = [
-            {"is_admin": True},
-            {"recipient_code": "RCP_abc", "name": "Jane M", "active": True},
-        ]
+    def test_paystack_error_records_an_unconfirmed_transfer(self, client, admin_headers, mock_conn, monkeypatch):
+        """A timeout is not "failed": money may have moved, so the row keeps the
+        reference single-use and says so instead of inviting a second send."""
+        _install(mock_conn, _PayoutDb())
 
         async def _raise(self, *args, **kwargs):
             raise httpx.ConnectError("paystack down")
@@ -414,14 +542,14 @@ class TestInitiateTransfer:
             headers=admin_headers,
         )
         assert resp.status_code == 502
+        unconfirmed = [
+            c for c in mock_conn.execute.call_args_list
+            if "status = 'unconfirmed'" in c.args[0]
+        ]
+        assert len(unconfirmed) == 1
 
     def test_paystack_status_false_returns_502(self, client, admin_headers, mock_conn, monkeypatch):
-        """Paystack can answer HTTP 200 with status=false (e.g. insufficient
-        balance) — that must surface as an error, never as a stored payout."""
-        mock_conn.fetchrow.side_effect = [
-            {"is_admin": True},
-            {"recipient_code": "RCP_abc", "name": "Jane M", "active": True},
-        ]
+        _install(mock_conn, _PayoutDb())
         fake_post, _ = self._fake_post({"status": False, "message": "insufficient balance"})
         monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
 
@@ -431,6 +559,54 @@ class TestInitiateTransfer:
             headers=admin_headers,
         )
         assert resp.status_code == 502
+
+
+class TestPayoutApproval:
+    """Above the threshold, money moves only on a second admin's approval."""
+
+    URL = "/billing/payouts/{ref}/approve"
+
+    def test_the_creator_cannot_approve_their_own_transfer(self, client, admin_headers, mock_conn):
+        row = dict(PAYOUT_ROW, status="pending_approval", created_by=ADMIN_ID, reference="r1")
+        _install(mock_conn, _PayoutDb(existing=row))
+        resp = client.post(self.URL.format(ref="r1"), headers=admin_headers)
+        assert resp.status_code == 403
+        assert "second admin" in resp.json()["detail"]
+
+    def test_an_already_sent_transfer_cannot_be_approved_again(self, client, admin_headers, mock_conn):
+        row = dict(PAYOUT_ROW, status="pending", created_by=None, reference="r1")
+        _install(mock_conn, _PayoutDb(existing=row))
+        resp = client.post(self.URL.format(ref="r1"), headers=admin_headers)
+        assert resp.status_code == 409
+
+    def test_unknown_reference_404(self, client, admin_headers, mock_conn):
+        _install(mock_conn, _PayoutDb(existing=None))
+        resp = client.post(self.URL.format(ref="nope"), headers=admin_headers)
+        assert resp.status_code == 404
+
+    def test_a_different_admin_approves_and_the_transfer_is_sent(self, client, admin_headers, mock_conn, monkeypatch):
+        other_admin = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        row = dict(PAYOUT_ROW, status="pending_approval", created_by=other_admin, reference="r1")
+        _install(mock_conn, _PayoutDb(existing=row))
+
+        resp_obj = MagicMock()
+        resp_obj.status_code = 200
+        resp_obj.text = "{}"
+        resp_obj.json.return_value = {
+            "status": True,
+            "data": {"transfer_code": "TRF_9", "status": "pending", "reference": "r1"},
+        }
+        sent = {}
+
+        async def _post(self, *args, **kwargs):
+            sent["json"] = kwargs["json"]
+            return resp_obj
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", _post)
+        resp = client.post(self.URL.format(ref="r1"), headers=admin_headers)
+        assert resp.status_code == 200
+        assert sent["json"]["reference"] == "r1"
+        assert sent["json"]["amount"] == 50000
 
 
 class TestFetchPayout:

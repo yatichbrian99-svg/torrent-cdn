@@ -56,6 +56,13 @@ env:
   # ── The stack shape: production gates, throwaway deployment ───────────────
   APP_ENV: production
   APP_URL: https://zap.ci.invalid
+  # Production mode refuses an empty TRUSTED_HOSTS (an empty allow-list would
+  # accept any Host header); ZAP scans the container over localhost.
+  TRUSTED_HOSTS: "localhost,127.0.0.1,testserver,zap.ci.invalid"
+  # Client-IP resolution for the scanned stack: Render + Cloudflare in
+  # production, but this compose stack is reachable directly, so it trusts no
+  # forwarding header and keys limits on the socket peer.
+  TRUSTED_PROXY_HOPS: "0"
   STAGING_DEPLOYMENT: "true"
   ENABLE_TCDN_AI: "true"
   TCDN_AI_ENVIRONMENT: production
@@ -92,8 +99,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Prepare the scan directory
         run: |
           set -euo pipefail
@@ -429,7 +435,7 @@ jobs:
 
       - name: Upload the ZAP reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: zap-reports
           path: ${{ runner.temp }}/zap/reports/

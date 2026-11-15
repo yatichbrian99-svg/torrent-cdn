@@ -9,7 +9,6 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 
 from ..auth import (
-    get_current_user_id,
     get_current_user_id_jwt_only,
     revoke_user_sessions,
 )
@@ -28,7 +27,7 @@ _ADMIN_START_TIME = time.time()
 
 
 async def _assert_admin(user_id: UUID) -> UUID:
-    """The admin check itself, shared by both credential policies below."""
+    """The admin check itself: is this identity actually an admin?"""
     pool = await get_db_pool()
     async with pool.acquire() as conn:
         user = await conn.fetchrow(
@@ -39,28 +38,27 @@ async def _assert_admin(user_id: UUID) -> UUID:
     return user_id
 
 
-async def require_admin(user_id: UUID = Depends(get_current_user_id)) -> UUID:
-    """Dependency that ensures the user is an admin.
-
-    Accepts whatever ``get_current_user_id`` accepts — a session JWT or a
-    ``tcdn_`` API key. Use :func:`require_admin_jwt` for anything that moves
-    money or changes platform-wide controls (audit F-6)."""
-    return await _assert_admin(user_id)
-
-
 async def require_admin_jwt(
     user_id: UUID = Depends(get_current_user_id_jwt_only),
 ) -> UUID:
     """Admin authority from a session JWT only — an API key is refused.
 
-    Money-moving and kill-switch routes use this: an API key is a long-lived
-    secret built to be embedded in a deployment, so it leaks where a browser
-    session does not, and it used to carry its owner's admin authority."""
+    This is the **only** admin dependency, deliberately. There used to be a
+    second one that accepted whatever ``get_current_user_id`` accepts, which
+    included ``tcdn_`` API keys — so a long-lived key built to be embedded in a
+    deployment carried its owner's full admin authority (plan changes, admin
+    promotion, user deletion). Two dependencies for one concept meant every new
+    route re-derived which one was "the strict one", and the permissive name
+    was the obvious choice.
+
+    An API key leaks where a browser session does not, and it cannot be revoked
+    by logging out. Admin capability therefore requires a human session.
+    """
     return await _assert_admin(user_id)
 
 
 @router.get("/stats")
-async def admin_stats(_: UUID = Depends(require_admin)):
+async def admin_stats(_: UUID = Depends(require_admin_jwt)):
     """Platform-wide stats for the admin dashboard."""
     pool = await get_db_pool()
     async with pool.acquire() as conn:
@@ -108,7 +106,7 @@ async def admin_stats(_: UUID = Depends(require_admin)):
 async def admin_list_users(
     page: int = 1,
     limit: int = 20,
-    _: UUID = Depends(require_admin),
+    _: UUID = Depends(require_admin_jwt),
 ):
     """List users with their usage stats. Paginated envelope: {users, total, page, pages}."""
     page = max(1, page)
@@ -161,7 +159,7 @@ async def admin_list_users(
 
 
 @router.get("/users/{user_id}", response_model=UserAdminResponse)
-async def admin_get_user(user_id: UUID, _: UUID = Depends(require_admin)):
+async def admin_get_user(user_id: UUID, _: UUID = Depends(require_admin_jwt)):
     """Get a single user's details."""
     pool = await get_db_pool()
     async with pool.acquire() as conn:
@@ -212,7 +210,7 @@ async def _admin_update_plan(user_id: UUID, data: UpdateUserPlanRequest):
 async def admin_update_plan(
     user_id: UUID,
     data: UpdateUserPlanRequest,
-    admin_id: UUID = Depends(require_admin),
+    admin_id: UUID = Depends(require_admin_jwt),
 ):
     """Update a user's subscription plan."""
     result = await _admin_update_plan(user_id, data)
@@ -225,7 +223,7 @@ async def admin_update_plan(
 async def admin_update_plan_post(
     user_id: UUID,
     data: UpdateUserPlanRequest,
-    admin_id: UUID = Depends(require_admin),
+    admin_id: UUID = Depends(require_admin_jwt),
 ):
     """Update a user's subscription plan (POST alias)."""
     result = await _admin_update_plan(user_id, data)
@@ -237,7 +235,7 @@ async def admin_update_plan_post(
 @router.post("/users/{user_id}/toggle-admin")
 async def admin_toggle_admin(
     user_id: UUID,
-    admin_id: UUID = Depends(require_admin),
+    admin_id: UUID = Depends(require_admin_jwt),
 ):
     """Toggle a user's admin flag."""
     pool = await get_db_pool()
@@ -282,7 +280,7 @@ async def admin_toggle_admin(
 
 
 @router.delete("/users/{user_id}")
-async def admin_delete_user(user_id: UUID, admin_id: UUID = Depends(require_admin)):
+async def admin_delete_user(user_id: UUID, admin_id: UUID = Depends(require_admin_jwt)):
     """Delete a user and all their data. Admin accounts cannot be deleted."""
     from ..routes.upload import get_minio_client
     pool = await get_db_pool()
@@ -336,7 +334,7 @@ async def admin_delete_user(user_id: UUID, admin_id: UUID = Depends(require_admi
 
 
 @router.post("/users/{user_id}/verify")
-async def admin_verify_user(user_id: UUID, admin_id: UUID = Depends(require_admin)):
+async def admin_verify_user(user_id: UUID, admin_id: UUID = Depends(require_admin_jwt)):
     """Manually verify a user's email. Admin-only."""
     pool = await get_db_pool()
     async with pool.acquire() as conn:
@@ -358,7 +356,7 @@ async def admin_verify_user(user_id: UUID, admin_id: UUID = Depends(require_admi
 
 
 @router.get("/analytics", response_model=AdminAnalyticsResponse)
-async def admin_analytics(_: UUID = Depends(require_admin)):
+async def admin_analytics(_: UUID = Depends(require_admin_jwt)):
     """Get platform-wide analytics."""
     pool = await get_db_pool()
     async with pool.acquire() as conn:
@@ -467,7 +465,7 @@ async def _malware_alert_count() -> str:
 
 @router.get("/health")
 @router.get("/health/status")
-async def admin_health(_: UUID = Depends(require_admin)):
+async def admin_health(_: UUID = Depends(require_admin_jwt)):
     """Security + infrastructure health dashboard payload.
 
     Live checks (DB / Redis / storage), config-driven security posture, a WAF
