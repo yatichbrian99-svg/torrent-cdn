@@ -99,3 +99,43 @@ class TestStagingMoneyGuard:
             with pytest.raises(ValueError, match="must use sk_test_ keys"):
                 get_settings()
             get_settings.cache_clear()
+
+
+class TestSimulatedCheckoutCannotBootInARealDeployment:
+    """`TCDN_AI_FAKE_CHECKOUT` credits an account without a payment provider.
+
+    Staging is a real deployment with real data (render.staging.yaml sets
+    APP_ENV=staging), so "not production" is not a safe scope for it: the seam
+    must be development-only, and the process must refuse to start rather than
+    come up with it set and silently usable.
+    """
+
+    @pytest.mark.parametrize("app_env", ["production", "staging"])
+    def test_refuses_to_boot_with_the_flag_on(self, monkeypatch, clean, app_env):
+        get_settings = _fresh_settings(monkeypatch, TCDN_AI_FAKE_CHECKOUT="1")
+        monkeypatch.setenv("APP_ENV", app_env)
+        with pytest.raises(ValueError, match="TCDN_AI_FAKE_CHECKOUT is development-only"):
+            get_settings()
+        get_settings.cache_clear()
+
+    @pytest.mark.parametrize("value", ["1", "TRUE", "yes"])
+    def test_flag_spellings_are_all_refused(self, monkeypatch, clean, value):
+        get_settings = _fresh_settings(monkeypatch, TCDN_AI_FAKE_CHECKOUT=value)
+        monkeypatch.setenv("APP_ENV", "staging")
+        with pytest.raises(ValueError, match="TCDN_AI_FAKE_CHECKOUT is development-only"):
+            get_settings()
+        get_settings.cache_clear()
+
+    def test_development_may_enable_it(self, monkeypatch, clean):
+        get_settings = _fresh_settings(monkeypatch, TCDN_AI_FAKE_CHECKOUT="1")
+        monkeypatch.setenv("APP_ENV", "development")
+        settings = get_settings()
+        assert settings.app_env == "development"
+        get_settings.cache_clear()
+
+    def test_a_real_deployment_boots_with_the_flag_off(self, monkeypatch, clean):
+        get_settings = _fresh_settings(monkeypatch)
+        monkeypatch.setenv("APP_ENV", "staging")
+        settings = get_settings()
+        assert settings.app_env == "staging"
+        get_settings.cache_clear()

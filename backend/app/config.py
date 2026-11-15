@@ -366,6 +366,21 @@ def get_settings() -> Settings:
     # production bootstrap flag and production payment keys can leak into a
     # throwaway instance that anyone with a PR can reach.
     settings.is_preview = os.environ.get("IS_PULL_REQUEST", "").strip().lower() == "true"
+    # The AI console's simulated checkout settles a purchase without a payment
+    # provider. "Not production" was the old scope, which left staging — a real
+    # deployment with real accounts — able to mint credits. Development is the
+    # only environment it may exist in, and a real deployment refuses to start
+    # with it set rather than booting with a seam nobody can see.
+    if os.environ.get("TCDN_AI_FAKE_CHECKOUT", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    } and settings.strict_env:
+        raise ValueError(
+            f"TCDN_AI_FAKE_CHECKOUT is development-only (APP_ENV={settings.app_env}): "
+            "the simulated checkout credits an account without a payment provider. "
+            "Unset it, or use APP_ENV=development for the test seam."
+        )
     # Fail closed: never allow the default/placeholder JWT secret, in ANY environment.
     # An attacker who can forge JWTs can impersonate any user, including admins.
     if settings.jwt_secret == "changeme" or len(settings.jwt_secret) < 32:

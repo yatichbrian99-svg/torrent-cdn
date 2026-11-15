@@ -940,6 +940,12 @@ if _ai_enabled:
     from .ai import routes_console as ai_console_routes
 
     app.include_router(ai_console_routes.router)
+    # The simulated-checkout seam is a test seam: it registers credits without a
+    # provider. Staging and production do not register the path at all (the AI
+    # settings validator also refuses to boot them with the flag on), so the
+    # production route table cannot reach it.
+    if ai_console_routes.simulation_route_enabled():
+        app.include_router(ai_console_routes.simulation_router)
     # OpenAI-compatible surface (gateway mode), mounted at the app root so an
     # unmodified OpenAI client can use base_url=".../v1". Same flag, same auth.
     from .ai import routes_openai as ai_openai_routes
