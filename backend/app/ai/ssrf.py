@@ -156,10 +156,6 @@ def address_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return not any(ip in network for network in BLOCKED_NETWORKS)
 
 
-#: Backwards-compatible private alias (existing callers/tests).
-_address_allowed = address_allowed
-
-
 def validate_url(url: str, *, allowed_hosts: tuple[str, ...]) -> PinnedTarget:
     if not allowed_hosts:
         raise ValidationError(
