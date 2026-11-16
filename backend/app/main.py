@@ -507,11 +507,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # Chunked-upload chunk PUTs are exempt from the GLOBAL per-IP limiter:
         # a real file legitimately ships dozens-to-hundreds of ≤4MB chunks in a
         # burst (a 100MB video = 25+ requests), which would blow the budget and
-        # 429 mid-upload. These endpoints are already protected at
-        # the route layer — JWT auth, session-ownership + index-bounds checks,
-        # per-chunk size cap — and the per-IP upload limiter (10/hour) + usage
-        # gate still apply at finalize. Session CREATION stays under the global
-        # limiter, so an attacker can't mint unbounded sessions either.
+        # 429 mid-upload. These endpoints carry their own route-layer budget
+        # instead (R-11: `_check_chunk_rate_limit`, 600 chunk PUTs/min per IP),
+        # plus JWT auth, session-ownership + index-bounds checks, a per-chunk size
+        # cap, and the per-IP upload limiter (10/hour) + usage gate at finalize.
+        # Session CREATION stays under the global limiter, so an attacker can't
+        # mint unbounded sessions either. Before R-11 this exemption was the hole:
+        # the path had no rate control of its own at all.
         #
         # The public, already-route-limited endpoints are exempt for the same
         # reason: /analytics/event (600/min route limiter), /analytics/public/*
