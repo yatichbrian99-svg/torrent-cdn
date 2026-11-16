@@ -51,6 +51,10 @@ _public_file_404s: dict[str, list[float]] = {}
 # most this long — playback still fails at the storage URL (403/404), so the
 # staleness window is harmless; delete_file invalidates the key immediately.
 PUBLIC_FILE_CACHE_TTL = 60
+#: How long a shared cache may keep an `unlisted` file's metadata (review F-01).
+#: Revocation is instant at the origin and on our own Redis; this is the one
+#: remaining window, and it is stated in SECURITY.md rather than implied.
+PUBLIC_FILE_SHARED_TTL = 15
 
 # Single-flight lock: when a hot file's cache entry EXPIRES, every concurrent
 # viewer miss would otherwise hit the DB at once (a thundering herd — exactly
@@ -97,17 +101,25 @@ async def _invalidate_public_caches(file_id: UUID | str) -> None:
         except Exception:
             logger.warning("cache invalidation failed for %s", key)
 
-def _cache_control_public(ttl: int) -> str:
-    """Shared-cache policy for the public viewer hot path.
+def _cache_control_for(visibility: str) -> str:
+    """Shared-cache policy, per visibility (R-01 follow-up, review F-01).
 
-    max-age lets the Vercel edge / any CDN serve repeated metadata GETs for the
-    same file without touching the origin at all (at 200k viewers the embed
-    page-load burst is the largest request class); stale-while-revalidate keeps
-    serving the previous payload while one request refreshes. The payload is
-    PUBLIC and immutable per file id (delete invalidates server-side), so a
-    shared cache holding it briefly leaks nothing.
+    `public` is the owner saying "this is deliberately public", so it keeps the
+    original policy: a shared cache may serve it for the full TTL, which is what
+    keeps the 200k-viewer page-load burst off the origin.
+
+    `unlisted` is a door, not a promise — the owner can close it, and closing it
+    must be visible. A shared cache holds it for a short window that is stated
+    rather than implied (`s-maxage=15`, no stale-while-revalidate, so there is
+    exactly one window and not two). `max-age=0` keeps browsers re-asking.
+
+    `private` never reaches this function: the door 404s, and that 404 carries
+    `no-store` so a cache cannot remember the existence of a closed file.
     """
-    return f"public, max-age={ttl}, stale-while-revalidate={ttl}"
+    if visibility == "public":
+        ttl = PUBLIC_FILE_CACHE_TTL
+        return f"public, max-age={ttl}, stale-while-revalidate={ttl}"
+    return f"public, max-age=0, s-maxage={PUBLIC_FILE_SHARED_TTL}"
 
 
 def _prune_public_file_requests(now: float) -> None:
@@ -349,7 +361,7 @@ async def get_public_file(file_id: UUID, request: Request = None):
                 payload["magnet_link"] = _with_webseed_read(
                     payload.get("magnet_link"), payload.get("minio_url")
                 )
-                return JSONResponse(payload, headers={"Cache-Control": _cache_control_public(PUBLIC_FILE_CACHE_TTL)})
+                return JSONResponse(payload, headers={"Cache-Control": _cache_control_for(payload.get("visibility"))})
         except HTTPException:
             raise
         except Exception:
@@ -379,7 +391,7 @@ async def get_public_file(file_id: UUID, request: Request = None):
                         payload["magnet_link"] = _with_webseed_read(
                             payload.get("magnet_link"), payload.get("minio_url")
                         )
-                        return JSONResponse(payload, headers={"Cache-Control": _cache_control_public(PUBLIC_FILE_CACHE_TTL)})
+                        return JSONResponse(payload, headers={"Cache-Control": _cache_control_for(payload.get("visibility"))})
                 except Exception:
                     break
 
@@ -391,7 +403,8 @@ async def get_public_file(file_id: UUID, request: Request = None):
         # per-IP counter. Making the closed case a distinct 403 would turn this
         # endpoint into an existence oracle for other people's uploads.
         row = await conn.fetchrow(
-            """SELECT id, filename, minio_url, torrent_magnet, file_size_mb
+            """SELECT id, filename, minio_url, torrent_magnet, file_size_mb,
+                      visibility
                FROM uploads WHERE id = $1 AND visibility <> 'private'""",
             file_id,
         )
@@ -415,11 +428,22 @@ async def get_public_file(file_id: UUID, request: Request = None):
                     _public_file_404s[_ip] = recent404
                     if len(recent404) > _PUBLIC_FILE_404_LIMIT:
                         raise HTTPException(status_code=429, detail="Rate limit exceeded")
-            raise HTTPException(status_code=404, detail="File not found")
+            # no-store: a closed file must not be remembered by any cache, and
+            # an unknown id must not be either (a cached 404 for a real id would
+            # outlive the file being shared again).
+            raise HTTPException(
+                status_code=404,
+                detail="File not found",
+                headers={"Cache-Control": "no-store"},
+            )
 
-        # R-01/C4: uploads created from now on carry an opaque object key
-        # (`o/<160 random bits>.<ext>`), so this payload no longer leaks the
-        # owner's UUID. Rows written before that change still carry
+        # R-01/C4: uploads created from now on carry an opaque object key —
+        # `{160 random bits}/{upload_id}/{filename}`, built by
+        # `upload._random_object_key` — so this payload no longer leaks the
+        # owner's UUID. The upload id is deliberately still in the key: the
+        # delete and orphan-sweep paths recover a stored key from its URL by
+        # segment, and a key with no row id in it would make every orphaned
+        # object unreclaimable. Rows written before the change still carry
         # `{user_id}/{upload_id}/{filename}` and are left alone — rewriting a
         # stored object's address would mean copying every object, and the
         # backfill does not pretend to have done it.
@@ -433,6 +457,8 @@ async def get_public_file(file_id: UUID, request: Request = None):
             "minio_url": row["minio_url"],
             "magnet_link": _with_webseed_read(row["torrent_magnet"], row["minio_url"]),
             "file_size_mb": row["file_size_mb"],
+            # Additive: lets the cache header follow the file's current state.
+            "visibility": row.get("visibility") or "unlisted",
         }
 
     if redis is not None:
@@ -441,7 +467,7 @@ async def get_public_file(file_id: UUID, request: Request = None):
         except Exception:
             pass  # cache write is best-effort — the DB read already succeeded
 
-    return JSONResponse(payload, headers={"Cache-Control": _cache_control_public(PUBLIC_FILE_CACHE_TTL)})
+    return JSONResponse(payload, headers={"Cache-Control": _cache_control_for(payload.get("visibility"))})
 
 
 # ── DFS M1: folders / rename ──────────────────────────────────────────────

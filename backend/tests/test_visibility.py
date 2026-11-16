@@ -29,6 +29,7 @@ def _row(**over):
         "minio_url": "http://minio:9000/bucket/abc123/22222222-2222-4222-8222-222222222222/clip.mp4",
         "torrent_magnet": "magnet:?xt=urn:btih:deadbeef",
         "file_size_mb": 4.2,
+        "visibility": "unlisted",
     }
     row.update(over)
     return row
@@ -97,6 +98,71 @@ class TestPublicDoorDoesNotConfirmExistence:
         assert client.get(f"/analytics/public/{test_file_id}").status_code == 200
         gate_sql = str(mock_conn.fetchrow.call_args_list[0].args[0])
         assert "visibility <> 'private'" in gate_sql, gate_sql
+
+
+class TestPublicCacheHeadersFollowVisibility:
+    """Review F-01: the cache header is where "closed" previously leaked.
+
+    The origin 404s a closed file immediately, but a shared cache holding the
+    metadata payload — which carries `minio_url` and the magnet — kept serving it
+    for up to 120s, because the header was written when the payload really was
+    immutable. Now the response says how long each state may be cached, and the
+    closed state may not be cached at all.
+    """
+
+    URL = "/files/public"
+
+    def test_a_public_file_keeps_the_long_policy(self, client, mock_conn, test_file_id):
+        mock_conn.fetchrow.return_value = _row(visibility="public")
+        resp = client.get(f"{self.URL}/{test_file_id}")
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == (
+            "public, max-age=60, stale-while-revalidate=60"
+        )
+
+    def test_an_unlisted_file_gets_one_short_shared_window(self, client, mock_conn, test_file_id):
+        """s-maxage=15, and no stale-while-revalidate: one window, not two.
+
+        `max-age=0` keeps browsers re-asking, because a browser cache is not
+        purgeable from here at all.
+        """
+        mock_conn.fetchrow.return_value = _row(visibility="unlisted")
+        resp = client.get(f"{self.URL}/{test_file_id}")
+        assert resp.headers["cache-control"] == "public, max-age=0, s-maxage=15"
+        assert "stale-while-revalidate" not in resp.headers["cache-control"]
+
+    def test_a_cached_payload_is_served_with_its_own_header(
+        self, client, mock_conn, test_file_id, mock_redis
+    ):
+        """The hot path is the cache hit, so the header has to be computed there.
+
+        A cached entry written before this change has no `visibility`; it must
+        fall back to the SHORT policy, not the long one.
+        """
+        import json as _json
+
+        cached_payload = _json.dumps(
+            {"id": str(FILE_ID), "filename": "clip.mp4", "minio_url": "http://x/b/c",
+             "magnet_link": "magnet:?xt=urn:btih:aa", "file_size_mb": 4.2}
+        )
+
+        async def _get(key, *a, **k):
+            # The rate-limit counter and the payload share one Redis handle.
+            return None if key.startswith("public_file_rate") else cached_payload
+
+        mock_redis.get.side_effect = _get
+        resp = client.get(f"{self.URL}/{test_file_id}")
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "public, max-age=0, s-maxage=15"
+
+    def test_the_closed_door_is_not_cacheable(self, client, mock_conn, test_file_id):
+        """A 404 for a closed (or unknown) file must not be stored by a cache:
+        the same url can become valid again when the owner shares it, and a
+        cached 404 would outlive that."""
+        mock_conn.fetchrow.return_value = None
+        resp = client.get(f"{self.URL}/{test_file_id}")
+        assert resp.status_code == 404
+        assert resp.headers["cache-control"] == "no-store"
 
 
 class TestVisibilityIsTheOwnersChoice:
