@@ -12,6 +12,7 @@ Two separate weaknesses in one place:
 from __future__ import annotations
 
 import logging
+from typing import ClassVar
 
 import pytest
 from fastapi import HTTPException
@@ -88,6 +89,68 @@ class TestEdgeHeaderIsValueBound:
     def test_a_hook_without_the_header_passes_the_guard(self, monkeypatch):
         monkeypatch.setattr(live_internal, "get_settings", _settings_with("edge-secret"))
         live_internal._reject_public(_request())
+
+
+class TestRejectPublicTruthTable:
+    """The full six-cell table, stated as a table.
+
+    `x-edge-proxy-auth` is stamped by our Vercel edge on every request it
+    proxies. So "the header authenticated against EDGE_PROXY_AUTH" means "this
+    came from public traffic through the frontend", and the guard's job is to
+    404 exactly those. A MediaMTX hook never carries it and must pass through
+    to the hook secret and source allowlist.
+
+    When EDGE_PROXY_AUTH is unset there is no value to compare, so the guard
+    falls back to presence — the only signal left, and still the right one,
+    because public traffic carries the header either way.
+    """
+
+    # (configured edge secret, header value or None, expected outcome)
+    CASES: ClassVar[list[tuple[str, str | None, int | None]]] = [
+        ("edge-secret", "edge-secret", 404),  # public traffic via Vercel
+        ("edge-secret", "old-secret", None),  # stale header: hook must work
+        ("edge-secret", None, None),  # a genuine MediaMTX hook
+        ("", "edge-secret", 404),  # no value to compare: presence decides
+        ("", "anything", 404),
+        ("", None, None),
+    ]
+
+    @pytest.mark.parametrize("configured,header,expected", CASES)
+    def test_cell(self, monkeypatch, configured, header, expected):
+        monkeypatch.setattr(
+            live_internal, "get_settings", _settings_with(configured)
+        )
+        request = _request({"X-Edge-Proxy-Auth": header} if header else {})
+        if expected is None:
+            live_internal._reject_public(request)
+        else:
+            with pytest.raises(HTTPException) as exc:
+                live_internal._reject_public(request)
+            assert exc.value.status_code == expected
+
+    @pytest.mark.parametrize("configured,header,expected", CASES)
+    def test_agrees_with_the_edge_helper(self, monkeypatch, configured, header, expected):
+        """The guard must not reimplement the check it shares with
+        `get_client_ip`: with a secret configured, block exactly the requests
+        `_edge_authenticated` calls ours. This is what "value-bound" means and
+        it is the assertion the V-08 fix stands on."""
+        from app.security import _edge_authenticated
+
+        monkeypatch.setattr(
+            live_internal, "get_settings", _settings_with(configured)
+        )
+        request = _request({"X-Edge-Proxy-Auth": header} if header else {})
+        if configured:
+            assert (_edge_authenticated(request, configured) is True) == (
+                expected == 404
+            )
+
+    def test_an_empty_header_value_is_not_an_edge_marker(self, monkeypatch):
+        """A header sent with no value is not "presence" for this guard; the
+        old check used truthiness, so this cell was already permissive and must
+        stay that way rather than become a new 404 for hooks."""
+        monkeypatch.setattr(live_internal, "get_settings", _settings_with(""))
+        live_internal._reject_public(_request({"X-Edge-Proxy-Auth": ""}))
 
 
 class TestHookSecretComparison:
@@ -171,6 +234,39 @@ class TestHookSourceRestriction:
         with pytest.raises(HTTPException) as exc:
             live_internal._check_hook_secret(_request({"X-Hook-Secret": SECRET}))
         assert exc.value.status_code == 404
+
+
+class TestEdgeStampedRequestAtTheRoute:
+    """The guard at the route, not just the unit — the stated intent is that
+    public traffic proxied through Vercel (which stamps the header) cannot
+    reach a live-control hook, while a MediaMTX hook still can."""
+
+    URL = "/api/internal/mediamtx/not-ready"
+
+    def test_a_vercel_proxied_request_is_refused(self, client, mock_conn, monkeypatch):
+        from app.config import get_settings
+
+        monkeypatch.setattr(get_settings(), "edge_proxy_auth", "edge-secret")
+        resp = client.post(
+            self.URL, data={"slug": "live/mychan"},
+            headers={"X-Edge-Proxy-Auth": "edge-secret"},
+        )
+        assert resp.status_code == 404
+        assert resp.json() == {"detail": "Not Found"}
+
+    def test_the_same_request_without_the_edge_stamp_is_served(
+        self, client, mock_conn, monkeypatch
+    ):
+        """A hook (or a direct origin caller holding the hook secret) gets
+        through: the edge guard must not be the thing that stops it."""
+        from app.config import get_settings
+
+        monkeypatch.setattr(get_settings(), "edge_proxy_auth", "edge-secret")
+        resp = client.post(
+            self.URL, data={"slug": "live/mychan"},
+            headers={"X-Hook-Secret": SECRET},
+        )
+        assert resp.status_code == 200
 
 
 class TestAccessLogRedaction:
