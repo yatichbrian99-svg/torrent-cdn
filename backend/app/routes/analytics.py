@@ -148,6 +148,12 @@ async def _aggregate_file_analytics(conn, file_id: UUID) -> dict:
         "p2p_offload_percent": round(float(p2p_offload_percent), 1),
         "bandwidth_saved_gb": round(float(bandwidth_saved_gb), 3),
         "active_peers": int(active_peers),
+        # R-04: the byte counters below are WHAT A BROWSER CLAIMED over an
+        # unauthenticated beacon, not something the CDN measured. Published in
+        # the payload so no reader — dashboard, embed page, or a future
+        # settlement job — can mistake them for an observation. If a metric ever
+        # drives money, this field is the line that says it may not.
+        "bytes_basis": "client_reported_unverified",
         # Absolute byte volumes (GB) so consumers can compute costs directly
         # even when offload is 0% (origin-only traffic) — the percentage alone
         # cannot reconstruct the total once P2P shares hit zero.
@@ -233,12 +239,16 @@ async def _insert_event_now(record: dict) -> bool:
         pool = await get_db_pool()
         async with pool.acquire() as conn:
             await conn.execute(
-                """INSERT INTO analytics (file_id, event_type, bytes_p2p, bytes_origin)
-                   VALUES ($1, $2, $3, $4)""",
+                """INSERT INTO analytics (file_id, event_type, bytes_p2p, bytes_origin, verified)
+                   VALUES ($1, $2, $3, $4, $5)""",
                 UUID(record["file_id"]),
                 record["event_type"],
                 int(record["bytes_p2p"]),
                 int(record["bytes_origin"]),
+                # R-04: a byte count that arrived over the public beacon is a
+                # CLAIM. Views/leaves (no bytes) are observations of a connection
+                # we did serve, so they stay verified.
+                int(record["bytes_p2p"]) == 0 and int(record["bytes_origin"]) == 0,
             )
         return True
     except Exception as e:
@@ -292,7 +302,18 @@ async def _drain_analytics_buffer_once() -> int:
     for raw in items:
         try:
             r = json.loads(raw)
-            rows.append((UUID(r["file_id"]), r["event_type"], int(r["bytes_p2p"]), int(r["bytes_origin"])))
+            p2p, origin = int(r["bytes_p2p"]), int(r["bytes_origin"])
+            rows.append(
+                (
+                    UUID(r["file_id"]),
+                    r["event_type"],
+                    p2p,
+                    origin,
+                    # Same rule as the inline path: bytes from the public beacon
+                    # are a claim, not a measurement (R-04).
+                    p2p == 0 and origin == 0,
+                )
+            )
         except Exception:
             continue  # malformed payload — drop, never block the batch
     if not rows:
@@ -302,8 +323,8 @@ async def _drain_analytics_buffer_once() -> int:
         pool = await get_db_pool()
         async with pool.acquire() as conn:
             await conn.executemany(
-                """INSERT INTO analytics (file_id, event_type, bytes_p2p, bytes_origin)
-                   VALUES ($1, $2, $3, $4)""",
+                """INSERT INTO analytics (file_id, event_type, bytes_p2p, bytes_origin, verified)
+                   VALUES ($1, $2, $3, $4, $5)""",
                 rows,
             )
         return len(rows)
@@ -601,8 +622,14 @@ async def get_public_analytics(file_id: UUID, request: Request):
 
     pool = await get_db_pool()
     async with pool.acquire() as conn:
+        # R-01/C4: the public stats endpoint is a second door onto the same
+        # file, so it enforces the same rule. Without this, a closed file's
+        # view/peer counters would still answer — enough to confirm the id
+        # exists and to watch someone else's traffic. Private and unknown ids
+        # both 404 with the same body.
         file_exists = await conn.fetchrow(
-            "SELECT id FROM uploads WHERE id = $1", file_id,
+            "SELECT id FROM uploads WHERE id = $1 AND visibility <> 'private'",
+            file_id,
         )
         if not file_exists:
             raise HTTPException(status_code=404, detail="File not found")

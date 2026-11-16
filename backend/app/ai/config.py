@@ -169,6 +169,10 @@ class AISettings(BaseSettings):
     # turning it on is a deliberate, reviewable deploy. The development fake
     # provider is unaffected — it is how the billing tests run.
     payments_live: bool = False
+    #: The console's simulated-checkout seam. Development only: it credits an
+    #: account without a provider, so staging (a real deployment with real
+    #: data) is refused at boot just like production. See ``_validate``.
+    fake_checkout: bool = False
     #: Accounts allowed to make a real purchase, comma-separated. Empty means
     #: nobody: the allowlist is the blast-radius control for the owner's live
     #: test, and production refuses to boot with the flag on and this empty.
@@ -228,6 +232,16 @@ class AISettings(BaseSettings):
             raise ValueError(
                 "compute/seeder/platform share percentages must sum to exactly 100 "
                 f"(got {total})"
+            )
+        if self.fake_checkout and self.environment != "development":
+            # Not folded into the production problem list below: staging is a
+            # first-class environment with real data, and the seam it enables
+            # mints credits without a provider. Development is the only place
+            # this can ever be on.
+            raise ValueError(
+                "TCDN_AI_FAKE_CHECKOUT is development-only "
+                f"(environment is '{self.environment}'): the simulated "
+                "checkout credits an account without a payment provider"
             )
         if self.is_production:
             problems: list[str] = []

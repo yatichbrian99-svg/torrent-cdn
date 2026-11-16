@@ -400,6 +400,13 @@ export default {
   // DFS M1: rename/move (PATCH) + share-link management.
   renameFile: (file_id: string, data: { filename?: string | null; folder_path?: string | null }) =>
     api.patch(`/files/${file_id}`, data).then((r) => r.data),
+  // R-01: visibility. `grantEmbed` is the promote-only call the embed dialog
+  // makes when the owner creates a code — it can raise private→unlisted and
+  // never narrows a file the owner marked public.
+  setFileVisibility: (file_id: string, visibility: 'public' | 'unlisted' | 'private') =>
+    api.patch(`/files/${file_id}/visibility`, { visibility }).then((r) => r.data),
+  grantEmbed: (file_id: string) =>
+    api.post(`/files/${file_id}/embed`).then((r) => r.data),
   createShareLink: (file_id: string, data: { expires_in_hours?: number | null; max_downloads?: number | null; password?: string | null }) =>
     api.post(`/files/${file_id}/links`, data).then((r) => r.data),
   listShareLinks: (file_id: string) => api.get(`/files/${file_id}/links`).then((r) => r.data),

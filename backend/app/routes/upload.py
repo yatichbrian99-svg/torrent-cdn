@@ -6,6 +6,7 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -153,6 +154,9 @@ USAGE_THRESHOLDS = [
 
 # In-memory fallback for the per-IP upload rate limit (used when Redis is down)
 _upload_requests: dict[str, list[float]] = {}
+#: R-11: per-IP chunk-PUT timestamps for the in-memory fallback (Redis absent).
+#: R-11: {"user:<id>" | "ip:<addr>": [epoch, ...]} — chunk PUTs per requester.
+_chunk_requests: dict[str, list[float]] = {}
 
 # Chunked-upload sessions (client-side chunking fallback). Redis-backed with an
 # in-memory fallback, mirroring the presign sessions: the session dict (metadata,
@@ -640,6 +644,63 @@ async def _check_upload_rate_limit(request: Request) -> None:
         _upload_requests[ip] = recent
 
 
+def _chunk_budget_key(request: Request, user_id: UUID | None) -> str:
+    """R-11: identify the requester for the chunk budget.
+
+    Keyed by ACCOUNT, not address, so several people uploading behind one NAT or
+    office egress get their own budget instead of racing each other into a 429. The
+    address is only the fallback for an unauthenticated caller — which /chunk
+    currently cannot produce, since it requires a session JWT; it exists so this
+    stays a ceiling rather than becoming one if that ever changes.
+    """
+    if user_id is not None:
+        return f"user:{user_id}"
+    return f"ip:{get_client_ip(request)}"
+
+
+async def _check_chunk_rate_limit(request: Request, user_id: UUID | None) -> None:
+    """R-11: per-account budget for chunk PUTs.
+
+    These requests are deliberately outside the global burst limiter (one real
+    upload is dozens of back-to-back PUTs), so without this they had no rate
+    control at all — only auth, session ownership, index bounds and the per-chunk
+    size cap. A session could be hammered to fill the temp disk or spin the
+    session store.
+
+    The ceiling is sized for a big file, not for browsing: 1200 chunks a minute is
+    ~4.7 GiB a minute at the 4 MiB chunk size, several times what a real client
+    sustains, so a legitimate multi-gigabyte upload never sees it while a loop
+    still does.
+    """
+    key = _chunk_budget_key(request, user_id)
+    redis = await get_redis()
+    if redis is not None:
+        rate_key = f"chunk_rate:{key}"
+        count = await redis.get(rate_key)
+        if count and int(count) >= settings.rate_limit_chunks:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many chunk uploads. Slow down and retry in a minute.",
+            )
+        await redis.incr(rate_key)
+        await redis.expire(rate_key, settings.rate_limit_chunks_window)
+    else:
+        now = time.time()
+        recent = [
+            t
+            for t in _chunk_requests.get(key, [])
+            if now - t < settings.rate_limit_chunks_window
+        ]
+        if len(recent) >= settings.rate_limit_chunks:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many chunk uploads. Slow down and retry in a minute.",
+            )
+        recent.append(now)
+        _chunk_requests[key] = recent
+        enforce_max_size(_chunk_requests)
+
+
 async def _check_upload_rate_limit_peek(request: Request) -> None:
     """Non-consuming pre-flight for expensive SERVER-SIDE work: raises 429 when
     the per-IP upload budget is already exhausted, WITHOUT incrementing it (the
@@ -696,7 +757,9 @@ def _generate_thumbnail(
             check=False,  # ffmpeg failure is handled via returncode below
         )
         if proc.returncode == 0 and os.path.exists(thumb_path):
-            thumb_key = f"{user_id}/{file_id}/thumbnail.jpg"
+            # Same rule as the video object: no owner UUID in a public URL,
+            # and the id segment stays in place for the orphan sweep.
+            thumb_key = _random_object_key(file_id, "thumbnail.jpg")
             with open(thumb_path, "rb") as tf:
                 s3.put_object(
                     Bucket=settings.minio_bucket,
@@ -778,6 +841,30 @@ def _torrent_and_thumbnail(
     return magnet_link, thumbnail_url, content_hash
 
 
+#: Object keys are opaque: this many bytes of CSPRNG output (160 bits) in the
+#: first path segment. Long enough that the URL itself is the capability.
+_OBJECT_KEY_TOKEN_BYTES = 20
+
+
+def _random_object_key(record_id: str | UUID, filename: str) -> str:
+    """R-01/C3: an unguessable object key that does not name its owner.
+
+    The old key was ``{user_id}/{file_id}/{filename}``, which put the owner's
+    UUID in every public URL and made the address structure legible to anyone
+    holding one link. The new shape is ``{token}/{file_id}/{filename}``: the
+    owner is gone, and the second segment is still the uploads row id, so the
+    three places that recover a key from a URL (delete, account deletion, orphan
+    sweep) and the sweep's key→row mapping keep working untouched. That
+    constraint is why the token leads rather than replacing the id: a key with
+    no row id in it would turn every orphaned object into an unreclaimable one.
+
+    The filename is kept (it is already public in the payload, and download
+    tooling reads it), but sanitised — it is uploader-controlled input.
+    """
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(filename or ""))[:120]
+    return f"{secrets.token_hex(_OBJECT_KEY_TOKEN_BYTES)}/{record_id}/{safe or 'file'}"
+
+
 async def _insert_upload_record(
     pool,
     user_id: UUID,
@@ -800,8 +887,8 @@ async def _insert_upload_record(
         async with pool.acquire() as conn:  # noqa: SIM117 - the tx belongs to the connection
             async with conn.transaction():
                 await conn.fetchrow(
-                    """INSERT INTO uploads (id, user_id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, idempotency_key, content_hash)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                    """INSERT INTO uploads (id, user_id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, idempotency_key, content_hash, visibility)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                        RETURNING id""",
                     uuid.UUID(file_id),
                     user_id,
@@ -812,6 +899,9 @@ async def _insert_upload_record(
                     thumbnail_url,
                     idempotency_key or None,
                     content_hash,
+                    # R-01/C1: new uploads are private until the owner shares
+                    # them (embed code or share link sets 'unlisted').
+                    "private",
                 )
 
                 # The plan check and the usage increment are ONE statement.
@@ -1098,7 +1188,8 @@ async def _store_and_finalize(
 
     # --- Chunked multipart upload to MinIO ---
     file_id = str(uuid.uuid4())
-    minio_key = f"{user_id}/{file_id}/{safe_filename}"
+    # R-01/C3: opaque key — no owner UUID in the URL.
+    minio_key = _random_object_key(file_id, safe_filename)
 
     try:
         s3 = get_minio_client()
@@ -1613,6 +1704,7 @@ async def create_upload_session(
 
 @router.post("/chunk/{upload_id}/{index}", response_model=ChunkUploadResponse)
 async def upload_chunk(
+    request: Request,
     upload_id: str,
     index: int,
     chunk: UploadFile = File(...),
@@ -1622,6 +1714,8 @@ async def upload_chunk(
     out of order and be re-sent safely (offset writes are idempotent) — the
     frontend retries chunks through the same-origin Vercel proxy on transient
     failures."""
+    # R-11: budget first — before any session load, temp-file creation or write.
+    await _check_chunk_rate_limit(request, user_id)
     await _prune_chunk_sessions()
     session = await _load_chunk_session(upload_id)
     if session is None or session["user_id"] != user_id:
@@ -1813,7 +1907,7 @@ async def presign_upload(
                 detail="Too many pending uploads. Finalize them or wait for them to expire.",
             )
         upload_id = str(uuid.uuid4())
-        object_key = f"{user_id}/{upload_id}/{safe_filename}"
+        object_key = _random_object_key(upload_id, safe_filename)
         content_type = (
             mimetypes.guess_type(safe_filename)[0] or "application/octet-stream"
         )

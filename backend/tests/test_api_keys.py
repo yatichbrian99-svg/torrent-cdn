@@ -118,32 +118,18 @@ class TestApiKeyEndpoints:
         assert len(deletes) == 1
         assert "WHERE user_id = $1" in deletes[0]
 
-    def test_optional_auth_resolves_api_key(self, mock_conn, test_user_id):
-        """get_optional_user_id (embed/analytics) accepts a valid tcdn_ key too."""
-        import asyncio
+    def test_the_unused_optional_auth_dependency_is_gone(self):
+        """R-07: `get_optional_user_id` was deleted, not fixed.
 
-        from app.auth import API_KEY_PREFIX, get_optional_user_id
+        It was unused by every route, and it resolved a session token without the
+        revocation/logout check that `get_current_user_id` applies. Deleting it
+        removes the trap for whichever route reached for "optional auth" next; a
+        route that needs an optional identity should call `get_current_user_id`
+        inside a try/except so the revocation path still runs.
+        """
+        import app.auth as auth_module
 
-        mock_conn.fetchrow.return_value = {"user_id": str(test_user_id)}
-
-        class FakeCredentials:
-            credentials = f"{API_KEY_PREFIX}validoptional123"
-
-        result = asyncio.run(get_optional_user_id(FakeCredentials()))
-        assert result == test_user_id
-
-    def test_optional_auth_rejects_unknown_key(self, mock_conn):
-        """An unknown tcdn_ key resolves to None in the optional dependency."""
-        import asyncio
-
-        from app.auth import API_KEY_PREFIX, get_optional_user_id
-
-        mock_conn.fetchrow.return_value = None
-
-        class FakeCredentials:
-            credentials = f"{API_KEY_PREFIX}unknownoptional"
-
-        assert asyncio.run(get_optional_user_id(FakeCredentials())) is None
+        assert not hasattr(auth_module, "get_optional_user_id")
 
     def test_endpoints_require_auth(self, client):
         for method in ("GET", "POST", "DELETE"):

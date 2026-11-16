@@ -241,6 +241,46 @@ class TestGatewayBillingAuthority:
         assert (await ai_env.store.get_job(job.job_id)).dispute_reason is None
 
     @pytest.mark.asyncio
+    async def test_a_direct_mode_receipt_cannot_bill_past_the_placed_prompt(
+        self, ai_env, ai_worker_factory
+    ):
+        """R-08: the overclaim detector must not be blind without a gateway.
+
+        In direct mode there is no coordinator measurement of the output, so the
+        receipt used to be authority for input tokens too — up to the hold — and
+        `overclaim` stayed False, leaving the node-level detector (the control
+        that suspends a node billing above what was placed) unexercised on
+        exactly the unverifiable path. The placed prompt count is the bound.
+        """
+        agent = await ai_worker_factory()
+        job = await place_job(ai_env, prompt_estimate=40)
+        settled = await submit_receipt(
+            ai_env, job, agent, input_tokens=4_000, output_tokens=100
+        )
+        # Billed at what was placed, not at the receipt's 100× claim.
+        assert settled.billable_input_tokens == 40
+        assert settled.total_micro == cost_micro(40, 100)
+        record = await ai_env.store.get_job(job.job_id)
+        assert record.dispute_reason and "node_overclaim" in record.dispute_reason
+        node = await ai_env.store.get_node(record.node_id)
+        assert node.overclaim_events == 1, node
+
+    @pytest.mark.asyncio
+    async def test_a_direct_mode_receipt_within_tolerance_is_billed_as_claimed(
+        self, ai_env, ai_worker_factory
+    ):
+        """The bound is a tolerance band, not an exact match: an honest engine's
+        count differs from the customer's estimate by more than zero."""
+        agent = await ai_worker_factory()
+        job = await place_job(ai_env, prompt_estimate=40)
+        settled = await submit_receipt(
+            ai_env, job, agent, input_tokens=42, output_tokens=100
+        )
+        assert settled.billable_input_tokens == 42
+        record = await ai_env.store.get_job(job.job_id)
+        assert record.dispute_reason is None
+
+    @pytest.mark.asyncio
     async def test_the_two_authorities_stack_measurement_then_hold(
         self, ai_env, ai_worker_factory
     ):

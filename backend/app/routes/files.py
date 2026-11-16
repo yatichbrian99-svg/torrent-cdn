@@ -19,6 +19,7 @@ from ..models import (
     MAX_FOLDER_PATH_LEN,
     FileDetail,
     FileRenameRequest,
+    FileVisibilityUpdate,
     ShareAccessRequest,
     ShareLinkCreate,
     ShareLinkCreated,
@@ -57,6 +58,44 @@ PUBLIC_FILE_CACHE_TTL = 60
 # the cache while the rest wait on this lock and then read the fresh entry.
 # Redis SET NX: works across all gunicorn workers.
 _public_file_lock_key = "public_file_lock:{file_id}"
+
+
+# ── R-01: visibility ──────────────────────────────────────────────────────
+#: Who may fetch a file without the owner's session.
+#:   private  — nobody but the owner. The default for every new upload.
+#:   unlisted — anyone holding the file id, link or embed code. This is what
+#:              creating an embed code or a share link sets, because that act IS
+#:              the owner handing out a capability.
+#:   public   — the owner has marked it publicly shareable.
+#: A private file and an unknown id are indistinguishable here: both take the
+#: same 404 path, including the per-IP 404 counter, so this endpoint is not an
+#: existence oracle for files someone else uploaded.
+#: Plain-language descriptions. The dashboard shows these verbatim rather than
+#: the enum, because "unlisted" is jargon and the honest sentence — "anyone with
+#: the link can view" — is the thing an uploader needs to read before sharing.
+VISIBILITY_LABELS = {
+    "private": "Only you can view",
+    "unlisted": "Anyone with the link can view",
+    "public": "Public — listed for anyone",
+}
+
+
+async def _invalidate_public_caches(file_id: UUID | str) -> None:
+    """Drop the public metadata + aggregate caches for a file.
+
+    Visibility changes and revocations must take effect immediately: a cached
+    payload would otherwise keep serving a file the owner just closed for up to
+    PUBLIC_FILE_CACHE_TTL. Best-effort — a Redis failure must not fail the
+    request, because the door re-reads the DB on every miss anyway.
+    """
+    redis = await get_redis()
+    if redis is None:
+        return
+    for key in (f"public_file:{file_id}", f"analytics:public_agg:{file_id}"):
+        try:
+            await redis.delete(key)
+        except Exception:
+            logger.warning("cache invalidation failed for %s", key)
 
 def _cache_control_public(ttl: int) -> str:
     """Shared-cache policy for the public viewer hot path.
@@ -152,7 +191,7 @@ async def list_files(
     pool = await get_db_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """SELECT id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, folder_path, created_at
+            """SELECT id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, folder_path, created_at, visibility
                FROM uploads WHERE user_id = $1
                ORDER BY created_at DESC
                LIMIT $2 OFFSET $3""",
@@ -204,6 +243,7 @@ async def list_files(
                 active_peers=0,
                 thumbnail_url=row.get("thumbnail_url"),
                 folder_path=row.get("folder_path"),
+                visibility=row.get("visibility") or "private",
             ))
 
         return results
@@ -249,6 +289,7 @@ async def get_file(file_id: UUID, user_id: UUID = Depends(get_current_user_id)):
             active_peers=0,
             thumbnail_url=row.get("thumbnail_url"),
             folder_path=row.get("folder_path"),
+            visibility=row.get("visibility") or "private",
         )
 
 
@@ -344,9 +385,14 @@ async def get_public_file(file_id: UUID, request: Request = None):
 
     pool = await get_db_pool()
     async with pool.acquire() as conn:
+        # R-01/C4: the public door enforces visibility IN THE QUERY, so a private
+        # file and an unknown id arrive here identically (no row) and leave
+        # through the same 404 branch below — same status, same body, same
+        # per-IP counter. Making the closed case a distinct 403 would turn this
+        # endpoint into an existence oracle for other people's uploads.
         row = await conn.fetchrow(
             """SELECT id, filename, minio_url, torrent_magnet, file_size_mb
-               FROM uploads WHERE id = $1""",
+               FROM uploads WHERE id = $1 AND visibility <> 'private'""",
             file_id,
         )
         if not row:
@@ -371,10 +417,16 @@ async def get_public_file(file_id: UUID, request: Request = None):
                         raise HTTPException(status_code=429, detail="Rate limit exceeded")
             raise HTTPException(status_code=404, detail="File not found")
 
-        # NOTE: minio_url contains the user_id UUID in the path. We cannot
-        # strip it because R2 needs the full path to serve the file. The
-        # embed player streams directly from this URL. To hide the user_id
-        # would require a proxy endpoint (architectural change).
+        # R-01/C4: uploads created from now on carry an opaque object key
+        # (`o/<160 random bits>.<ext>`), so this payload no longer leaks the
+        # owner's UUID. Rows written before that change still carry
+        # `{user_id}/{upload_id}/{filename}` and are left alone — rewriting a
+        # stored object's address would mean copying every object, and the
+        # backfill does not pretend to have done it.
+        #
+        # This does NOT make the bytes confidential: the webseed URL and the
+        # magnet point straight at storage and work for anyone who has them.
+        # Closing the door only stops people finding the file through us.
         payload = {
             "id": str(row["id"]),
             "filename": row["filename"],
@@ -601,6 +653,80 @@ def _share_url(token: str, request: Request | None = None) -> str:
     return f"/share/{token}"
 
 
+async def _set_visibility(pool, file_id: UUID, user_id: UUID, visibility: str) -> None:
+    """Owner-scoped visibility write. Not-found and not-owned are one 404."""
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            "UPDATE uploads SET visibility = $3 WHERE id = $1 AND user_id = $2",
+            file_id, user_id, visibility,
+        )
+    if result == "UPDATE 0":
+        raise HTTPException(status_code=404, detail="File not found")
+    await _invalidate_public_caches(file_id)
+
+
+@router.patch("/{file_id}/visibility")
+async def set_file_visibility(
+    file_id: UUID,
+    data: FileVisibilityUpdate,
+    user_id: UUID = Depends(get_current_user_id),
+):
+    """R-01/C2: the owner's explicit choice, in plain words.
+
+    This is the only place a file can be made reachable without its owner's
+    session, and it is deliberately owner-scoped: a 404 for someone else's file
+    (same body as a missing one) rather than a 403 that would confirm it exists.
+    """
+    pool = await get_db_pool()
+    await _set_visibility(pool, file_id, user_id, data.visibility)
+    return {
+        "visibility": data.visibility,
+        "label": VISIBILITY_LABELS[data.visibility],
+    }
+
+
+@router.post("/{file_id}/embed")
+async def grant_embed(
+    file_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+):
+    """R-01/C2: creating an embed code IS a decision to share.
+
+    Promote-only: a private file becomes 'unlisted' (anyone with the link can
+    view), and a file the owner already marked 'public' stays public — handing
+    out an embed code must never widen a file the owner deliberately closed, and
+    must never narrow one they deliberately opened.
+
+    The client calls this when the owner opens the embed dialog, before any code
+    is copied. It is idempotent, so re-opening the dialog costs one UPDATE.
+    """
+    pool = await get_db_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """UPDATE uploads SET visibility = 'unlisted'
+               WHERE id = $1 AND user_id = $2 AND visibility = 'private'
+               RETURNING id""",
+            file_id, user_id,
+        )
+        if not row:
+            # Either nothing to promote (already shared) or not the owner's. The
+            # second case must not be distinguishable from the first, and both
+            # are non-errors for this idempotent call — but an id that is not
+            # the caller's at all must still 404 so the endpoint is not an
+            # existence oracle.
+            owned = await conn.fetchval(
+                "SELECT visibility FROM uploads WHERE id = $1 AND user_id = $2",
+                file_id, user_id,
+            )
+            if owned is None:
+                raise HTTPException(status_code=404, detail="File not found")
+            await _invalidate_public_caches(file_id)
+            return {"visibility": owned, "label": VISIBILITY_LABELS[owned]}
+
+    await _invalidate_public_caches(file_id)
+    return {"visibility": "unlisted", "label": VISIBILITY_LABELS["unlisted"]}
+
+
 def _hash_share_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -635,6 +761,15 @@ async def create_share_link(
             """INSERT INTO share_links (file_id, owner_id, token_hash, password_hash, max_downloads, expires_at)
                VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, expires_at, max_downloads, download_count, revoked_at, created_at""",
             file_id, user_id, _hash_share_token(token), password_hash, data.max_downloads, expires_at,
+        )
+        # R-01/C2: minting a link is a decision to share, so the file becomes
+        # 'unlisted' in the SAME transaction — a private file with a live share
+        # link would be a contradiction (the link resolves, the embed 404s).
+        # Promote-only: a file the owner already marked 'public' stays public.
+        await conn.execute(
+            """UPDATE uploads SET visibility = 'unlisted'
+               WHERE id = $1 AND user_id = $2 AND visibility = 'private'""",
+            file_id, user_id,
         )
 
     # best-effort cache warm of nothing; link responses are not cached.
@@ -682,14 +817,37 @@ async def revoke_share_link(link_id: UUID, user_id: UUID = Depends(get_current_u
     the share UI too, per spec §7's required honesty about revocation.
     """
     pool = await get_db_pool()
-    async with pool.acquire() as conn:
-        result = await conn.execute(
-            "UPDATE share_links SET revoked_at = NOW() WHERE id = $1 AND owner_id = $2 AND revoked_at IS NULL",
+    file_id = None
+    async with pool.acquire() as conn, conn.transaction():
+        revoked = await conn.fetchrow(
+            """UPDATE share_links SET revoked_at = NOW()
+               WHERE id = $1 AND owner_id = $2 AND revoked_at IS NULL
+               RETURNING file_id""",
             link_id, user_id,
         )
-        if result == "UPDATE 0":
+        if not revoked:
             # Not found OR already revoked OR not owned — one 404 keeps it simple.
             raise HTTPException(status_code=404, detail="Link not found")
+        file_id = revoked["file_id"]
+
+        # R-01/C4: revoking the LAST live link closes the public door again. A
+        # recipient holding a revoked token already gets nothing (access_share_link
+        # checks revoked_at); this closes the other route to the same bytes —
+        # /files/public/{id} — so "revoked" means revoked everywhere rather than
+        # "revoked unless you kept the embed code". Any other live link on the
+        # file keeps it 'unlisted'; 'public' is the owner's standing choice and
+        # is never demoted here.
+        live_links = await conn.fetchval(
+            "SELECT COUNT(*) FROM share_links WHERE file_id = $1 AND revoked_at IS NULL",
+            file_id,
+        )
+        if live_links == 0:
+            await conn.execute(
+                """UPDATE uploads SET visibility = 'private'
+                   WHERE id = $1 AND user_id = $2 AND visibility = 'unlisted'""",
+                file_id, user_id,
+            )
+    await _invalidate_public_caches(file_id)
     return {"detail": "Link revoked"}
 
 

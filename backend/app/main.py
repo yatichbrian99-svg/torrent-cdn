@@ -113,6 +113,38 @@ async def run_startup_migrations():
                 -- to reject them, so legacy duplicates keep working).
                 ALTER TABLE uploads ADD COLUMN IF NOT EXISTS folder_path VARCHAR(512);
                 CREATE INDEX IF NOT EXISTS idx_uploads_user_folder ON uploads(user_id, folder_path);
+                -- R-01: who may fetch a file without presenting the owner's
+                -- session. 'private' (new uploads) = nobody but the owner;
+                -- 'unlisted' = anyone holding the file id, link or embed code;
+                -- 'public' = listed as public by the owner.
+                --
+                -- The three statements below are ordered so this is ADDITIVE and
+                -- backward compatible on an existing database, and so the run is
+                -- idempotent:
+                --   1. add the column nullable, with NO default — legacy rows are
+                --      NULL for exactly one boot;
+                --   2. backfill those NULLs to 'unlisted', which is the honest
+                --      historical value: every existing file was reachable by
+                --      anyone who had its id, and retracting that on deploy
+                --      would 404 embeds already published. On later boots there
+                --      are no NULLs, so this touches nothing and cannot flip a
+                --      new private upload;
+                --   3. install the real default ('private') and NOT NULL, so any
+                --      insert path that forgets the column still gets private.
+                ALTER TABLE uploads ADD COLUMN IF NOT EXISTS visibility VARCHAR(10);
+                UPDATE uploads SET visibility = 'unlisted' WHERE visibility IS NULL;
+                ALTER TABLE uploads ALTER COLUMN visibility SET DEFAULT 'private';
+                ALTER TABLE uploads ALTER COLUMN visibility SET NOT NULL;
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint WHERE conname = 'uploads_visibility_chk'
+                    ) THEN
+                        ALTER TABLE uploads ADD CONSTRAINT uploads_visibility_chk
+                            CHECK (visibility IN ('public', 'unlisted', 'private'));
+                    END IF;
+                END $$;
+                CREATE INDEX IF NOT EXISTS idx_uploads_visibility ON uploads(visibility);
                 -- DFS M1 share links: capability URLs with expiry / password /
                 -- download cap / revocation. Only the SHA-256 of the random
                 -- token is stored (same pattern as api_keys.stream_key); the
@@ -151,6 +183,36 @@ async def run_startup_migrations():
                 -- column lets Postgres prune old partitions of the index for
                 -- the 7-day bandwidth-history query too.
                 CREATE INDEX IF NOT EXISTS idx_analytics_file_created ON analytics(file_id, created_at DESC);
+                -- R-10: durable webhook idempotency. Redis held the only copy of
+                -- "this event was handled", so a flush or an eviction re-applied any
+                -- event Paystack retried afterwards. Additive and ignored by every
+                -- other code path: only the webhook's already-processed check reads it.
+                CREATE TABLE IF NOT EXISTS webhook_events (
+                    event_id TEXT PRIMARY KEY,
+                    event_type TEXT,
+                    received_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+                );
+                -- R-04 / V-09: mark which analytics rows are a CLIENT CLAIM rather
+                -- than a server observation. The beacon is unauthenticated by
+                -- design, so its byte counters can be forged; this column is what
+                -- lets a reader tell "we measured this" from "a browser said so".
+                -- Idempotent: the backfill only ever demotes never-observed
+                -- claims, and it stays self-healing on purpose — a code
+                -- rollback writes byte rows without the column, i.e. as
+                -- verified = TRUE, and the next deploy of this code puts them
+                -- back. (Review F-06.)
+                ALTER TABLE analytics ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT TRUE;
+                -- The backfill's cost used to be one full scan of `analytics`
+                -- on EVERY boot, because the predicate matched zero rows and
+                -- Postgres had no way to know. This partial index covers only
+                -- the rows that still need demoting, so after the first deploy
+                -- it is empty and the UPDATE touches nothing. Building it once
+                -- is a single scan; paying that on every restart is not.
+                CREATE INDEX IF NOT EXISTS idx_analytics_unverified_bytes
+                    ON analytics (id)
+                    WHERE verified AND (bytes_p2p > 0 OR bytes_origin > 0);
+                UPDATE analytics SET verified = FALSE
+                 WHERE verified AND (bytes_p2p > 0 OR bytes_origin > 0);
             """)
     except Exception as e:
         logger.warning("Startup migrations skipped (first run?): %s", e)
@@ -507,11 +569,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # Chunked-upload chunk PUTs are exempt from the GLOBAL per-IP limiter:
         # a real file legitimately ships dozens-to-hundreds of ≤4MB chunks in a
         # burst (a 100MB video = 25+ requests), which would blow the budget and
-        # 429 mid-upload. These endpoints are already protected at
-        # the route layer — JWT auth, session-ownership + index-bounds checks,
-        # per-chunk size cap — and the per-IP upload limiter (10/hour) + usage
-        # gate still apply at finalize. Session CREATION stays under the global
-        # limiter, so an attacker can't mint unbounded sessions either.
+        # 429 mid-upload. These endpoints carry their own route-layer budget
+        # instead (R-11: `_check_chunk_rate_limit`, 1200 chunk PUTs/min per account),
+        # plus JWT auth, session-ownership + index-bounds checks, a per-chunk size
+        # cap, and the per-IP upload limiter (10/hour) + usage gate at finalize.
+        # Session CREATION stays under the global limiter, so an attacker can't
+        # mint unbounded sessions either. Before R-11 this exemption was the hole:
+        # the path had no rate control of its own at all.
         #
         # The public, already-route-limited endpoints are exempt for the same
         # reason: /analytics/event (600/min route limiter), /analytics/public/*
@@ -939,6 +1003,12 @@ if _ai_enabled:
     from .ai import routes_console as ai_console_routes
 
     app.include_router(ai_console_routes.router)
+    # The simulated-checkout seam is a test seam: it registers credits without a
+    # provider. Staging and production do not register the path at all (the AI
+    # settings validator also refuses to boot them with the flag on), so the
+    # production route table cannot reach it.
+    if ai_console_routes.simulation_route_enabled():
+        app.include_router(ai_console_routes.simulation_router)
     # OpenAI-compatible surface (gateway mode), mounted at the app root so an
     # unmodified OpenAI client can use base_url=".../v1". Same flag, same auth.
     from .ai import routes_openai as ai_openai_routes
@@ -1000,7 +1070,14 @@ async def live_health():
             "segment_discovery_active": media_pipeline_ok,
         },
         "active_channels": int(h.get("active_channels") or 0),
-        "last_error": h.get("last_error"),
+        # A stable code and a timestamp, never the monitor's raw message: this
+        # route is unauthenticated, and that string is whatever the exception
+        # carried (has included the MediaMTX URL and driver text). Same posture as
+        # the rest of this payload — booleans and codes, no internals. The message
+        # itself stays in the server log and behind
+        # live_state.get_live_monitor_error_detail() for an authenticated surface.
+        "last_error_code": h.get("last_error_code"),
+        "last_error_at": h.get("last_error_at"),
     }
 
 

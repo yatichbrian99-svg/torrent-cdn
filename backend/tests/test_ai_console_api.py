@@ -333,7 +333,9 @@ class TestBilling:
         monkeypatch.setattr(
             routes_console,
             "get_ai_settings",
-            lambda: SimpleNamespace(payments_live=False, is_production=False),
+            lambda: SimpleNamespace(
+                payments_live=False, is_production=False, environment="development"
+            ),
         )
         monkeypatch.setattr(routes_console, "_paystack_configured", lambda: False)
         before = await console_api.store.balance_micro(console_api.account_id)
@@ -380,7 +382,9 @@ class TestBilling:
         monkeypatch.setattr(
             routes_console,
             "get_ai_settings",
-            lambda: SimpleNamespace(payments_live=False, is_production=False),
+            lambda: SimpleNamespace(
+                payments_live=False, is_production=False, environment="development"
+            ),
         )
         async with client() as http:
             response = await http.post(
@@ -396,7 +400,9 @@ class TestBilling:
         monkeypatch.setattr(
             routes_console,
             "get_ai_settings",
-            lambda: SimpleNamespace(payments_live=False, is_production=False),
+            lambda: SimpleNamespace(
+                payments_live=False, is_production=False, environment="development"
+            ),
         )
         async with client() as http:
             response = await http.post(
@@ -410,7 +416,9 @@ class TestBilling:
         monkeypatch.setattr(
             routes_console,
             "get_ai_settings",
-            lambda: SimpleNamespace(payments_live=False, is_production=True),
+            lambda: SimpleNamespace(
+                payments_live=False, is_production=True, environment="production"
+            ),
         )
         async with client() as http:
             response = await http.post(
@@ -430,3 +438,155 @@ class TestBilling:
                 "/api/ai/v1/console/billing/checkout", json={"pack_id": "free-money"}
             )
         assert response.status_code == 422
+
+class TestSimulationProvenance:
+    """The simulate seam settles a *recorded* checkout, never a guessable name.
+
+    The reference prefix is a naming convention, not a capability: before this,
+    any string shaped like ``tcdnai-sim-<pack>-<hex>`` credited the calling
+    account, because the pack was re-parsed from the reference itself. These
+    tests pin the replacement rule — the only reference that can be settled is
+    one this server wrote down, for this account, before it was asked for.
+    """
+
+    @pytest.mark.asyncio
+    async def test_refuses_a_well_formed_reference_it_never_minted(
+        self, console_api, monkeypatch
+    ):
+        monkeypatch.setenv("TCDN_AI_FAKE_CHECKOUT", "1")
+        before = await console_api.store.balance_micro(console_api.account_id)
+        async with client() as http:
+            response = await http.post(
+                "/api/ai/v1/console/billing/checkout/"
+                "tcdnai-sim-scale-0011223344556677/simulate"
+            )
+            forged = response.json()
+        assert response.status_code == 404
+        # Same body as an id that does not exist, so the two are indistinguishable.
+        async with client() as http:
+            unknown = await http.post(
+                "/api/ai/v1/console/billing/checkout/tcdnai-sim-nope/simulate"
+            )
+        assert forged == unknown.json()
+        assert (
+            await console_api.store.balance_micro(console_api.account_id) == before
+        ), "a reference the server never minted credited the caller"
+
+    @pytest.mark.asyncio
+    async def test_cannot_settle_another_accounts_checkout(
+        self, console_api, monkeypatch
+    ):
+        monkeypatch.setenv("TCDN_AI_FAKE_CHECKOUT", "1")
+        reference = "tcdnai-sim-builder-ffeeddccbbaa9988"
+        await console_api.store.save_checkout(
+            reference=reference,
+            account_id=OTHER_ACCOUNT,
+            pack_id="builder",
+            credit_micro=20_000_000,
+            currency="KES",
+            amount_minor=260000,
+        )
+        other_before = await console_api.store.balance_micro(OTHER_ACCOUNT)
+        mine_before = await console_api.store.balance_micro(console_api.account_id)
+        async with client() as http:
+            response = await http.post(
+                f"/api/ai/v1/console/billing/checkout/{reference}/simulate"
+            )
+        assert response.status_code == 404
+        assert await console_api.store.balance_micro(OTHER_ACCOUNT) == other_before
+        assert await console_api.store.balance_micro(console_api.account_id) == mine_before
+
+    @pytest.mark.asyncio
+    async def test_credits_the_pack_the_server_recorded(
+        self, console_api, monkeypatch
+    ):
+        """The amount comes from the stored record, not from the reference text."""
+        monkeypatch.setenv("TCDN_AI_FAKE_CHECKOUT", "1")
+        # A reference labelled "scale" whose recorded pack is "starter": if the
+        # amount were parsed from the name, this would credit 100 credits.
+        reference = "tcdnai-sim-scale-0123456789abcdef"
+        await console_api.store.save_checkout(
+            reference=reference,
+            account_id=console_api.account_id,
+            pack_id="starter",
+            credit_micro=5_000_000,
+            currency="KES",
+            amount_minor=65000,
+        )
+        before = await console_api.store.balance_micro(console_api.account_id)
+        async with client() as http:
+            response = await http.post(
+                f"/api/ai/v1/console/billing/checkout/{reference}/simulate"
+            )
+        assert response.status_code == 200, response.text
+        assert response.json()["credit_micro"] == 5_000_000
+        assert (
+            await console_api.store.balance_micro(console_api.account_id)
+            == before + 5_000_000
+        )
+
+    @pytest.mark.asyncio
+    async def test_simulated_checkout_is_recorded_before_it_can_be_settled(
+        self, console_api, monkeypatch
+    ):
+        """Starting a simulated checkout writes the expectation, like the live one."""
+        monkeypatch.setenv("TCDN_AI_FAKE_CHECKOUT", "1")
+        monkeypatch.setattr(routes_console, "_paystack_configured", lambda: False)
+        async with client() as http:
+            started = await http.post(
+                "/api/ai/v1/console/billing/checkout", json={"pack_id": "studio"}
+            )
+        assert started.status_code == 200, started.text
+        reference = started.json()["reference"]
+        record = await console_api.store.get_checkout(reference)
+        assert record is not None, "a simulated reference was minted without a record"
+        assert record["account_id"] == console_api.account_id
+        assert record["credit_micro"] == 50_000_000
+        assert record["amount_minor"] == 650000
+        assert record["currency"] == "KES"
+
+
+class TestSimulationAvailability:
+    """The flag may not be switched on outside development, and the route may not
+    exist outside development either."""
+
+    @pytest.mark.parametrize("environment", ["staging", "production"])
+    def test_boot_refuses_the_fake_checkout_flag(self, environment):
+        from pydantic import ValidationError
+
+        from app.ai.config import AISettings
+
+        with pytest.raises(ValidationError) as excinfo:
+            AISettings(environment=environment, fake_checkout=True)
+        assert "TCDN_AI_FAKE_CHECKOUT is development-only" in str(excinfo.value)
+
+    def test_development_may_still_enable_it(self):
+        from app.ai.config import AISettings
+
+        settings = AISettings(environment="development", fake_checkout=True)
+        assert settings.fake_checkout is True
+
+    def test_simulate_path_is_not_on_the_always_mounted_router(self):
+        mounted = {route.path for route in routes_console.router.routes}
+        assert not any(path.endswith("/simulate") for path in mounted)
+        test_only = {route.path for route in routes_console.simulation_router.routes}
+        assert any(path.endswith("/simulate") for path in test_only)
+
+    @pytest.mark.parametrize("environment", ["staging", "production"])
+    def test_simulation_router_is_off_outside_development(
+        self, monkeypatch, environment
+    ):
+        monkeypatch.setattr(
+            routes_console,
+            "get_ai_settings",
+            lambda: SimpleNamespace(environment=environment),
+        )
+        assert routes_console.simulation_route_enabled() is False
+
+    def test_simulation_router_is_on_in_development(self, monkeypatch):
+        monkeypatch.setattr(
+            routes_console,
+            "get_ai_settings",
+            lambda: SimpleNamespace(environment="development"),
+        )
+        assert routes_console.simulation_route_enabled() is True

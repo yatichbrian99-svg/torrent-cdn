@@ -64,7 +64,10 @@ class TestPresign:
         assert kwargs["ClientMethod"] == "put_object"
         assert kwargs["HttpMethod"] == "PUT"
         assert kwargs["Params"]["Bucket"] == upload_route.settings.minio_bucket
-        assert kwargs["Params"]["Key"].startswith(f"{TEST_USER['id']}/")
+        # R-01/C3: opaque key — no owner UUID in the address.
+        presigned_key = kwargs["Params"]["Key"]
+        assert not presigned_key.startswith(f"{TEST_USER['id']}/")
+        assert len(presigned_key.split("/")[0]) == 40
         assert kwargs["Params"]["ContentType"] == "video/mp4"
         assert kwargs["ExpiresIn"] == upload_route.PRESIGN_URL_TTL
         _cleanup_session(data["upload_id"])
@@ -259,7 +262,8 @@ class TestPresignFinalize:
         # THE regression: the magnet must carry a real 40-hex infohash derived
         # from the file bytes — not the old fallback `btih:<random-uuid>`.
         assert REAL_INFOHASH.match(data["magnet_link"]), f"fake magnet: {data['magnet_link']}"
-        assert data["minio_url"].endswith(f"{TEST_USER['id']}/{upload_id}/movie.mp4")
+        assert data["minio_url"].endswith(f"/{upload_id}/movie.mp4")
+        assert str(TEST_USER["id"]) not in data["minio_url"]
         # The object was already in storage — the shared pipeline must NOT
         # re-upload it via multipart.
         mock_s3_client.create_multipart_upload.assert_not_called()
@@ -289,10 +293,14 @@ class TestPresignFinalize:
         assert data["minio_url"] == existing_url
         # The duplicate (the browser's direct PUT) was deleted — nothing is
         # re-uploaded via multipart either.
-        key = f"{TEST_USER['id']}/{upload_id}/movie.mp4"
-        mock_s3_client.delete_object.assert_called_once_with(
-            Bucket=upload_route.settings.minio_bucket, Key=key
-        )
+        # The session is gone by now (finalize pops it), so the key is checked
+        # by shape: opaque token, then the row id, then the filename.
+        mock_s3_client.delete_object.assert_called_once()
+        deleted = mock_s3_client.delete_object.call_args.kwargs
+        assert deleted["Bucket"] == upload_route.settings.minio_bucket
+        parts = deleted["Key"].split("/")
+        assert parts[1] == upload_id
+        assert len(parts[0]) == 40 and str(TEST_USER["id"]) not in deleted["Key"]
         mock_s3_client.create_multipart_upload.assert_not_called()
         _cleanup_session(upload_id)
 

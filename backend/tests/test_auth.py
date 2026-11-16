@@ -228,8 +228,13 @@ class TestLogin:
 
         # Enable email verification for this test by patching the route module's local reference
         import app.routes.auth
+        # The fake mirrors every settings field login() reads — the per-IP login
+        # budget (R-02) included, or the route raises AttributeError before it can
+        # reach the verification gate this test is about.
         monkeypatch.setattr(app.routes.auth, "get_settings", lambda: type("Settings", (), {
             "email_verification_required": True,
+            "rate_limit_login_failures_per_ip": 100,
+            "rate_limit_login_failures_window": 900,
         })())
 
         resp = client.post(self.LOGIN_URL, json={

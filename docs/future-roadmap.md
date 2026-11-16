@@ -223,6 +223,19 @@ Vision §9. Public API, node SDK, published economics, provider/buyer reputation
 
 **Will not build:** residential proxy/scraping bandwidth resale; a token, staking or yield of any kind; crypto payouts (excluded in `dfs-phase-zero.md` §2); customer prompts on residential GPUs before isolation + agreements; ads; comments; collaborative editing; distributed KV.
 
+### 7.1 Recorded option: signed delivery (not scheduled)
+
+Closing a file by visibility decides who may *find* it; it does not protect the bytes, because the storage URL and the magnet's webseed are bearer capabilities. Making playback actually private needs signed delivery, and that is a bigger change than it looks:
+
+| Piece | What it costs |
+|---|---|
+| URL signing | Every object fetch needs a short-lived signature; the embed/payload stops returning a permanent `minio_url` and starts returning one that expires. Any client caching the URL (player, browser, CDN) must re-fetch it on expiry, so the player and the SDK both grow a refresh path. |
+| Webseed | The magnet's `ws=` webseed would either carry a signed URL (which then expires inside a stored magnet, forking the swarm's origin fallback) or stop working for private files — and WebTorrent cannot re-sign a webseed itself. Trackers would keep announcing infohashes for content whose bytes are no longer fetchable. |
+| Embeds already published | Third-party pages hold embed codes, not sessions. Signed delivery means those pages must obtain a token (server-side, or with a long-lived per-embed secret), which is an SDK change and a support surface. |
+| Long-lived signed URLs | The cheap version — a year-long signature — is only marginally better than a random key: it still leaks permanently wherever the URL appears, and revocation becomes a per-object re-key. |
+
+Until this is built, the honest statement stands: file visibility is a door, not a vault (`SECURITY.md` → "File visibility").
+
 ---
 
 ## 8. Risks

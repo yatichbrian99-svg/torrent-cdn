@@ -18,9 +18,13 @@ What this surface deliberately does not do:
 
 The test-only simulation endpoint (``/billing/checkout/{ref}/simulate``) exists
 so the end-to-end journey can complete a purchase without a provider. It is
-triple-gated: development/test environment, ``TCDN_AI_FAKE_CHECKOUT=1``, and a
-reference this server minted in simulated mode. It cannot credit an account in
-production.
+handled by ``simulation_router``, which ``main.py`` mounts only when the AI
+environment is ``development`` — so staging and production do not register the
+path at all, and the settings validator refuses to boot either environment with
+``TCDN_AI_FAKE_CHECKOUT`` on. Behind that, the handler requires the flag and a
+*recorded* checkout: the amount comes from the ``ai_checkouts`` row this server
+wrote when it minted the reference, for the calling account. The reference text
+is a naming convention and is never parsed for a price.
 """
 
 from __future__ import annotations
@@ -51,6 +55,12 @@ from .status import build_status
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ai/v1/console", tags=["tcdn-ai-console"])
+
+#: Test-only surface, mounted by ``main.py`` in development and nowhere else.
+#: Kept separate from ``router`` so the production path set does not contain it.
+simulation_router = APIRouter(
+    prefix="/api/ai/v1/console", tags=["tcdn-ai-console", "test-only"]
+)
 
 PAYSTACK_API_BASE = "https://api.paystack.co"
 
@@ -91,13 +101,26 @@ def _ref_is_simulated(reference: str) -> bool:
 
 
 def _simulation_allowed() -> bool:
-    if get_ai_settings().is_production:
+    """Development only, and only with the flag on.
+
+    The settings validator refuses to boot staging or production with the flag
+    set, and ``main.py`` does not mount ``simulation_router`` outside
+    development. This is the third check, at request time, so a settings object
+    that was mutated after import still cannot enable the seam.
+    """
+    settings = get_ai_settings()
+    if settings.is_production or settings.environment != "development":
         return False
     return os.environ.get("TCDN_AI_FAKE_CHECKOUT", "").strip().lower() in {
         "1",
         "true",
         "yes",
     }
+
+
+def simulation_route_enabled() -> bool:
+    """Whether ``main.py`` should mount the test-only simulation surface."""
+    return get_ai_settings().environment == "development"
 
 
 async def _paid_micro(coordinator: Coordinator, reference: str) -> int | None:
@@ -409,6 +432,17 @@ async def start_checkout(
                 detail="Payments are not configured on this deployment.",
             )
         reference = f"tcdnai-sim-{pack['id']}-{secrets.token_hex(8)}"
+        # Record the expectation exactly as the live path does. This row — not
+        # the reference text — is what /simulate later settles, so a reference
+        # invented by a caller has nothing to settle.
+        await coordinator.store.save_checkout(
+            reference=reference,
+            account_id=account,
+            pack_id=pack["id"],
+            credit_micro=pack["credit_micro"],
+            currency=CHECKOUT_CURRENCY,
+            amount_minor=pack["kes_minor"],
+        )
         return {
             "mode": "simulated",
             "reference": reference,
@@ -524,24 +558,33 @@ async def checkout_status(
     }
 
 
-@router.post("/billing/checkout/{reference}/simulate")
+@simulation_router.post("/billing/checkout/{reference}/simulate")
 async def simulate_checkout(
     reference: str,
     user_id: Annotated[Any, Depends(get_current_user_id)],
     coordinator: Annotated[Coordinator, Depends(get_coordinator)],
 ) -> dict[str, Any]:
-    """Test seam: complete a simulated checkout. Never available in production."""
+    """Test seam: settle a simulated checkout this server recorded.
+
+    The only reference that can be settled is one in ``ai_checkouts``, minted by
+    ``start_checkout`` for *this* account. Everything that decides the amount
+    (pack, credit_micro) is read from that row; the reference string is checked
+    for its prefix and otherwise not interpreted. A reference the caller made up
+    gets the same 404 as an id that has never existed.
+    """
     _refuse_when_live()
     if not _simulation_allowed() or not _ref_is_simulated(reference):
         raise HTTPException(status_code=404, detail="Checkout not found")
-    parts = reference.split("-")
-    pack = console.pack(parts[2]) if len(parts) >= 4 else None
-    if pack is None:
-        raise HTTPException(status_code=422, detail="Unknown credit pack")
     account = _account(user_id)
+    record = await coordinator.store.get_checkout(reference)
+    if record is None or record["account_id"] != account:
+        # Never minted here, or minted for someone else: indistinguishable from
+        # an unknown id on purpose.
+        raise HTTPException(status_code=404, detail="Checkout not found")
+    credit_micro = int(record["credit_micro"])
     await coordinator.store.credit(
         account,
-        pack["credit_micro"],
+        credit_micro,
         source="gateway:fake:clearing",
         idempotency_key=f"payment:fake:{reference}",
         kind="credit_purchase",
@@ -550,12 +593,12 @@ async def simulate_checkout(
         "billing.credit_purchase",
         actor=account,
         subject=reference,
-        detail={"micro": pack["credit_micro"], "provider": "fake"},
+        detail={"micro": credit_micro, "provider": "fake"},
     )
     return {
         "reference": reference,
         "status": "paid",
-        "credit_micro": pack["credit_micro"],
+        "credit_micro": credit_micro,
         "balance_micro": await coordinator.store.balance_micro(account),
     }
 
@@ -572,4 +615,4 @@ async def _account_email(account: str) -> str:
     return str(row["email"])
 
 
-__all__ = ["router"]
+__all__ = ["router", "simulation_route_enabled", "simulation_router"]

@@ -293,6 +293,97 @@ class TestChunkedUpload:
         assert resp.json()["detail"] == "Invalid chunk index"
         self._cleanup_session(upload_id)
 
+    def test_chunk_put_has_its_own_per_account_budget(self, client, auth_headers, mock_conn, monkeypatch):
+        """R-11: chunk PUTs are outside the global limiter, so they carry a budget.
+
+        Before this, an authenticated session could PUT chunks as fast as the
+        network allowed: no rate control on the path at all, with a temp file and
+        a session write per request.
+        """
+        monkeypatch.setattr(upload_route.settings, "rate_limit_chunks", 3)
+        monkeypatch.setattr(upload_route.settings, "rate_limit_chunks_window", 60)
+
+        async def _no_redis():
+            return None
+
+        # Exercise the in-memory fallback: the suite's Redis fixture would
+        # otherwise answer every INCR with a mock and never hit the budget.
+        monkeypatch.setattr(upload_route, "get_redis", _no_redis)
+        upload_route._chunk_requests.clear()
+        upload_id = self._create_session(client, auth_headers, mock_conn)
+        try:
+            statuses = []
+            for _ in range(4):
+                resp = client.post(
+                    f"/upload/chunk/{upload_id}/0",
+                    headers=auth_headers,
+                    files={"chunk": ("chunk-0", BytesIO(b"abc"), "application/octet-stream")},
+                )
+                statuses.append(resp.status_code)
+            assert statuses[:3] == [200, 200, 200], statuses
+            assert statuses[3] == 429, statuses
+            assert "Too many chunk uploads" in resp.json()["detail"]
+        finally:
+            upload_route._chunk_requests.clear()
+            self._cleanup_session(upload_id)
+
+    def test_two_users_behind_one_ip_get_their_own_budgets(
+        self, client, auth_headers, mock_conn, monkeypatch
+    ):
+        """R-11: the budget is keyed by account, so a shared IP does not starve it.
+
+        Keying by address would make every tenant of one carrier-grade NAT share a
+        ceiling sized for a single big upload — the first real upload would 429 the
+        second user.
+        """
+        from app.auth import create_access_token
+
+        monkeypatch.setattr(upload_route.settings, "rate_limit_chunks", 2)
+        monkeypatch.setattr(upload_route.settings, "rate_limit_chunks_window", 60)
+
+        async def _no_redis():
+            return None
+
+        monkeypatch.setattr(upload_route, "get_redis", _no_redis)
+        upload_route._chunk_requests.clear()
+
+        other = {
+            "Authorization": "Bearer "
+            + create_access_token({"sub": "22222222-2222-4222-8222-222222222222"})
+        }
+        first = self._create_session(client, auth_headers, mock_conn, filename="a.mp4")
+        second = self._create_session(client, other, mock_conn, filename="b.mp4")
+        try:
+            statuses = []
+            for upload_id, headers, index in (
+                (first, auth_headers, 0),
+                (first, auth_headers, 0),
+                (second, other, 0),
+                (second, other, 0),
+            ):
+                resp = client.post(
+                    f"/upload/chunk/{upload_id}/{index}",
+                    headers=headers,
+                    files={
+                        "chunk": (
+                            f"chunk-{index}",
+                            BytesIO(b"abc"),
+                            "application/octet-stream",
+                        )
+                    },
+                )
+                statuses.append(resp.status_code)
+            # Two each: both budgets spent, neither user blocked by the other.
+            assert statuses == [200, 200, 200, 200], statuses
+            assert set(upload_route._chunk_requests) == {
+                f"user:{self.TEST_USER['id']}",
+                "user:22222222-2222-4222-8222-222222222222",
+            }, upload_route._chunk_requests
+        finally:
+            upload_route._chunk_requests.clear()
+            self._cleanup_session(first)
+            self._cleanup_session(second)
+
     def test_chunk_rejects_bad_session(self, client, auth_headers):
         resp = client.post(
             "/upload/chunk/does-not-exist/0",

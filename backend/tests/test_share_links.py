@@ -12,6 +12,7 @@ import hashlib
 import logging
 import time
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 TOKEN = "A" * 32  # format-valid token for resolve tests
 TOKEN_HASH = hashlib.sha256(TOKEN.encode()).hexdigest()
@@ -235,6 +236,8 @@ class TestResolveShareLink:
 
 class TestRevokeAndList:
     def test_revoke_owner(self, client, auth_headers, mock_conn):
+        mock_conn.fetchrow.return_value = {"file_id": UUID("55555555-5555-4555-8555-555555555555")}
+        mock_conn.fetchval.return_value = 1  # another link still live
         mock_conn.execute.return_value = "UPDATE 1"
         resp = client.delete(
             "/files/links/99999999-9999-4999-8999-999999999999",
@@ -243,12 +246,30 @@ class TestRevokeAndList:
         assert resp.status_code == 200
 
     def test_revoke_not_owned_or_already_revoked_404(self, client, auth_headers, mock_conn):
-        mock_conn.execute.return_value = "UPDATE 0"
+        mock_conn.fetchrow.return_value = None
         resp = client.delete(
             "/files/links/99999999-9999-4999-8999-999999999999",
             headers=auth_headers,
         )
         assert resp.status_code == 404
+
+    def test_revoking_the_last_link_closes_the_public_door(self, client, auth_headers, mock_conn):
+        """R-01/C4: revoked must mean revoked on every route, not just the token.
+
+        The token path already refuses a revoked link. Without this, the file id
+        stayed reachable through /files/public/{id} — "revoked" only for people
+        who lost the token, which is the opposite of who revocation targets.
+        """
+        mock_conn.fetchrow.return_value = {"file_id": UUID("55555555-5555-4555-8555-555555555555")}
+        mock_conn.fetchval.return_value = 0  # nothing else live
+        mock_conn.execute.return_value = "UPDATE 1"
+        resp = client.delete(
+            "/files/links/99999999-9999-4999-8999-999999999999",
+            headers=auth_headers,
+        )
+        assert resp.status_code == 200
+        closing = [str(c.args[0]) for c in mock_conn.execute.call_args_list]
+        assert any("SET visibility = 'private'" in sql for sql in closing), closing
 
     def test_list_shows_state_never_token(self, client, auth_headers, test_file_id, mock_conn):
         mock_conn.fetch.return_value = [
