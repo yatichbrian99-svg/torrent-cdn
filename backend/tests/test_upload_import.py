@@ -563,8 +563,10 @@ class TestImportRoute:
         assert resp.json()["filename"] == "my_show.webm"  # sanitized
         # The INSERT carried the idempotency key + content hash.
         insert_args = mock_conn.fetchrow.call_args_list[-1].args
-        assert insert_args[-2] == "import-key-1"
-        assert len(insert_args[-1]) == 64
+        # -1 is the visibility (R-01); the key precedes it.
+        assert insert_args[-3] == "import-key-1"
+        assert insert_args[-1] == "private"
+        assert len(insert_args[-2]) == 64  # SHA-256 hex (-1 is visibility)
 
     def test_import_dedup_reuses_existing_copy(self, client, auth_headers, mock_conn, mock_s3_client, monkeypatch):
         """Identical imported bytes store ONCE: the fresh object is deleted and

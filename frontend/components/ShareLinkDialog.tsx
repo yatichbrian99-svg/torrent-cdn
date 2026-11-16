@@ -38,6 +38,11 @@ export default function ShareLinkDialog({ file, link, busy, error, onClose, onCr
 
         {!link ? (
           <>
+            <p className="mb-3 text-xs" style={{ color: 'var(--text-muted)' }}>
+              Creating a link makes this file <strong>viewable by anyone with it</strong>.
+              That is not the same as private: anyone holding the file URL or magnet can
+              still fetch the bytes.
+            </p>
             <label className="mb-1 block text-xs" style={{ color: 'var(--text-muted)' }}>Link expires</label>
             <select
               value={expiresOpt}

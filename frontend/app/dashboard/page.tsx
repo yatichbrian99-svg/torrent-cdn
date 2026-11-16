@@ -10,7 +10,7 @@ import api from '@/lib/api'
 import FileCard from '@/components/FileCard'
 import { Search } from 'lucide-react'
 
-interface FileItem { id: string; filename: string; minio_url: string; torrent_magnet: string; file_size_mb: number; created_at: string; views: number; p2p_offload_percent: number; bandwidth_saved_gb: number; active_peers: number; thumbnail_url?: string | null; folder_path?: string | null }
+interface FileItem { id: string; filename: string; minio_url: string; torrent_magnet: string; file_size_mb: number; created_at: string; views: number; p2p_offload_percent: number; bandwidth_saved_gb: number; active_peers: number; thumbnail_url?: string | null; folder_path?: string | null; visibility?: 'public' | 'unlisted' | 'private' }
 
 export default function DashboardPage() {
   const router = useRouter()

@@ -30,6 +30,7 @@ from ..checkout_url import is_safe_checkout_url
 from ..config import get_settings
 from ..database import get_db_pool, get_redis
 from ..models import BillingStatus, CheckoutRequest, CheckoutResponse
+from ..security_events import record as record_money_event
 
 VALID_PLANS = {"free", "pro", "business"}
 
@@ -273,6 +274,50 @@ async def create_checkout(
         )
 
 
+async def _event_seen(event_id: str | None, redis) -> bool:
+    """Has this Paystack event already been applied? Redis first, then Postgres."""
+    if not event_id:
+        return False
+    if redis is not None:
+        try:
+            if await redis.get(f"webhook:{event_id}"):
+                return True
+        except Exception:
+            logger.warning("webhook: Redis idempotency check failed, falling back to Postgres")
+    try:
+        pool = await get_db_pool()
+        async with pool.acquire() as conn:
+            # `SELECT 1` returns exactly 1; compare to it rather than to
+            # truthiness, so an unrelated value can never read as "seen".
+            return (
+                await conn.fetchval(
+                    "SELECT 1 FROM webhook_events WHERE event_id = $1", str(event_id)
+                )
+            ) == 1
+    except Exception:
+        # A DB error must not turn a live event into a 500: the handler below is
+        # idempotent by construction, so re-applying is the safe direction.
+        logger.warning("webhook: Postgres idempotency check failed for %s", event_id)
+        return False
+
+
+async def _remember_event(event_id: str | None, event_type: str | None) -> None:
+    """Persist the event id (best-effort; Redis already recorded it)."""
+    if not event_id:
+        return
+    try:
+        pool = await get_db_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO webhook_events (event_id, event_type) VALUES ($1, $2) "
+                "ON CONFLICT (event_id) DO NOTHING",
+                str(event_id),
+                event_type,
+            )
+    except Exception:
+        logger.warning("webhook: could not persist event marker for %s", event_id)
+
+
 @router.post("/webhook")
 async def paystack_webhook(request: Request):
     """Handle Paystack webhook events.
@@ -307,14 +352,20 @@ async def paystack_webhook(request: Request):
     redis = await get_redis()
 
     async def mark_processed() -> None:
-        """Mark this event id as handled for 24h (no-op without Redis)."""
+        """Record this event id as handled.
+
+        Two stores on purpose (R-10): Redis is the fast path, Postgres is the one
+        that survives a Redis flush or eviction. Before this, idempotency was
+        Redis-only, so a restart that lost the key would re-apply the event —
+        harmless for a plan grant (same tier), but the durable copy is what makes
+        "already processed" a fact rather than a cache hit.
+        """
         if redis is not None and event_id:
             await redis.setex(f"webhook:{event_id}", 86400, "1")
+        await _remember_event(event_id, event.get("event"))
 
-    if redis is not None and event_id:
-        already_processed = await redis.get(f"webhook:{event_id}")
-        if already_processed:
-            return {"detail": "Already processed"}
+    if event_id and await _event_seen(event_id, redis):
+        return {"detail": "Already processed"}
 
     event_type = event.get("event")
 
@@ -338,6 +389,35 @@ async def paystack_webhook(request: Request):
             if tier is None:
                 await mark_processed()
                 return {"detail": "Not a subscription charge, ignoring"}
+
+            # R-10: the signature proves Paystack sent this, not that the money
+            # matches the plan being granted. Recompute the price server-side and
+            # refuse a mismatch — the AI billing path already did this and the two
+            # money paths should not disagree about what "paid for" means.
+            paid = data.get("amount")
+            currency = data.get("currency")
+            expected_amount = PLANS[tier]["amount"]
+            if (
+                not isinstance(paid, int)
+                or paid < expected_amount
+                or currency != settings.paystack_currency
+            ):
+                logger.error(
+                    "Paystack charge.success for plan %s (%s) does not match the "
+                    "price: paid=%r %r expected=%r %r — refusing to grant",
+                    tier,
+                    plan_code,
+                    paid,
+                    currency,
+                    expected_amount,
+                    settings.paystack_currency,
+                )
+                record_money_event(
+                    "billing_amount_mismatch",
+                    detail=f"plan={tier} paid={paid!r} {currency!r} expected={expected_amount}",
+                )
+                await mark_processed()
+                raise HTTPException(status_code=400, detail="Charge does not match plan price")
 
             metadata = data.get("metadata") or {}
             user_id = metadata.get("user_id")

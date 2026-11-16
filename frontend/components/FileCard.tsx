@@ -6,15 +6,29 @@ import api from '@/lib/api'
 import EmbedCode from './EmbedCode'
 import ShareLinkDialog from './ShareLinkDialog'
 
+type Visibility = 'public' | 'unlisted' | 'private'
+
 interface FileItem {
   id: string; filename: string; minio_url: string; torrent_magnet: string; file_size_mb: number
   created_at: string; views: number; p2p_offload_percent: number; bandwidth_saved_gb: number; active_peers: number
   thumbnail_url?: string | null
   folder_path?: string | null  // DFS M1: logical folder (null/undefined = root)
+  visibility?: Visibility      // R-01: absent = private (older API responses)
+}
+
+// R-01: plain words, never the enum. "Unlisted" is jargon; the sentence is what
+// an uploader has to read before deciding to share.
+const VISIBILITY_COPY: Record<Visibility, string> = {
+  private: 'Only you can view',
+  unlisted: 'Anyone with the link can view',
+  public: 'Public — anyone can find and view',
 }
 
 export default function FileCard({ file, onDelete, onRenamed }: { file: FileItem; onDelete: (id: string) => void; onRenamed?: (id: string, filename: string, folder_path: string | null) => void }) {
   const [showEmbed, setShowEmbed] = useState(false)
+  const [visibility, setVisibility] = useState<Visibility>(file.visibility || 'private')
+  const [embedBusy, setEmbedBusy] = useState(false)
+  const [embedError, setEmbedError] = useState('')
   const [showRename, setShowRename] = useState(false)
   const [showShare, setShowShare] = useState(false)
   const [renameName, setRenameName] = useState(file.filename)
@@ -91,6 +105,25 @@ export default function FileCard({ file, onDelete, onRenamed }: { file: FileItem
     }
   }
 
+  // R-01/C2: creating an embed code IS the act of sharing, so the dialog asks
+  // the server to make the file reachable BEFORE it shows a code to copy. The
+  // grant is promote-only (a public file stays public), and the dialog says so
+  // in words rather than leaving the uploader to infer it.
+  const openEmbed = async () => {
+    setShowEmbed(true)
+    setEmbedError('')
+    if (visibility !== 'private') return
+    setEmbedBusy(true)
+    try {
+      const res = await api.grantEmbed(file.id)
+      if (res?.visibility) setVisibility(res.visibility)
+    } catch {
+      setEmbedError('Could not enable sharing for this file — the embed code below will not play for other people yet.')
+    } finally {
+      setEmbedBusy(false)
+    }
+  }
+
   return (
     <>
       <div className="border-b px-4 py-3" style={{ borderColor: 'var(--border)' }}>
@@ -117,11 +150,14 @@ export default function FileCard({ file, onDelete, onRenamed }: { file: FileItem
           </div>
           <div className="min-w-0 flex-1">
             <p className="truncate font-medium text-[color:var(--text-primary)]">{file.filename}</p>
-            {file.folder_path ? (
-              <p className="truncate text-xs" style={{ color: 'var(--text-muted)' }}>
-                <FolderInput size={10} className="mr-1 inline" />{file.folder_path}
-              </p>
-            ) : null}
+            <p className="truncate text-xs" style={{ color: visibility === 'private' ? 'var(--text-muted)' : 'var(--text-primary)' }}>
+              {VISIBILITY_COPY[visibility]}
+              {file.folder_path ? (
+                <span style={{ color: 'var(--text-muted)' }}>
+                  <FolderInput size={10} className="mx-1 inline" />{file.folder_path}
+                </span>
+              ) : null}
+            </p>
           </div>
           <span className="w-16 shrink-0" style={{ color: 'var(--text-muted)' }}>{file.file_size_mb.toFixed(1)} MB</span>
           <span className="w-12 shrink-0" style={{ color: 'var(--text-muted)' }}>{file.views}</span>
@@ -142,7 +178,7 @@ export default function FileCard({ file, onDelete, onRenamed }: { file: FileItem
             <button onClick={() => { setShareLink(null); setShareError(''); setShowShare(true) }} className="border px-2 py-1 text-xs" style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }} title="Create share link">
               <Link2 size={12} className="inline" /> Share
             </button>
-            <button onClick={() => setShowEmbed(true)} className="border px-2 py-1 text-xs" style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}>Embed</button>
+            <button onClick={openEmbed} className="border px-2 py-1 text-xs" style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}>Embed</button>
             {confirmDelete ? (
               <div className="flex items-center gap-1">
                 <button onClick={handleConfirmDelete} disabled={deleting} aria-label="Confirm delete" className="border px-2 py-1 text-xs disabled:opacity-50" style={{ borderColor: 'var(--inverse-bg)', color: 'var(--text-primary)' }}>
@@ -192,6 +228,18 @@ export default function FileCard({ file, onDelete, onRenamed }: { file: FileItem
               <h3 className="text-sm font-semibold text-[color:var(--text-primary)]">Embed Code</h3>
               <button onClick={() => setShowEmbed(false)} className="text-sm" style={{ color: 'var(--text-muted)' }}>&times;</button>
             </div>
+            {embedBusy ? (
+              <p className="mb-3 flex items-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+                <Loader2 size={12} className="animate-spin" /> Making this file viewable…
+              </p>
+            ) : (
+              <p className="mb-3 text-xs" style={{ color: 'var(--text-primary)' }}>{VISIBILITY_COPY[visibility]}</p>
+            )}
+            <p className="mb-3 text-xs" style={{ color: 'var(--text-muted)' }}>
+              This lets people watch through us. It does not make the bytes private:
+              anyone holding the file URL or magnet can still fetch them.
+            </p>
+            {embedError && <p className="mb-3 text-xs" style={{ color: 'var(--err)' }}>{embedError}</p>}
             <EmbedCode fileId={file.id} />
           </div>
         </div>

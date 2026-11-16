@@ -69,6 +69,10 @@ router = APIRouter(prefix="/billing/payouts", tags=["payouts"])
 # against the live account — if the floor is ever raised, bump this to match.)
 MIN_TRANSFER_CENTS = 1000
 
+#: Advisory-lock key for the daily payout cap (R-09). Arbitrary but FIXED: every
+#: worker must use the same number for the lock to serialise anything.
+_PAYOUT_CAP_LOCK_KEY = 7080_6009
+
 
 async def _mark_unconfirmed(pool, reference: str) -> None:
     """Record a transfer whose outcome we could not observe.
@@ -465,47 +469,53 @@ async def initiate_payout(
         )
         return _payout_from_row(existing)
 
-    async with pool.acquire() as conn:
-        recipient = await conn.fetchrow(
-            "SELECT recipient_code, name, active FROM payout_recipients "
-            "WHERE recipient_code = $1",
-            data.recipient_code,
-        )
-        if not recipient or not recipient["active"]:
-            raise HTTPException(
-                status_code=404,
-                detail="Recipient not found — create it first (or it was deactivated)",
-            )
-        spent_today = await conn.fetchval(
-            "SELECT COALESCE(SUM(amount_cents), 0) FROM payouts "
-            "WHERE created_at >= date_trunc('day', NOW()) "
-            "AND status NOT IN ('failed', 'reversed')",
-        )
-
-    if int(spent_today) + cents > settings.payout_daily_cap_cents:
-        record_event(
-            "payout_daily_cap_hit",
-            detail=(
-                f"{admin_id} -> {data.recipient_code} = KES {data.amount}; "
-                f"spent today KES {int(spent_today) / 100:.2f}"
-            ),
-        )
-        raise HTTPException(
-            status_code=429,
-            detail=(
-                "Daily payout limit reached "
-                f"(KES {settings.payout_daily_cap_cents // 100})"
-            ),
-        )
-
     needs_approval = cents > settings.payout_approval_threshold_cents
 
+    # R-09: the cap used to be read in one connection and acted on after that
+    # connection was released, so two concurrent payouts could both see room and
+    # both insert — together crossing the cap. The recipient check, the sum, the
+    # comparison and the write-ahead INSERT now share ONE transaction holding a
+    # transaction-scoped advisory lock, which serialises every initiate across all
+    # workers on this database (the lock is released by COMMIT/ROLLBACK, so a
+    # crashed request cannot wedge the cap).
+    #
     # Write-ahead: the row exists BEFORE the provider is asked to move money, so
     # a crash after Paystack succeeds can never leave an unrecorded transfer.
     # `transfer_code` starts as our reference (unique, and replaced by Paystack's
     # code on success) because it is NOT NULL and we do not have the code yet.
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _PAYOUT_CAP_LOCK_KEY)
+            recipient = await conn.fetchrow(
+                "SELECT recipient_code, name, active FROM payout_recipients "
+                "WHERE recipient_code = $1",
+                data.recipient_code,
+            )
+            if not recipient or not recipient["active"]:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Recipient not found — create it first (or it was deactivated)",
+                )
+            spent_today = await conn.fetchval(
+                "SELECT COALESCE(SUM(amount_cents), 0) FROM payouts "
+                "WHERE created_at >= date_trunc('day', NOW()) "
+                "AND status NOT IN ('failed', 'reversed')",
+            )
+            if int(spent_today) + cents > settings.payout_daily_cap_cents:
+                record_event(
+                    "payout_daily_cap_hit",
+                    detail=(
+                        f"{admin_id} -> {data.recipient_code} = KES {data.amount}; "
+                        f"spent today KES {int(spent_today) / 100:.2f}"
+                    ),
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        "Daily payout limit reached "
+                        f"(KES {settings.payout_daily_cap_cents // 100})"
+                    ),
+                )
             row = await conn.fetchrow(
                 """
                 INSERT INTO payouts

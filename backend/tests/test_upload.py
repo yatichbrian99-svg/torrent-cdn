@@ -317,7 +317,11 @@ class TestUpload:
         delete_calls = [c.kwargs["Key"] for c in mock_s3_client.delete_object.call_args_list]
         assert len(delete_calls) == 1
         assert delete_calls[0].endswith("/test-video.mp4")
-        assert delete_calls[0].startswith(str(UUID("11111111-1111-4111-8111-111111111111")))
+        # R-01/C3: the key leads with 160 random bits and never names the owner.
+        key_parts = delete_calls[0].split("/")
+        assert len(key_parts) == 3, delete_calls[0]
+        assert len(key_parts[0]) == 40 and int(key_parts[0], 16) >= 0
+        assert str(UUID("11111111-1111-4111-8111-111111111111")) not in delete_calls[0]
         # The INSERT persisted the existing URL and the content hash (args[0]
         # is the SQL, so params are offset by one: $4=minio_url, $9=content_hash).
         insert_args = mock_conn.fetchrow.call_args_list[-1].args
@@ -344,7 +348,8 @@ class TestUpload:
         # at its own fresh URL, not a dedup'd copy.
         mock_s3_client.delete_object.assert_not_called()
         own = resp.json()["minio_url"]
-        assert str(UUID("11111111-1111-4111-8111-111111111111")) in own
+        # R-01/C3: the owner's UUID is no longer part of the public URL.
+        assert str(UUID("11111111-1111-4111-8111-111111111111")) not in own
         assert own.endswith("/test-video.mp4")
 
     def test_upload_content_dedup_delete_failure_keeps_own_object(self, client, auth_headers, mock_conn, mock_s3_client):
@@ -424,8 +429,8 @@ class TestUpload:
         assert resp.status_code == 200
         # The INSERT carries the idempotency key and then the content hash.
         insert_args = mock_conn.fetchrow.call_args_list[4].args
-        assert insert_args[-2] == "fresh-key-1"
-        assert len(insert_args[-1]) == 64  # SHA-256 hex
+        assert insert_args[-3] == "fresh-key-1"
+        assert len(insert_args[-2]) == 64  # SHA-256 hex (-1 is visibility)
 
     def test_upload_idempotency_race_returns_winner(self, client, auth_headers, mock_conn, mock_s3_client):
         """If a concurrent same-key upload wins the insert, return its result — no duplicate."""
