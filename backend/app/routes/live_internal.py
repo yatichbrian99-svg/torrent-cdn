@@ -38,11 +38,11 @@ router = APIRouter(prefix="/api/internal/mediamtx", tags=["live-internal"])
 
 # Ingest webhook shared secret (MEDIAMTX_HOOK_SECRET env — MediaMTX sends it
 # in the X-Hook-Secret header / ?secret= query). MANDATORY in production:
-# on Render these endpoints are internet-reachable, and _reject_public only
-# blocks requests that carry the Vercel edge marker — a direct request to the
-# onrender.com origin carries nothing. Without the secret, anyone could call
-# the auth hook to brute-force stream keys offline or wipe swarm state via
-# /not-ready. Dev/docker keeps it optional (network isolation covers it).
+# on Render these endpoints are internet-reachable, and the shared secret is
+# what stands between a stranger and the live-control hooks. Without it,
+# anyone could call the auth hook to brute-force stream keys offline or wipe
+# swarm state via /not-ready. Dev/docker keeps it optional (network
+# isolation covers it).
 _HOOK_SECRET = None
 _HOOK_WARNED = False
 
