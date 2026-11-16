@@ -8,7 +8,7 @@ from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from urllib.parse import urlparse
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, field_validator
 from pydantic_settings import BaseSettings
 
 logger = logging.getLogger(__name__)
@@ -98,6 +98,45 @@ class Settings(BaseSettings):
     paystack_plan_business: str = "PLN_business_monthly"
     paystack_amount_pro: int = 400000
     paystack_amount_business: int = 1200000
+
+    @field_validator("paystack_amount_pro", "paystack_amount_business")
+    @classmethod
+    def _plan_amount_is_minor_units(cls, value: int) -> int:
+        """Reject a plan price that cannot be what Paystack will charge.
+
+        Paystack takes the amount in the currency's smallest unit, so KES 4,000
+        is 400000. The failure mode this guards is a unit mix-up: entering 4000
+        (shillings) makes the webhook's ``paid < expected`` check pass for
+        almost any real charge, and entering 399999 (a rounding slip) makes it
+        refuse every real charge — both silent until a customer complains.
+        A price that is not a whole unit is therefore a hard error, and a price
+        low enough to look like shillings gets a loud warning instead of a boot
+        failure, because a genuinely cheap plan is not our call to block.
+        """
+        if value < 1:
+            raise ValueError(
+                "plan amount must be a positive integer in the currency's "
+                "smallest unit (KES 4,000 -> 400000)"
+            )
+        if value > 100_000_000:
+            raise ValueError(
+                "plan amount above 100,000,000 minor units (KES 1,000,000) — "
+                "check the unit before booting with this"
+            )
+        if value % 100:
+            raise ValueError(
+                f"plan amount {value} is not a whole currency unit; Paystack "
+                "amounts are in minor units, so KES 4,000 is 400000"
+            )
+        if value < 10_000:
+            logging.getLogger(__name__).warning(
+                "paystack plan amount %s looks like major units (KES %s), not "
+                "minor ones — a real charge would then look like an overpayment "
+                "and no mismatch would ever be detected",
+                value,
+                value,
+            )
+        return value
 
     # Payout guard rails (KES cents). A single admin action must not be able to
     # drain the balance: one transfer is capped, the day's total is capped, and
