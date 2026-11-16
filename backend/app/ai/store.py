@@ -16,13 +16,22 @@ style (``CREATE TABLE IF NOT EXISTS`` / ``ALTER TABLE ... IF NOT EXISTS``).
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from asyncpg.exceptions import CheckViolationError, UniqueViolationError
+
 from .config import AISettings
-from .errors import ConflictError, InsufficientCredits, NotFoundError, ValidationError
+from .errors import (
+    ConflictError,
+    InsufficientCredits,
+    NotFoundError,
+    UnavailableError,
+    ValidationError,
+)
 from .ledger import (
     PLATFORM_REVENUE,
     SEEDER_POOL,
@@ -332,6 +341,9 @@ CREATE INDEX IF NOT EXISTS ai_checkouts_account_idx
 
 
 # ── records ─────────────────────────────────────────────────────────────────
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -1905,6 +1917,14 @@ class PostgresStore:
     async def save_receipt(
         self, job_id: str, kind: str, node_id: str, body: dict
     ) -> None:
+        try:
+            payload = json.dumps(body)
+        except (TypeError, ValueError) as exc:
+            # The body comes from an operator over the wire; a value that cannot
+            # be stored is their error, not a storage problem.
+            raise ValidationError(
+                "receipt body is not JSON-serialisable", code="receipt_body_invalid"
+            ) from exc
         async with self.pool.acquire() as conn:
             try:
                 await conn.execute(
@@ -1915,11 +1935,35 @@ class PostgresStore:
                     job_id,
                     kind,
                     node_id,
-                    json.dumps(body),
+                    payload,
                 )
-            except Exception as exc:  # unique violation
+            except UniqueViolationError as exc:
+                # The one failure this insert is EXPECTED to produce: a worker
+                # retried a receipt. Distinct so a caller can treat it as
+                # idempotent rather than as an error.
                 raise ConflictError(
                     "receipt already submitted for this job", code="duplicate_receipt"
+                ) from exc
+            except CheckViolationError as exc:
+                # ai_receipts_kind_check: an unknown kind is a caller bug, and
+                # conflating it with a duplicate hid that.
+                raise ValidationError(
+                    f"unknown receipt kind {kind!r}", code="invalid_receipt_kind"
+                ) from exc
+            except Exception as exc:
+                # Anything else is storage trouble (connection, timeout,
+                # serialisation at the driver). Reporting it as
+                # "duplicate_receipt" sent operators looking for a
+                # double-submission that did not happen, so it gets its own
+                # code and the original exception class in the log.
+                logger.error(
+                    "receipt storage failed for job %s (kind=%s): %s",
+                    job_id,
+                    kind,
+                    type(exc).__name__,
+                )
+                raise UnavailableError(
+                    "receipt could not be stored", code="receipt_storage_failed"
                 ) from exc
 
     async def get_receipt(self, job_id: str) -> dict | None:
