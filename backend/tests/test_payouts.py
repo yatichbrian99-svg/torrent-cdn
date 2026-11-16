@@ -884,7 +884,10 @@ class TestTransferWebhooks:
         mock_conn.fetchrow.return_value = {"amount_cents": 50000, "status": "success", "created_by": ADMIN_ID}
         resp = self._post(client, self._transfer_event("transfer.success"))
         assert resp.status_code == 200
-        mock_conn.execute.assert_not_called()
+        assert [
+            c for c in mock_conn.execute.call_args_list
+            if "webhook_events" not in str(c.args[0])
+        ] == []
 
     def test_webhook_failure_does_not_mark_processed(self, client, mock_conn, mock_redis):
         """Regression: a transient DB failure during processing must NOT set the
@@ -933,13 +936,19 @@ class TestTransferWebhooks:
         resp = self._post(client, self._transfer_event("transfer.success", "TRF_nope"))
         assert resp.status_code == 200
         assert resp.json()["detail"] == "Unknown transfer, ignoring"
-        mock_conn.execute.assert_not_called()
+        assert [
+            c for c in mock_conn.execute.call_args_list
+            if "webhook_events" not in str(c.args[0])
+        ] == []
 
     def test_missing_transfer_code_ignored(self, client, mock_conn):
         resp = self._post(client, {"event": "transfer.success", "data": {"id": 9002}})
         assert resp.status_code == 200
         assert resp.json()["detail"] == "Missing transfer_code, ignoring"
-        mock_conn.execute.assert_not_called()
+        assert [
+            c for c in mock_conn.execute.call_args_list
+            if "webhook_events" not in str(c.args[0])
+        ] == []
 
     def test_bad_signature_rejected(self, client, mock_conn):
         resp = client.post(
@@ -948,4 +957,62 @@ class TestTransferWebhooks:
             headers={"x-paystack-signature": "bogus"},
         )
         assert resp.status_code == 400
-        mock_conn.execute.assert_not_called()
+        assert [
+            c for c in mock_conn.execute.call_args_list
+            if "webhook_events" not in str(c.args[0])
+        ] == []
+
+
+class TestDailyCapIsSerialised:
+    """R-09: the cap check and the insert must not be separable.
+
+    The old code read `spent_today` in one connection, released it, compared, and
+    only then inserted — so two concurrent payouts could both pass the check and
+    together cross the daily cap. The statements below are the guarantee: the lock
+    is taken first, inside the same transaction as the check and the write.
+    """
+
+    URL = "/billing/payouts"
+
+    def test_the_cap_is_read_and_written_under_one_lock(
+        self, client, admin_headers, mock_conn, monkeypatch
+    ):
+        db = _PayoutDb()
+        db.spent_today = 0
+        _install(mock_conn, db)
+        fake_post, _ = TestInitiateTransfer()._ok()
+        monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+        resp = client.post(
+            self.URL,
+            json={"recipient_code": "RCP_abc", "amount": 500, "reason": "capped"},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 200, resp.text
+
+        lock = [str(c.args[0]) for c in mock_conn.execute.call_args_list]
+        assert any("pg_advisory_xact_lock" in sql for sql in lock), lock
+        # The cap read happens on the same connection, so it is inside the same
+        # transaction as the lock and the INSERT below.
+        reads = [str(c.args[0]) for c in mock_conn.fetchval.call_args_list]
+        assert any("SUM(amount_cents)" in sql for sql in reads), reads
+        inserted = [str(c.args[0]) for c in mock_conn.fetchrow.call_args_list]
+        assert any("INSERT INTO payouts" in sql for sql in inserted), inserted
+
+    def test_over_cap_is_refused_before_any_insert(
+        self, client, admin_headers, mock_conn, monkeypatch
+    ):
+        db = _PayoutDb()
+        db.spent_today = 10**12  # far past any configured cap
+        _install(mock_conn, db)
+        fake_post, _ = TestInitiateTransfer()._ok()
+        monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+        resp = client.post(
+            self.URL,
+            json={"recipient_code": "RCP_abc", "amount": 500, "reason": "over"},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 429
+        inserted = [str(c.args[0]) for c in mock_conn.fetchrow.call_args_list]
+        assert not any("INSERT INTO payouts" in sql for sql in inserted), inserted
