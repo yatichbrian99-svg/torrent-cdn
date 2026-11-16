@@ -1407,3 +1407,84 @@ class TestInMemoryRateLimitFallbacks:
         return None
 
 
+
+class TestLoginPerIpBudget:
+    """R-02: a per-IP ceiling that a rotating email cannot dodge.
+
+    The existing lockout is keyed by (IP, email), which is right for account
+    protection and useless as a cost ceiling: changing the address every request
+    never trips it, yet each request still pays a full bcrypt. This budget counts
+    attempts per IP before the hash runs.
+    """
+
+    URL = "/auth/login"
+
+    @staticmethod
+    def _force_in_memory(monkeypatch):
+        import app.routes.auth as auth_routes
+
+        async def _no_redis():
+            return None
+
+        monkeypatch.setattr(auth_routes, "get_redis", _no_redis)
+        auth_routes._login_ip_attempts.clear()
+
+    @staticmethod
+    def _limit(monkeypatch, attempts: int):
+        from app.config import get_settings
+
+        monkeypatch.setattr(get_settings(), "rate_limit_login_ip", attempts)
+
+    def test_a_rotating_email_hits_the_ip_ceiling(self, client, mock_conn, monkeypatch):
+        self._force_in_memory(monkeypatch)
+        self._limit(monkeypatch, 2)
+        mock_conn.fetchrow.return_value = None
+        try:
+            codes = []
+            for i in range(3):
+                resp = client.post(
+                    self.URL,
+                    json={"email": f"nobody{i}@example.com", "password": "WrongPass123"},
+                )
+                codes.append(resp.status_code)
+            assert codes[:2] == [401, 401], codes
+            assert codes[2] == 429, codes
+            assert "from this network" in resp.json()["detail"]
+        finally:
+            import app.routes.auth as auth_routes
+
+            auth_routes._login_ip_attempts.clear()
+
+    def test_the_ceiling_does_not_touch_a_normal_login(self, client, mock_conn, monkeypatch):
+        """The budget must not break a legitimate sign-in under its own limit."""
+        from uuid import UUID
+
+        import app.routes.auth as auth_routes
+        from app.auth import hash_password
+
+        self._force_in_memory(monkeypatch)
+        mock_conn.fetchrow.return_value = {
+            "id": UUID("11111111-1111-4111-8111-111111111111"),
+            "email": "real@example.com",
+            "password_hash": hash_password("RightPass123"),
+            "verified": True,
+            "mfa_enabled": False,
+            "is_admin": False,
+        }
+        mock_conn.execute.return_value = "UPDATE 1"
+        monkeypatch.setattr(
+            auth_routes, "get_settings", lambda: type("S", (), {
+                "email_verification_required": False,
+                "mfa_required": False,
+                "rate_limit_login_ip": 30,
+                "rate_limit_login_ip_window": 900,
+                "access_token_expire_minutes": 60,
+            })()
+        )
+        try:
+            resp = client.post(
+                self.URL, json={"email": "real@example.com", "password": "RightPass123"}
+            )
+            assert resp.status_code == 200, resp.text
+        finally:
+            auth_routes._login_ip_attempts.clear()

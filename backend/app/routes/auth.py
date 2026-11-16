@@ -77,6 +77,8 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 # In-memory rate-limiting fallbacks (used only when Redis is unavailable)
 # {key: [epoch_seconds, ...]} — failed login attempts per IP+email
 _login_attempts: dict[str, list[float]] = {}
+#: R-02: {ip: [epoch, ...]} — every login attempt from an IP, whatever the email.
+_login_ip_attempts: dict[str, list[float]] = {}
 # {ip: last_request_epoch} — forgot-password requests per IP
 _forgot_requests: dict[str, float] = {}
 # {ip: [epoch_seconds, ...]} — registration attempts per IP (account/email spam)
@@ -209,6 +211,39 @@ def _validate_email_chars(email: str) -> None:
     query runs."""
     if contains_control_chars(email):
         raise HTTPException(status_code=400, detail="Invalid email address")
+
+
+async def _check_login_ip_budget(ip: str, redis) -> None:
+    """R-02: bound login cost per IP, not per (IP, email).
+
+    Counts ATTEMPTS, not failures: the cost being protected is the password hash,
+    which runs on every request whether the account exists or not. A generous
+    ceiling (settings.rate_limit_login_ip per window) leaves shared/NAT addresses
+    alone while making "one bcrypt per forged email" pointless.
+    """
+    key = f"login_ip:{ip}"
+    limits = get_settings()
+    window = limits.rate_limit_login_ip_window
+    if redis is not None:
+        count = await redis.get(key)
+        if count and int(count) >= limits.rate_limit_login_ip:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many login attempts from this network. Try again later.",
+            )
+        await redis.incr(key)
+        await redis.expire(key, window)
+        return
+    now = time.time()
+    recent = [t for t in _login_ip_attempts.get(ip, []) if now - t < window]
+    if len(recent) >= limits.rate_limit_login_ip:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many login attempts from this network. Try again later.",
+        )
+    recent.append(now)
+    _login_ip_attempts[ip] = recent
+    enforce_max_size(_login_ip_attempts)
 
 
 def _prune_login_attempts(now: float) -> None:
@@ -518,9 +553,15 @@ async def login(data: UserLogin, request: Request):
     pool = await get_db_pool()
     redis = await get_redis()
 
+    # R-02: a per-IP budget that does NOT depend on the email, checked before any
+    # bcrypt work. The per-IP+email lockout below cannot bound cost on its own: an
+    # attacker who changes the address every request never trips it, and each
+    # request still pays a full hash. This is the ceiling that makes that useless.
+    ip = get_client_ip(request)
+    await _check_login_ip_budget(ip, redis)
+
     # Rate limiting: keyed by IP + email so an attacker can't lock out a victim's
     # account from their own IP. Redis primary, in-memory fallback when down.
-    ip = get_client_ip(request)
     rate_key = f"login_attempts:{ip}:{data.email}"
     if redis is not None:
         attempts = await redis.get(rate_key)
