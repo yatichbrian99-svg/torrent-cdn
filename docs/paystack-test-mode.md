@@ -99,12 +99,23 @@ Two variants worth doing while you are there:
 
 Two different behaviours, and both are the point of the test:
 
-- **CDN plan webhook:** the amount in the event is **not** what decides the tier —
-  `plan.plan_code` is, and Paystack sets it server-side. Send a signed
-  `charge.success` with `amount: 100` but a valid `plan.plan_code` → expect the
-  plan **to change** (this is correct: the customer paid for that plan on
-  Paystack's side; the amount field is advisory). Record it, because a reviewer
-  will ask.
+- **CDN plan webhook:** `plan.plan_code` decides the *tier* (Paystack sets it
+  server-side, so it cannot be forged), and the event's `amount`/`currency` must
+  then match that plan's price. Send a signed `charge.success` with
+  `amount: 100` and a valid `plan.plan_code` → expect **no plan change**, a
+  `400 Charge does not match plan price`, and a `billing_amount_mismatch` event
+  naming the paid amount and the expected one.
+  - **A mismatch is terminal.** The event id is recorded before the 400, so
+    Paystack's retries get `200 Already processed` and stop. Fixing the price
+    afterwards and clicking **Retry** in the Paystack dashboard therefore grants
+    nothing. The customer has paid and holds no plan until someone acts.
+  - **Recovery is the reconcile action:**
+    `POST /billing/admin/reconcile {"reference": "<paystack reference>"}` as an
+    admin session. It re-verifies the reference with Paystack, grants the plan
+    the charge names, and is idempotent on the reference — a second call returns
+    `already_reconciled` and changes nothing. It records the actor, the amount
+    paid and the amount the plan expects. Do not fix this with a database edit:
+    the table is the only record that the grant was deliberate.
 - **TCDN-AI credits:** the coordinator re-queries
   `GET https://api.paystack.co/transaction/verify/<reference>` and compares what
   Paystack actually collected with the amount being credited. Send a signed event
