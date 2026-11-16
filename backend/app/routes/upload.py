@@ -154,6 +154,7 @@ USAGE_THRESHOLDS = [
 # In-memory fallback for the per-IP upload rate limit (used when Redis is down)
 _upload_requests: dict[str, list[float]] = {}
 #: R-11: per-IP chunk-PUT timestamps for the in-memory fallback (Redis absent).
+#: R-11: {"user:<id>" | "ip:<addr>": [epoch, ...]} — chunk PUTs per requester.
 _chunk_requests: dict[str, list[float]] = {}
 
 # Chunked-upload sessions (client-side chunking fallback). Redis-backed with an
@@ -642,20 +643,38 @@ async def _check_upload_rate_limit(request: Request) -> None:
         _upload_requests[ip] = recent
 
 
-async def _check_chunk_rate_limit(request: Request) -> None:
-    """R-11: per-IP budget for chunk PUTs.
+def _chunk_budget_key(request: Request, user_id: UUID | None) -> str:
+    """R-11: identify the requester for the chunk budget.
+
+    Keyed by ACCOUNT, not address, so several people uploading behind one NAT or
+    office egress get their own budget instead of racing each other into a 429. The
+    address is only the fallback for an unauthenticated caller — which /chunk
+    currently cannot produce, since it requires a session JWT; it exists so this
+    stays a ceiling rather than becoming one if that ever changes.
+    """
+    if user_id is not None:
+        return f"user:{user_id}"
+    return f"ip:{get_client_ip(request)}"
+
+
+async def _check_chunk_rate_limit(request: Request, user_id: UUID | None) -> None:
+    """R-11: per-account budget for chunk PUTs.
 
     These requests are deliberately outside the global burst limiter (one real
     upload is dozens of back-to-back PUTs), so without this they had no rate
     control at all — only auth, session ownership, index bounds and the per-chunk
     size cap. A session could be hammered to fill the temp disk or spin the
-    session store. Budget is per IP, not per upload, so it also covers many
-    sessions opened from one host.
+    session store.
+
+    The ceiling is sized for a big file, not for browsing: 1200 chunks a minute is
+    ~4.7 GiB a minute at the 4 MiB chunk size, several times what a real client
+    sustains, so a legitimate multi-gigabyte upload never sees it while a loop
+    still does.
     """
-    ip = get_client_ip(request)
+    key = _chunk_budget_key(request, user_id)
     redis = await get_redis()
     if redis is not None:
-        rate_key = f"chunk_rate:{ip}"
+        rate_key = f"chunk_rate:{key}"
         count = await redis.get(rate_key)
         if count and int(count) >= settings.rate_limit_chunks:
             raise HTTPException(
@@ -668,7 +687,7 @@ async def _check_chunk_rate_limit(request: Request) -> None:
         now = time.time()
         recent = [
             t
-            for t in _chunk_requests.get(ip, [])
+            for t in _chunk_requests.get(key, [])
             if now - t < settings.rate_limit_chunks_window
         ]
         if len(recent) >= settings.rate_limit_chunks:
@@ -677,7 +696,7 @@ async def _check_chunk_rate_limit(request: Request) -> None:
                 detail="Too many chunk uploads. Slow down and retry in a minute.",
             )
         recent.append(now)
-        _chunk_requests[ip] = recent
+        _chunk_requests[key] = recent
         enforce_max_size(_chunk_requests)
 
 
@@ -1665,7 +1684,7 @@ async def upload_chunk(
     frontend retries chunks through the same-origin Vercel proxy on transient
     failures."""
     # R-11: budget first — before any session load, temp-file creation or write.
-    await _check_chunk_rate_limit(request)
+    await _check_chunk_rate_limit(request, user_id)
     await _prune_chunk_sessions()
     session = await _load_chunk_session(upload_id)
     if session is None or session["user_id"] != user_id:

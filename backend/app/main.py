@@ -509,7 +509,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # a real file legitimately ships dozens-to-hundreds of ≤4MB chunks in a
         # burst (a 100MB video = 25+ requests), which would blow the budget and
         # 429 mid-upload. These endpoints carry their own route-layer budget
-        # instead (R-11: `_check_chunk_rate_limit`, 600 chunk PUTs/min per IP),
+        # instead (R-11: `_check_chunk_rate_limit`, 1200 chunk PUTs/min per account),
         # plus JWT auth, session-ownership + index-bounds checks, a per-chunk size
         # cap, and the per-IP upload limiter (10/hour) + usage gate at finalize.
         # Session CREATION stays under the global limiter, so an attacker can't
