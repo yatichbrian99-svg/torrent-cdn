@@ -1,4 +1,3 @@
-import hashlib
 import hmac
 import json
 import logging
@@ -40,14 +39,14 @@ from ..email_service import (
     send_verification_email,
 )
 from ..mfa import (
-    backup_code_matches,
+    consume_backup_code,
     create_mfa_token,
     decode_mfa_token,
     generate_backup_codes,
     generate_totp_secret,
     hash_backup_codes,
     otpauth_uri,
-    verify_totp,
+    totp_step,
 )
 from ..models import (
     ApiKeyResponse,
@@ -156,20 +155,67 @@ async def _record_mfa_failure(ip: str) -> None:
         _prune_mfa_attempts(time.time())
 
 
-def _mfa_code_valid(row, code: str) -> bool:
-    """True when `code` is the user's current TOTP code OR an unused backup code."""
+async def _claim_totp_step(conn, user_uuid, secret: str, code: str) -> bool:
+    """True when `code` matches AND its 30-second step had not been used yet.
+
+    A TOTP value is valid for its whole step plus the ±1 window, so "the code is
+    correct" is not the same as "this code is unused": anyone who observed it
+    (shoulder, screen share, a logged request, a phished form) could replay it for
+    up to 90 seconds. The claim is one conditional UPDATE, so it is atomic across
+    instances and survives a Redis outage — `mfa_last_totp_step` only moves
+    forward (V-07).
+    """
+    step = totp_step(secret, code)
+    if step is None:
+        return False
+    result = await conn.execute(
+        "UPDATE users SET mfa_last_totp_step = $2 "
+        "WHERE id = $1 AND (mfa_last_totp_step IS NULL OR mfa_last_totp_step < $2)",
+        user_uuid,
+        step,
+    )
+    return result == "UPDATE 1"
+
+
+async def _consume_backup_code(conn, user_uuid, stored_raw, code: str) -> list[str] | None:
+    """Atomically spend `code`; returns the remaining hashes or None.
+
+    Same optimistic-concurrency shape as before (the UPDATE only matches when the
+    stored JSON is unchanged), so a concurrent use of the same code loses. The
+    matched-entry decision lives in `mfa.consume_backup_code` so this path and
+    the disable path cannot disagree about keyed vs legacy hashes.
+    """
+    try:
+        stored = json.loads(stored_raw) if stored_raw else []
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(stored, list):
+        return None
+    remaining = consume_backup_code(stored, code)
+    if remaining is None:
+        return None
+    result = await conn.execute(
+        "UPDATE users SET mfa_backup_codes = $2 "
+        "WHERE id = $1 AND mfa_backup_codes = $3",
+        user_uuid,
+        json.dumps(remaining),
+        stored_raw,
+    )
+    return remaining if result == "UPDATE 1" else None
+
+
+async def _mfa_code_valid(conn, user_uuid, row, code: str) -> bool:
+    """True when `code` is the user's current TOTP code OR an unused backup code.
+
+    Both halves are stateful: the TOTP step is claimed and a backup code is
+    consumed (V-07)."""
     secret = row.get("mfa_secret")
-    if secret and verify_totp(secret, code):
+    if secret and await _claim_totp_step(conn, user_uuid, secret, code):
         return True
-    stored_raw = row.get("mfa_backup_codes")
-    if stored_raw:
-        try:
-            stored = json.loads(stored_raw)
-        except (ValueError, TypeError):
-            stored = []
-        if backup_code_matches(stored, code):
-            return True
-    return False
+    return (
+        await _consume_backup_code(conn, user_uuid, row.get("mfa_backup_codes"), code)
+        is not None
+    )
 
 
 async def _revoke_sessions(user_id) -> None:
@@ -1204,7 +1250,7 @@ async def mfa_enable(
                 detail="Two-factor authentication is already enabled",
             )
         secret = row["mfa_secret"]
-        if not secret or not verify_totp(secret, data.code):
+        if not secret or not await _claim_totp_step(conn, user_id, secret, data.code):
             raise HTTPException(
                 status_code=400,
                 detail="Invalid code — check the time on your device and try again",
@@ -1242,7 +1288,7 @@ async def mfa_disable(data: MfaCodeRequest, user_id: UUID = Depends(get_current_
                 status_code=400,
                 detail="Two-factor authentication is not enabled",
             )
-        if not _mfa_code_valid(row, data.code):
+        if not await _mfa_code_valid(conn, user_id, row, data.code):
             raise HTTPException(status_code=400, detail="Invalid code")
         await conn.execute(
             "UPDATE users SET mfa_enabled = FALSE, mfa_secret = NULL, mfa_backup_codes = NULL "
@@ -1302,30 +1348,18 @@ async def mfa_confirm(
         valid = False
         if row["mfa_enabled"]:
             secret = row["mfa_secret"]
-            if secret and verify_totp(secret, data.code):
+            if secret and await _claim_totp_step(conn, user_uuid, secret, data.code):
                 valid = True
             else:
-                # Backup code — consume it atomically: the UPDATE only matches
-                # when the stored list is unchanged, so a concurrent use of the
-                # same code loses the race and fails (single-use invariant).
-                stored_raw = row.get("mfa_backup_codes")
-                try:
-                    stored = json.loads(stored_raw) if stored_raw else []
-                except (ValueError, TypeError):
-                    stored = []
-                target = hashlib.sha256(data.code.encode("utf-8")).hexdigest()
-                if target in stored:
-                    remaining = [c for c in stored if c != target]
-                    res = await conn.execute(
-                        "UPDATE users SET mfa_backup_codes = $2 "
-                        "WHERE id = $1 AND mfa_backup_codes = $3",
-                        user_uuid,
-                        json.dumps(remaining),
-                        stored_raw,
-                    )
-                    if res == "UPDATE 1":
-                        valid = True
-                        backup_codes_remaining = len(remaining)
+                # Backup code — consumed atomically (see _consume_backup_code):
+                # the UPDATE only matches when the stored list is unchanged, so
+                # a concurrent use of the same code loses the race.
+                remaining = await _consume_backup_code(
+                    conn, user_uuid, row.get("mfa_backup_codes"), data.code
+                )
+                if remaining is not None:
+                    valid = True
+                    backup_codes_remaining = len(remaining)
         else:
             # Mandatory-enrollment path: the login gate only hands MFA-less
             # users an mfa_token when MFA is required, so a valid TOTP code for
@@ -1333,7 +1367,11 @@ async def mfa_confirm(
             # possession AND completes the login — the flag flips and a session
             # is minted in the same response.
             secret = row.get("mfa_secret")
-            if get_settings().mfa_required and secret and verify_totp(secret, data.code):
+            if (
+                get_settings().mfa_required
+                and secret
+                and await _claim_totp_step(conn, user_uuid, secret, data.code)
+            ):
                 valid = True
                 enrolled_now = True
 

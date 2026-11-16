@@ -50,6 +50,7 @@ env:
   JWT_SECRET: "this-is-a-32-char-secret-for-testing-only!!"
   POSTGRES_USER: user
   POSTGRES_PASSWORD: ci-test-password
+  MINIO_ROOT_USER: ci-test-minio-user
   MINIO_ROOT_PASSWORD: ci-test-minio-password
   MEDIAMTX_HOOK_SECRET: "ci-test-hook-secret"
 
