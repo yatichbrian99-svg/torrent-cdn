@@ -113,6 +113,38 @@ async def run_startup_migrations():
                 -- to reject them, so legacy duplicates keep working).
                 ALTER TABLE uploads ADD COLUMN IF NOT EXISTS folder_path VARCHAR(512);
                 CREATE INDEX IF NOT EXISTS idx_uploads_user_folder ON uploads(user_id, folder_path);
+                -- R-01: who may fetch a file without presenting the owner's
+                -- session. 'private' (new uploads) = nobody but the owner;
+                -- 'unlisted' = anyone holding the file id, link or embed code;
+                -- 'public' = listed as public by the owner.
+                --
+                -- The three statements below are ordered so this is ADDITIVE and
+                -- backward compatible on an existing database, and so the run is
+                -- idempotent:
+                --   1. add the column nullable, with NO default — legacy rows are
+                --      NULL for exactly one boot;
+                --   2. backfill those NULLs to 'unlisted', which is the honest
+                --      historical value: every existing file was reachable by
+                --      anyone who had its id, and retracting that on deploy
+                --      would 404 embeds already published. On later boots there
+                --      are no NULLs, so this touches nothing and cannot flip a
+                --      new private upload;
+                --   3. install the real default ('private') and NOT NULL, so any
+                --      insert path that forgets the column still gets private.
+                ALTER TABLE uploads ADD COLUMN IF NOT EXISTS visibility VARCHAR(10);
+                UPDATE uploads SET visibility = 'unlisted' WHERE visibility IS NULL;
+                ALTER TABLE uploads ALTER COLUMN visibility SET DEFAULT 'private';
+                ALTER TABLE uploads ALTER COLUMN visibility SET NOT NULL;
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint WHERE conname = 'uploads_visibility_chk'
+                    ) THEN
+                        ALTER TABLE uploads ADD CONSTRAINT uploads_visibility_chk
+                            CHECK (visibility IN ('public', 'unlisted', 'private'));
+                    END IF;
+                END $$;
+                CREATE INDEX IF NOT EXISTS idx_uploads_visibility ON uploads(visibility);
                 -- DFS M1 share links: capability URLs with expiry / password /
                 -- download cap / revocation. Only the SHA-256 of the random
                 -- token is stored (same pattern as api_keys.stream_key); the

@@ -601,8 +601,14 @@ async def get_public_analytics(file_id: UUID, request: Request):
 
     pool = await get_db_pool()
     async with pool.acquire() as conn:
+        # R-01/C4: the public stats endpoint is a second door onto the same
+        # file, so it enforces the same rule. Without this, a closed file's
+        # view/peer counters would still answer — enough to confirm the id
+        # exists and to watch someone else's traffic. Private and unknown ids
+        # both 404 with the same body.
         file_exists = await conn.fetchrow(
-            "SELECT id FROM uploads WHERE id = $1", file_id,
+            "SELECT id FROM uploads WHERE id = $1 AND visibility <> 'private'",
+            file_id,
         )
         if not file_exists:
             raise HTTPException(status_code=404, detail="File not found")

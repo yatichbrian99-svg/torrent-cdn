@@ -124,6 +124,18 @@ RFC 9116 `/.well-known/security.txt` is served on the frontend (`frontend/app/.w
 
 `GET /health` returns only `{"status": "healthy"}` — no service name — to avoid implementation fingerprinting.
 
+### File visibility (private / unlisted / public)
+
+Every file row carries a `visibility`: `private` (the default for new uploads, viewable only by its owner), `unlisted` (anyone with the file id, share link or embed code), or `public` (the owner has marked it publicly shareable).
+
+Both public doors enforce it in the query — `GET /files/public/{id}` and `GET /analytics/public/{id}` select `WHERE visibility <> 'private'`. A closed file and an unknown id take the **same** 404 path, including the per-IP 404 counter, so neither endpoint confirms that someone else's upload exists.
+
+What moves a file to `unlisted` is the owner sharing it: opening the embed dialog (`POST /files/{id}/embed`, promote-only) or creating a share link. Revoking the **last** live share link returns an `unlisted` file to `private`, which closes `/files/public/{id}` as well as the token path — so "revoked" means revoked on every route, not only for the holder who lost the token. `public` is never demoted automatically.
+
+**This is not confidentiality, and the UI says so in those words.** The public file URL and the magnet's webseed point straight at object storage and work for anyone who holds them; closing the door stops people *finding* a file through us, not fetching bytes whose address they already have. Never describe a private file as "secure" or "confidential" — it is closed, which is a different claim.
+
+Object keys for uploads created since R-01 are `{160 random bits}/{file_id}/{filename}`, so a storage URL no longer names its owner (rows written before that keep `{user_id}/{file_id}/{filename}` and are untouched). Legacy rows are also backfilled to `unlisted`, not `private`: they were reachable by id before visibility existed, and retracting that on deploy would break embeds already published.
+
 ### Trusted Host
 
 `TrustedHostMiddleware` with `allowed_hosts=["*"]`. In production, restrict to specific hostnames.

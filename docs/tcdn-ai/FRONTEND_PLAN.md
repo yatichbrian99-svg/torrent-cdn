@@ -276,12 +276,20 @@ origin.
 ### Deploying a Vercel preview against staging
 
 1. Deploy the staging backend with the AI flag on and the console reachable:
-   `ENABLE_TCDN_AI=true`, `TCDN_AI_PAYMENTS_LIVE` **unset**, and
-   `TCDN_AI_FAKE_CHECKOUT` **unset** — the simulated checkout is dev-only now
+   `ENABLE_TCDN_AI=true`, `TCDN_AI_PAYMENTS_LIVE` **unset**, and   `TCDN_AI_FAKE_CHECKOUT` **unset** — the simulated checkout is dev-only now
    (staging and production refuse to boot with it set), so a staging dry run of
    the money path needs a Paystack **test** key, or it stops at the packs page.
    To exercise the simulated purchase, run the backend locally with
    `APP_ENV=development TCDN_AI_FAKE_CHECKOUT=1`.
+
+   **Staging is a first-class environment, not a rehearsal of production.** It
+   runs against real data with real accounts, so it gets the same treatment: the
+   simulated checkout is registered only under
+   `TCDN_AI_ENVIRONMENT=development`, and staging **refuses to boot** with
+   `TCDN_AI_FAKE_CHECKOUT` set. The scope used to be "not production", which
+   quietly left staging — an internet-reachable deployment with real users' test
+   accounts and real plan rows — inside it. Anything gated as "non-production"
+   elsewhere in the docs is a bug of the same shape.
 2. In Vercel, create a preview deployment from `feat/tcdn-ai-console`.
    Environment variables to set on that preview only (names, no values here):
    - `NEXT_PUBLIC_API_URL` → `https://<staging-backend-host>` (the preview is a

@@ -6,6 +6,7 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -756,7 +757,9 @@ def _generate_thumbnail(
             check=False,  # ffmpeg failure is handled via returncode below
         )
         if proc.returncode == 0 and os.path.exists(thumb_path):
-            thumb_key = f"{user_id}/{file_id}/thumbnail.jpg"
+            # Same rule as the video object: no owner UUID in a public URL,
+            # and the id segment stays in place for the orphan sweep.
+            thumb_key = _random_object_key(file_id, "thumbnail.jpg")
             with open(thumb_path, "rb") as tf:
                 s3.put_object(
                     Bucket=settings.minio_bucket,
@@ -838,6 +841,30 @@ def _torrent_and_thumbnail(
     return magnet_link, thumbnail_url, content_hash
 
 
+#: Object keys are opaque: this many bytes of CSPRNG output (160 bits) in the
+#: first path segment. Long enough that the URL itself is the capability.
+_OBJECT_KEY_TOKEN_BYTES = 20
+
+
+def _random_object_key(record_id: str | UUID, filename: str) -> str:
+    """R-01/C3: an unguessable object key that does not name its owner.
+
+    The old key was ``{user_id}/{file_id}/{filename}``, which put the owner's
+    UUID in every public URL and made the address structure legible to anyone
+    holding one link. The new shape is ``{token}/{file_id}/{filename}``: the
+    owner is gone, and the second segment is still the uploads row id, so the
+    three places that recover a key from a URL (delete, account deletion, orphan
+    sweep) and the sweep's key→row mapping keep working untouched. That
+    constraint is why the token leads rather than replacing the id: a key with
+    no row id in it would turn every orphaned object into an unreclaimable one.
+
+    The filename is kept (it is already public in the payload, and download
+    tooling reads it), but sanitised — it is uploader-controlled input.
+    """
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(filename or ""))[:120]
+    return f"{secrets.token_hex(_OBJECT_KEY_TOKEN_BYTES)}/{record_id}/{safe or 'file'}"
+
+
 async def _insert_upload_record(
     pool,
     user_id: UUID,
@@ -860,8 +887,8 @@ async def _insert_upload_record(
         async with pool.acquire() as conn:  # noqa: SIM117 - the tx belongs to the connection
             async with conn.transaction():
                 await conn.fetchrow(
-                    """INSERT INTO uploads (id, user_id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, idempotency_key, content_hash)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                    """INSERT INTO uploads (id, user_id, filename, minio_url, torrent_magnet, file_size_mb, thumbnail_url, idempotency_key, content_hash, visibility)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                        RETURNING id""",
                     uuid.UUID(file_id),
                     user_id,
@@ -872,6 +899,9 @@ async def _insert_upload_record(
                     thumbnail_url,
                     idempotency_key or None,
                     content_hash,
+                    # R-01/C1: new uploads are private until the owner shares
+                    # them (embed code or share link sets 'unlisted').
+                    "private",
                 )
 
                 # The plan check and the usage increment are ONE statement.
@@ -1158,7 +1188,8 @@ async def _store_and_finalize(
 
     # --- Chunked multipart upload to MinIO ---
     file_id = str(uuid.uuid4())
-    minio_key = f"{user_id}/{file_id}/{safe_filename}"
+    # R-01/C3: opaque key — no owner UUID in the URL.
+    minio_key = _random_object_key(file_id, safe_filename)
 
     try:
         s3 = get_minio_client()
@@ -1876,7 +1907,7 @@ async def presign_upload(
                 detail="Too many pending uploads. Finalize them or wait for them to expire.",
             )
         upload_id = str(uuid.uuid4())
-        object_key = f"{user_id}/{upload_id}/{safe_filename}"
+        object_key = _random_object_key(upload_id, safe_filename)
         content_type = (
             mimetypes.guess_type(safe_filename)[0] or "application/octet-stream"
         )

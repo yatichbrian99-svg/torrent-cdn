@@ -172,6 +172,10 @@ class FileDetail(BaseModel):
     # DFS M1: logical folder (None = root). Additive — older clients that
     # ignore the field keep working.
     folder_path: str | None = None
+    # R-01: 'private' | 'unlisted' | 'public'. Additive too: a client that
+    # ignores it simply doesn't show the state, and the server enforces it
+    # regardless of what the UI displays.
+    visibility: str = "private"
 
 
 class BillingStatus(BaseModel):
@@ -254,6 +258,15 @@ class FileRenameRequest(BaseModel):
     """
     folder_path: str | None = Field(default=None, max_length=MAX_FOLDER_PATH_LEN)
     filename: str | None = Field(default=None, max_length=MAX_FILENAME_LEN)
+
+
+class FileVisibilityUpdate(BaseModel):
+    """R-01: the owner's explicit choice about who may fetch this file.
+
+    Constrained to the enum at the edge so an unknown value is a 422 here rather
+    than a CHECK-constraint 500 at the database.
+    """
+    visibility: Literal["public", "unlisted", "private"]
 
 
 class ShareLinkCreate(BaseModel):
