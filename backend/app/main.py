@@ -4,6 +4,7 @@ import re
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
+import asyncpg
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -67,94 +68,190 @@ _ai_enabled = bool(_ai_settings) and _ai_settings.is_ai_enabled_for_host(
 )
 
 
-async def run_startup_migrations():
-    """Run schema migrations at startup. Idempotent — safe to run multiple times."""
-    try:
-        pool = await get_db_pool()
-        async with pool.acquire() as conn:
-            # Create the users table FIRST (full schema) so a fresh database has
-            # all columns before the ALTERs run and so NOTIFICATIONS_TABLE_DDL
-            # (which REFERENCES users) can be created. Idempotent on existing DBs.
-            await conn.execute(USERS_TABLE_DDL)
-            # Core CDN tables must exist before the ALTER batch below touches
-            # them; otherwise the batch aborts on a fresh database and takes
-            # the AI schema down with it.
-            await conn.execute(CORE_TABLES_DDL)
-            await conn.execute(NOTIFICATIONS_TABLE_DDL)
-            # API keys reference users — create after both (idempotent on existing DBs).
-            await conn.execute(API_KEYS_TABLE_DDL)
-            # Payout tables reference users — after users (idempotent on existing DBs).
-            await conn.execute(PAYOUTS_TABLE_DDL)
-            # Live tables reference users — after users (idempotent on existing DBs).
-            await conn.execute(LIVE_TABLES_DDL)
-            await conn.execute("""
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS verified BOOLEAN DEFAULT FALSE;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN DEFAULT FALSE;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_customer_id VARCHAR(255);
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN DEFAULT FALSE;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMP WITH TIME ZONE;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code VARCHAR(20) UNIQUE;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by UUID REFERENCES users(id);
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_bonus_gb FLOAT DEFAULT 0;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_secret TEXT;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN DEFAULT FALSE;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_backup_codes TEXT;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_last_totp_step BIGINT;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS security_stamp TIMESTAMP WITH TIME ZONE;
-                ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token_used TEXT;
-                ALTER TABLE uploads ADD COLUMN IF NOT EXISTS thumbnail_url TEXT;
-                ALTER TABLE uploads ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
-                ALTER TABLE uploads ADD COLUMN IF NOT EXISTS content_hash TEXT;
-                -- DFS M1: logical folders. NULL = root (every existing upload
-                -- stays at root — no data migration). Owner-scoped uniqueness
-                -- (user_id, folder_path, filename) prevents two files with the
-                -- same name in the same folder for the same owner; existing
-                -- duplicate rows are a pre-existing-data risk resolved lazily
-                -- (rename endpoints return 409 instead of relying on the index
-                -- to reject them, so legacy duplicates keep working).
-                ALTER TABLE uploads ADD COLUMN IF NOT EXISTS folder_path VARCHAR(512);
-                CREATE INDEX IF NOT EXISTS idx_uploads_user_folder ON uploads(user_id, folder_path);
-                -- DFS M1 share links: capability URLs with expiry / password /
-                -- download cap / revocation. Only the SHA-256 of the random
-                -- token is stored (same pattern as api_keys.stream_key); the
-                -- plaintext token appears exactly once, in the create response.
-                CREATE TABLE IF NOT EXISTS share_links (
-                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                    file_id UUID NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
-                    owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    token_hash TEXT NOT NULL UNIQUE,
-                    password_hash TEXT,
-                    max_downloads INTEGER,
-                    download_count INTEGER NOT NULL DEFAULT 0,
-                    expires_at TIMESTAMP WITH TIME ZONE,
-                    revoked_at TIMESTAMP WITH TIME ZONE,
-                    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-                );
-                CREATE INDEX IF NOT EXISTS idx_share_links_file ON share_links(file_id);
-                CREATE INDEX IF NOT EXISTS idx_share_links_owner ON share_links(owner_id);
-                -- Live fix: the initial CREATE TABLE IF NOT EXISTS ran in production
-                -- WITHOUT this column (tests mock the DB, so the mismatch slipped
-                -- through); every live_channels query selects/inserts it → 500s.
-                ALTER TABLE live_channels ADD COLUMN IF NOT EXISTS stream_key_prefix VARCHAR(24);
-                -- Live fix: slugs were UNIQUE(tenant_id, slug) but slug-keyed
-                -- lookups (public playback, MediaMTX auth hook, viewer sessions)
-                -- are global — two tenants could shadow the same slug. Enforce a
-                -- global unique slug; conflicting rows on upgrade are a deploy
-                -- blocker to resolve manually (they cannot coexist safely).
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_live_channels_slug ON live_channels(slug);
-                CREATE INDEX IF NOT EXISTS idx_uploads_content_hash ON uploads(content_hash);
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_uploads_user_idempotency ON uploads(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
-                CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
-                -- Viewer hot path: every aggregate query filters analytics by
-                -- file_id and SUMs bytes over a recent time window. Without the
-                -- file_id index each poll degrades to a full-table scan as the
-                -- analytics table grows (200k viewers × events). The created_at
-                -- column lets Postgres prune old partitions of the index for
-                -- the 7-day bandwidth-history query too.
-                CREATE INDEX IF NOT EXISTS idx_analytics_file_created ON analytics(file_id, created_at DESC);
-            """)
-    except Exception as e:
-        logger.warning("Startup migrations skipped (first run?): %s", e)
+#: How long one migration statement may wait for a lock, and how many times the
+#: batch is retried when it cannot get one. `ALTER TABLE … SET NOT NULL` and a
+#: backfill `UPDATE` take ACCESS EXCLUSIVE on their table; without a timeout a
+#: single long-running reader turns a deploy into a boot that never finishes.
+MIGRATION_LOCK_TIMEOUT_MS = 5000
+MIGRATION_ATTEMPTS = 3
+
+
+def _migrations_are_fatal() -> bool:
+    """May a failed required migration stop the process?
+
+    Production and staging: yes. Serving without a column the code reads turns a
+    startup error into a 500 per request, which looks like a code bug and hides
+    the deploy that caused it. Development and tests: no — a half-migrated local
+    database should still boot so it can be looked at. (Review F-03.)
+    """
+    return settings.app_env.strip().lower() in {"production", "staging"}
+
+
+def _is_lock_timeout(exc: BaseException) -> bool:
+    """A lock wait that timed out (55P03) or a cancelled statement (57014)."""
+    return isinstance(
+        exc,
+        (asyncpg.exceptions.LockNotAvailableError, asyncpg.exceptions.QueryCanceledError),
+    )
+
+
+async def _apply_cdn_migrations(conn) -> None:
+    """The required CDN schema, in order. Idempotent and additive only."""
+    # Create the users table FIRST (full schema) so a fresh database has
+    # all columns before the ALTERs run and so NOTIFICATIONS_TABLE_DDL
+    # (which REFERENCES users) can be created. Idempotent on existing DBs.
+    await conn.execute(USERS_TABLE_DDL)
+    # Core CDN tables must exist before the ALTER batch below touches
+    # them; otherwise the batch aborts on a fresh database and takes
+    # the AI schema down with it.
+    await conn.execute(CORE_TABLES_DDL)
+    await conn.execute(NOTIFICATIONS_TABLE_DDL)
+    # API keys reference users — create after both (idempotent on existing DBs).
+    await conn.execute(API_KEYS_TABLE_DDL)
+    # Payout tables reference users — after users (idempotent on existing DBs).
+    await conn.execute(PAYOUTS_TABLE_DDL)
+    # Live tables reference users — after users (idempotent on existing DBs).
+    await conn.execute(LIVE_TABLES_DDL)
+    await conn.execute("""
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS verified BOOLEAN DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_customer_id VARCHAR(255);
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMP WITH TIME ZONE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code VARCHAR(20) UNIQUE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by UUID REFERENCES users(id);
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_bonus_gb FLOAT DEFAULT 0;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_secret TEXT;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_backup_codes TEXT;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_last_totp_step BIGINT;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS security_stamp TIMESTAMP WITH TIME ZONE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token_used TEXT;
+        ALTER TABLE uploads ADD COLUMN IF NOT EXISTS thumbnail_url TEXT;
+        ALTER TABLE uploads ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+        ALTER TABLE uploads ADD COLUMN IF NOT EXISTS content_hash TEXT;
+        -- DFS M1: logical folders. NULL = root (every existing upload
+        -- stays at root — no data migration). Owner-scoped uniqueness
+        -- (user_id, folder_path, filename) prevents two files with the
+        -- same name in the same folder for the same owner; existing
+        -- duplicate rows are a pre-existing-data risk resolved lazily
+        -- (rename endpoints return 409 instead of relying on the index
+        -- to reject them, so legacy duplicates keep working).
+        ALTER TABLE uploads ADD COLUMN IF NOT EXISTS folder_path VARCHAR(512);
+        CREATE INDEX IF NOT EXISTS idx_uploads_user_folder ON uploads(user_id, folder_path);
+        -- DFS M1 share links: capability URLs with expiry / password /
+        -- download cap / revocation. Only the SHA-256 of the random
+        -- token is stored (same pattern as api_keys.stream_key); the
+        -- plaintext token appears exactly once, in the create response.
+        CREATE TABLE IF NOT EXISTS share_links (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            file_id UUID NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
+            owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_hash TEXT NOT NULL UNIQUE,
+            password_hash TEXT,
+            max_downloads INTEGER,
+            download_count INTEGER NOT NULL DEFAULT 0,
+            expires_at TIMESTAMP WITH TIME ZONE,
+            revoked_at TIMESTAMP WITH TIME ZONE,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_share_links_file ON share_links(file_id);
+        CREATE INDEX IF NOT EXISTS idx_share_links_owner ON share_links(owner_id);
+        -- Live fix: the initial CREATE TABLE IF NOT EXISTS ran in production
+        -- WITHOUT this column (tests mock the DB, so the mismatch slipped
+        -- through); every live_channels query selects/inserts it → 500s.
+        ALTER TABLE live_channels ADD COLUMN IF NOT EXISTS stream_key_prefix VARCHAR(24);
+        -- Live fix: slugs were UNIQUE(tenant_id, slug) but slug-keyed
+        -- lookups (public playback, MediaMTX auth hook, viewer sessions)
+        -- are global — two tenants could shadow the same slug. Enforce a
+        -- global unique slug; conflicting rows on upgrade are a deploy
+        -- blocker to resolve manually (they cannot coexist safely).
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_live_channels_slug ON live_channels(slug);
+        CREATE INDEX IF NOT EXISTS idx_uploads_content_hash ON uploads(content_hash);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_uploads_user_idempotency ON uploads(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
+        -- Viewer hot path: every aggregate query filters analytics by
+        -- file_id and SUMs bytes over a recent time window. Without the
+        -- file_id index each poll degrades to a full-table scan as the
+        -- analytics table grows (200k viewers × events). The created_at
+        -- column lets Postgres prune old partitions of the index for
+        -- the 7-day bandwidth-history query too.
+        CREATE INDEX IF NOT EXISTS idx_analytics_file_created ON analytics(file_id, created_at DESC);
+    """)
+
+
+async def run_startup_migrations() -> None:
+    """Apply the required schema, before the app accepts requests.
+
+    Three properties (review F-03/F-04):
+
+    * **all or nothing** — the whole batch runs in one transaction, so a failure
+      leaves the database exactly as it was rather than half-migrated;
+    * **bounded** — `lock_timeout` caps a statement's wait and the batch is
+      retried with backoff, so a deploy that races a slow transaction retries
+      instead of hanging until the platform kills it;
+    * **loud** — in production and staging a required migration that still fails
+      is FATAL: log ERROR, re-raise out of the lifespan, process exits, and the
+      platform keeps the previous instance serving. The old warning-then-serve
+      behaviour turned a migration failure into per-request 500s.
+    """
+    logger.info(
+        "startup migrations: applying (lock_timeout=%sms)", MIGRATION_LOCK_TIMEOUT_MS
+    )
+    last_error: BaseException | None = None
+    for attempt in range(1, MIGRATION_ATTEMPTS + 1):
+        try:
+            pool = await get_db_pool()
+            async with pool.acquire() as conn, conn.transaction():
+                # A bound parameter, not an f-string: the static SQL audit (and
+                # the habit it enforces) is right that SQL text should never be
+                # assembled, and `set_config` takes the value as a parameter and
+                # is transaction-scoped (`is_local = true`) exactly like
+                # SET LOCAL. The audit cannot see through string formatting, and
+                # it should not have to.
+                await conn.fetchval(
+                    "SELECT set_config('lock_timeout', $1, true)",
+                    f"{MIGRATION_LOCK_TIMEOUT_MS}ms",
+                )
+                await _apply_cdn_migrations(conn)
+            logger.info("startup migrations: applied")
+            last_error = None  # a previous attempt may have failed
+            break
+        except Exception as exc:  # classified below; re-raised if fatal
+            last_error = exc
+            if not _is_lock_timeout(exc) or attempt == MIGRATION_ATTEMPTS:
+                break
+            delay = 2 ** (attempt - 1)
+            logger.warning(
+                "startup migrations: could not get a lock (attempt %d/%d), "
+                "retrying in %ss: %s",
+                attempt,
+                MIGRATION_ATTEMPTS,
+                delay,
+                type(exc).__name__,
+            )
+            await asyncio.sleep(delay)
+
+    if last_error is not None:
+        if _migrations_are_fatal():
+            logger.error(
+                "startup migrations FAILED (%s: %s) — refusing to start. The "
+                "database is unchanged (one transaction) and the previous instance "
+                "keeps serving; fix the cause and redeploy.",
+                type(last_error).__name__,
+                last_error,
+            )
+            raise RuntimeError(
+                "required startup migration failed: "
+                f"{type(last_error).__name__}: {last_error}"
+            ) from last_error
+        logger.warning(
+            "startup migrations skipped after %s: %s — serving without the schema "
+            "they add (development only)",
+            type(last_error).__name__,
+            last_error,
+        )
+
 
     # TCDN-AI: additive, idempotent schema for the coordinator. Kept in its own
     # try block so a failure in the CDN migrations can never leave the AI

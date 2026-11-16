@@ -348,6 +348,23 @@ class _RecordingConnection:
     async def execute(self, sql: str, *args: object) -> None:
         self._pool.statements.append(sql)
 
+    async def fetchval(self, sql: str, *args: object) -> None:
+        # set_config('lock_timeout', …) is the only fetchval the startup makes.
+        self._pool.statements.append(sql)
+
+    def transaction(self):
+        """The startup batch runs inside one transaction (review F-03)."""
+        conn = self
+
+        class _Tx:
+            async def __aenter__(self_inner):
+                return conn
+
+            async def __aexit__(self_inner, *exc):
+                return False
+
+        return _Tx()
+
 
 @pytest.mark.asyncio
 async def test_the_ai_schema_is_only_migrated_when_the_flag_is_on(monkeypatch):
