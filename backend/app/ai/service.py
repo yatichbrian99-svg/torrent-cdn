@@ -1470,9 +1470,8 @@ class Coordinator:
             # and it restores the same accounting in both modes.
             placed_input = int(job.prompt_tokens_estimate or 0)
             tolerance = self.settings.gateway_token_tolerance_pct
-            if (
-                placed_input > 0
-                and receipt.input_tokens > placed_input + (placed_input * tolerance // 100)
+            if placed_input > 0 and receipt.input_tokens > placed_input + (
+                placed_input * tolerance // 100
             ):
                 billed_input = placed_input
                 total = self._cost(job, billed_input, billed_output)
