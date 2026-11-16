@@ -196,10 +196,23 @@ async def run_startup_migrations():
                 -- than a server observation. The beacon is unauthenticated by
                 -- design, so its byte counters can be forged; this column is what
                 -- lets a reader tell "we measured this" from "a browser said so".
-                -- Idempotent: the backfill only ever demotes never-observed claims.
+                -- Idempotent: the backfill only ever demotes never-observed
+                -- claims, and it stays self-healing on purpose — a code
+                -- rollback writes byte rows without the column, i.e. as
+                -- verified = TRUE, and the next deploy of this code puts them
+                -- back. (Review F-06.)
                 ALTER TABLE analytics ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT TRUE;
+                -- The backfill's cost used to be one full scan of `analytics`
+                -- on EVERY boot, because the predicate matched zero rows and
+                -- Postgres had no way to know. This partial index covers only
+                -- the rows that still need demoting, so after the first deploy
+                -- it is empty and the UPDATE touches nothing. Building it once
+                -- is a single scan; paying that on every restart is not.
+                CREATE INDEX IF NOT EXISTS idx_analytics_unverified_bytes
+                    ON analytics (id)
+                    WHERE verified AND (bytes_p2p > 0 OR bytes_origin > 0);
                 UPDATE analytics SET verified = FALSE
-                 WHERE (bytes_p2p > 0 OR bytes_origin > 0) AND verified;
+                 WHERE verified AND (bytes_p2p > 0 OR bytes_origin > 0);
             """)
     except Exception as e:
         logger.warning("Startup migrations skipped (first run?): %s", e)
