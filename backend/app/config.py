@@ -223,6 +223,18 @@ class Settings(BaseSettings):
     # global limiter only paces request rate, not cumulative uploads.
     rate_limit_uploads: int = 10           # max uploads per IP per window
     rate_limit_uploads_window: int = 3600  # window in seconds (1 hour)
+    # R-11: chunk PUTs are exempt from the GLOBAL burst limiter (a real upload is
+    # dozens of back-to-back requests), and before this they had no budget of
+    # their own beyond auth + bounds. 600/min is 10 chunks/second sustained —
+    # far above a 100MB upload (25 chunks) and far below a hammer that could
+    # fill the temp disk or keep the session store hot.
+    rate_limit_chunks: int = 600           # max chunk PUTs per IP per minute
+    rate_limit_chunks_window: int = 60
+    # R-02: login attempts per IP regardless of the email in the body. Protects the
+    # bcrypt work, which the per-(IP,email) lockout cannot: a rotating address never
+    # trips that key. 30 per 15 min is well above a shared office/NAT IP's real use.
+    rate_limit_login_ip: int = 30
+    rate_limit_login_ip_window: int = 900
 
     # Scaling (see render.yaml / Dockerfile): asyncpg pool size PER gunicorn
     # worker. Keep workers × db_pool_max_size under the Supabase pooler's

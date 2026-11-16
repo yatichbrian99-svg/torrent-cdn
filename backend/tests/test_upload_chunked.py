@@ -293,6 +293,75 @@ class TestChunkedUpload:
         assert resp.json()["detail"] == "Invalid chunk index"
         self._cleanup_session(upload_id)
 
+    def test_chunk_put_has_its_own_per_ip_budget(self, client, auth_headers, mock_conn, monkeypatch):
+        """R-11: chunk PUTs are outside the global limiter, so they carry a budget.
+
+        Before this, an authenticated session could PUT chunks as fast as the
+        network allowed: no rate control on the path at all, with a temp file and
+        a session write per request.
+        """
+        monkeypatch.setattr(upload_route.settings, "rate_limit_chunks", 3)
+        monkeypatch.setattr(upload_route.settings, "rate_limit_chunks_window", 60)
+
+        async def _no_redis():
+            return None
+
+        # Exercise the in-memory fallback: the suite's Redis fixture would
+        # otherwise answer every INCR with a mock and never hit the budget.
+        monkeypatch.setattr(upload_route, "get_redis", _no_redis)
+        upload_route._chunk_requests.clear()
+        upload_id = self._create_session(client, auth_headers, mock_conn)
+        try:
+            statuses = []
+            for _ in range(4):
+                resp = client.post(
+                    f"/upload/chunk/{upload_id}/0",
+                    headers=auth_headers,
+                    files={"chunk": ("chunk-0", BytesIO(b"abc"), "application/octet-stream")},
+                )
+                statuses.append(resp.status_code)
+            assert statuses[:3] == [200, 200, 200], statuses
+            assert statuses[3] == 429, statuses
+            assert "Too many chunk uploads" in resp.json()["detail"]
+        finally:
+            upload_route._chunk_requests.clear()
+            self._cleanup_session(upload_id)
+
+    def test_the_chunk_budget_is_per_ip_not_per_session(self, client, auth_headers, mock_conn, monkeypatch):
+        """Two sessions from one host share the budget — the DoS shape."""
+        monkeypatch.setattr(upload_route.settings, "rate_limit_chunks", 2)
+        monkeypatch.setattr(upload_route.settings, "rate_limit_chunks_window", 60)
+
+        async def _no_redis():
+            return None
+
+        monkeypatch.setattr(upload_route, "get_redis", _no_redis)
+        upload_route._chunk_requests.clear()
+        first = self._create_session(client, auth_headers, mock_conn, filename="a.mp4")
+        second = self._create_session(client, auth_headers, mock_conn, filename="b.mp4")
+        try:
+            r1 = client.post(
+                f"/upload/chunk/{first}/0",
+                headers=auth_headers,
+                files={"chunk": ("chunk-0", BytesIO(b"abc"), "application/octet-stream")},
+            )
+            r2 = client.post(
+                f"/upload/chunk/{second}/0",
+                headers=auth_headers,
+                files={"chunk": ("chunk-0", BytesIO(b"abc"), "application/octet-stream")},
+            )
+            r3 = client.post(
+                f"/upload/chunk/{second}/1",
+                headers=auth_headers,
+                files={"chunk": ("chunk-1", BytesIO(b"abc"), "application/octet-stream")},
+            )
+            assert (r1.status_code, r2.status_code) == (200, 200), (r1.status_code, r2.status_code)
+            assert r3.status_code == 429
+        finally:
+            upload_route._chunk_requests.clear()
+            self._cleanup_session(first)
+            self._cleanup_session(second)
+
     def test_chunk_rejects_bad_session(self, client, auth_headers):
         resp = client.post(
             "/upload/chunk/does-not-exist/0",
