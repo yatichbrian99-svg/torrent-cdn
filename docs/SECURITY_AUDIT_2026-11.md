@@ -62,7 +62,7 @@ still there and is written down below; "Open" means untouched.
 | V-01 admin dependency accepts API keys | Fixed | `a427120` |
 | V-02 share-link quota race | Fixed | `app/routes/files.py` — one conditional `UPDATE … RETURNING` |
 | V-03 client IP from a client-supplied header | Fixed | `850b434`, `tests/test_proxy_hops.py` |
-| V-04 dependencies not pinned or hashed | **Open** | `requirements.txt` has one `==` and no hashes; `--require-hashes` is not used in the image or CI. Fixed by the `build/lockfile` PR, not here — it changes the install path of every build and needs its own revertable commit. |
+| V-04 dependencies not pinned or hashed | **Fixed** (other PR) | `c4a9c66` on `build/lockfile` — hash-locked lockfiles, `--require-hashes` in the Dockerfile and every CI install, drift gate in `backend-lint`. `tests/test_lockfile.py` |
 | V-05 actions by tag | Fixed | `34a4a77` |
 | V-06 hook secret handling | Partial | see A-06 |
 | V-07 backup codes are an unkeyed SHA-256 | **Fixed** | `86e0287` — HMAC-SHA256 under an HKDF pepper, legacy rows still verify and upgrade on use; TOTP replay refused by a monotonic per-user step claim. `tests/test_mfa.py::TestBackupCodePepper`, `::TestTotpReplayProtection` |

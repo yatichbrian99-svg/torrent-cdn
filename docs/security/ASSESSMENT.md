@@ -409,7 +409,18 @@ integrity, not a live CVE.
 `--require-hashes`; run `pip-audit` against the **image**, not a resolve. Keep the Trivy gate
 as the deployed-artefact control it already is.
 
-**Status 2026-11-15 — Open, deferred to the `build/lockfile` PR.** The fix is that PR in full:
+**Status 2026-11-15 — Fixed in `c4a9c66` (`build/lockfile`).** `requirements.lock` and
+`requirements-dev.lock` are pip-compile output with `--generate-hashes`, compiled inside
+`python:3.11.9-slim` (the lock header records the interpreter). The Dockerfile and every CI
+job that installs backend dependencies use `--require-hashes`, and
+`scripts/check_lockfile.py` fails `backend-lint` when a requirement is missing from the lock,
+when a locked version falls outside its range, when an entry has no hash, or when
+`torrentool` leaves `1.2.0`. Covered by `tests/test_lockfile.py` (13 tests, including
+drift cases). Verified by building the image locally. **Rollback:** revert that one commit;
+the Dockerfile returns to `-r requirements.txt` and the lockfiles are then unused but
+harmless.
+
+What the finding asked for and where it landed:
 `backend/requirements.lock` (hash-locked, compiled from the resolve the image actually builds
 today, with the Dockerfile's Python version), `--require-hashes` in the Dockerfile and in
 every CI job that installs backend dependencies, a CI check that fails when

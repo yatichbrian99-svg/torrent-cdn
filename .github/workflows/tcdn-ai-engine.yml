@@ -93,8 +93,8 @@ jobs:
         working-directory: backend
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
+          pip install --require-hashes -r requirements.lock
+          pip install --require-hashes -r requirements-dev.lock
 
       # Pinned to a concrete upstream tag (the release asset is .tar.zst; the
       # newer `ollama.com/download/...tgz` path 404s). Bumping this is a
