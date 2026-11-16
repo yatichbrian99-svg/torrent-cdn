@@ -70,8 +70,6 @@ _public_file_lock_key = "public_file_lock:{file_id}"
 #: A private file and an unknown id are indistinguishable here: both take the
 #: same 404 path, including the per-IP 404 counter, so this endpoint is not an
 #: existence oracle for files someone else uploaded.
-VISIBILITIES = ("public", "unlisted", "private")
-
 #: Plain-language descriptions. The dashboard shows these verbatim rather than
 #: the enum, because "unlisted" is jargon and the honest sentence — "anyone with
 #: the link can view" — is the thing an uploader needs to read before sharing.
