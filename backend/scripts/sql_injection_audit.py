@@ -2,10 +2,38 @@
 """
 SQL Injection Static Audit — CI/CD compatible.
 
-Parses every ``.py`` file under ``backend/app`` with Python's ``ast`` module
+Parses every ``.py`` file under ``backend/`` with Python's ``ast`` module
 (stdlib — no third-party dependencies) and fails the build on any database
 call whose SQL is not a plain string literal, or any dynamically-built string
 that contains SQL.
+
+Scope, and what is deliberately outside it
+------------------------------------------
+The root is ``backend/``, not ``backend/app/``: the app is not the only thing that
+sends SQL to the database. Ops and bootstrap scripts open connections and run
+DDL/DML too, so they are covered here by default — a script is not "not the
+product" once it runs against a production database.
+
+Excluded, each for a reason printed in the run output (never silently):
+
+* ``backend/tests/`` — test files contain hostile SQL *as data* on purpose
+  (injection payloads, planted queries the audit must reject). Scanning them
+  would turn the fixtures into findings.
+* ``backend/scripts/break_tests.py`` — plants an f-string SQL query on purpose,
+  in a temporary copy of a file, and asserts this audit fails on it. Excluding it
+  is what lets that control exist; the file is itself the audit's break test.
+* ``.venv/``, ``__pycache__/``, ``node_modules/`` — not this repository's code.
+
+Not covered at all (listed so the gap is on the record, not inferred):
+
+* ``*.sql`` migration files — there are none in this repository; DDL lives in
+  ``app/database.py`` string constants, which this audit resolves and checks.
+* SQL sent by the database's own tools (psql, pg_dump), by MediaMTX/MinIO/Caddy,
+  or by anything outside this repository.
+* Dynamic *identifiers* (table or column names interpolated into a statement):
+  the app has none, and this audit checks call sites and string construction, not
+  query semantics. A literal-only check cannot see one if it were introduced in
+  a constant, which is why the review also greps for identifier formatting.
 
 Why this exists
 ---------------
@@ -90,9 +118,35 @@ def _is_plain_sql_literal(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
 
+#: Keywords that can *open* a SQL statement or a statement fragment. Gate B only
+#: counts a marker that leads the string (after whitespace), because a marker in
+#: the middle of prose is not SQL: `f"the env-var update — HTTP {code}"` and
+#: `f"update {name} to {version}"` both contain "UPDATE " and are console output,
+#: not queries. Real assembled SQL in this tree always starts with the statement.
+SQL_LEADING = tuple(m.strip().upper() for m in SQL_MARKERS) + (
+    "WHERE",
+    "VALUES",
+    "SET",
+    "AND",
+)
+
+
+#: A leading keyword alone is not enough to call a string SQL: `"update {name} to
+#: {version}"` is console prose and `"PUT n env vars"` is a log line. A real
+#: statement carries a second structural keyword. Requiring both keeps Gate B off
+#: prose while still catching every assembled query this tree can produce.
+SQL_SECONDARY = ("FROM", "WHERE", "SET", "VALUES", "INTO", "TABLE", "INDEX", "KEY")
+
+
 def _contains_sql_marker(text: str) -> bool:
-    upper = text.upper()
-    return any(marker in upper for marker in SQL_MARKERS)
+    """True when a SQL statement leads the string and it has SQL structure."""
+    stripped = text.strip().upper()
+    leads = any(
+        stripped == token or stripped.startswith(token + " ") for token in SQL_LEADING
+    )
+    if not leads:
+        return False
+    return any(f" {word} " in f" {stripped} " for word in SQL_SECONDARY)
 
 
 def _dynamic_string_kind(node: ast.AST) -> str:
@@ -181,10 +235,15 @@ def audit_tree(root: str) -> list[str]:
 
     py_files: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in {"__pycache__", ".venv", "node_modules"}]
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
         for name in sorted(filenames):
-            if name.endswith(".py"):
-                py_files.append(os.path.join(dirpath, name))
+            if not name.endswith(".py"):
+                continue
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if rel in EXCLUDED_FILES:
+                continue
+            py_files.append(full)
 
     # Pass 0: parse everything once; a parse error is itself a finding.
     trees: dict[str, ast.Module] = {}
@@ -242,7 +301,36 @@ def audit_tree(root: str) -> list[str]:
     for path, tree in trees.items():
         _Finder(path, dotted_of[path], findings, _sql_arg_is_safe).visit(tree)
 
-    return findings
+    # Apply the reviewed exemptions. A finding is exempted only at an exact
+    # file:line, so moving the code re-opens it for review.
+    used: set[tuple[str, int]] = set()
+    kept: list[str] = []
+    for finding in findings:
+        matched = False
+        for rel, line in EXEMPTIONS:
+            prefix = f"{os.path.join(root, rel)}:{line}: "
+            if finding.startswith(prefix):
+                used.add((rel, line))
+                matched = True
+                break
+        if not matched:
+            kept.append(finding)
+
+    # Only a root that actually contains the exempted file can have a stale entry;
+    # auditing a fixture tree must not report the real tree's exemptions.
+    stale = sorted(
+        (rel, line)
+        for rel, line in set(EXEMPTIONS) - used
+        if os.path.exists(os.path.join(root, rel))
+    )
+    for rel, line in stale:
+        kept.append(
+            f"{os.path.join(root, rel)}:{line}: stale exemption — this site no longer "
+            "produces a finding, so remove it from EXEMPTIONS (an exemption nobody "
+            "needs hides the next one that matters)"
+        )
+
+    return kept
 
 
 class _Finder(ast.NodeVisitor):
@@ -306,8 +394,40 @@ class _Finder(ast.NodeVisitor):
                 return
 
 
+#: Directories and files outside the audit, each with the reason printed in the
+#: run output. Anything added here is a hole in the gate, so it is listed rather
+#: than filtered silently.
+EXCLUDED_DIRS = {
+    "tests": "fixtures carry hostile SQL as data on purpose",
+    "__pycache__": "not source",
+    ".venv": "not this repository's code",
+    "node_modules": "not this repository's code",
+}
+EXCLUDED_FILES = {
+    "scripts/break_tests.py": "plants an f-string query on purpose to prove this audit fails on it",
+}
+
+#: Reviewed, per-call-site exemptions, keyed by ``(path relative to backend/, line)``.
+#: The only thing this can excuse is an **identifier** interpolated into an
+#: otherwise-bound statement — Postgres cannot bind table or column names, so a
+#: statement that parameterises its *values* and formats its *identifiers* is the
+#: correct shape, not a bug. It cannot excuse a value: a value interpolated into
+#: SQL is still a finding, because the driver would never see it.
+#:
+#: Keeping the list here (not as inline comments) means granting an exemption is a
+#: diff to the gate itself, and a stale entry fails the run.
+EXEMPTIONS: dict[tuple[str, int], str] = {
+    ("scripts/canary_scan.py", 157): (
+        "identifier-only: schema, table and column names come from "
+        "information_schema for this same database and are quoted with _quote(); "
+        "the needle is bound as $1"
+    ),
+    ("scripts/canary_scan.py", 158): "same statement as line 157 — the f-string itself",
+}
+
+
 def main(argv: list[str]) -> int:
-    default_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
+    default_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     root = os.path.abspath(argv[0]) if argv else default_root
     if not os.path.isdir(root):
         print(f"Audit root not found: {root}", file=sys.stderr)
@@ -318,6 +438,11 @@ def main(argv: list[str]) -> int:
     print("=" * 60)
     print("  SQL Injection Static Audit")
     print(f"  scanning: {root}")
+    for name, reason in sorted(EXCLUDED_DIRS.items()):
+        print(f"  excluded dir:  {name}/ — {reason}")
+    for name, reason in sorted(EXCLUDED_FILES.items()):
+        print(f"  excluded file: {name} — {reason}")
+    print("  not covered:   *.sql files (none in tree), DB tools, other services")
     print("=" * 60)
     if findings:
         print(f"\n  [FAIL]  {len(findings)} finding(s):\n")

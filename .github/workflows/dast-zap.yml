@@ -23,11 +23,13 @@ name: "DAST: ZAP scan (staging-shaped stack)"
 #
 # Findings are reported as they are. The job fails on any HIGH alert and writes
 # nothing to a rules file to silence one. The single exception is alert 40018 on
-# the four paths reviewed in docs/tcdn-ai/SQLI_40018.md: it is accepted in the
-# gate (`.github/zap/summarise.py`), matched on the URL path, and every accepted
-# instance is printed with its URL. It is not an `alertFilter` job in the plan —
-# this image rejects that job's parameters and exits 2, which skipped the rest of
-# the scan instead of filtering it.
+# the **five** paths listed in `.github/zap/summarise.py` (reviewed in
+# docs/tcdn-ai/SQLI_40018.md): accepted per instance, within a per-path ceiling,
+# until 2027-01-15, and only while `backend/app/ai/store.py` keeps the digest the
+# review pinned. A new path, a higher instance count, a stale date or a changed
+# store file fails the job. Every accepted instance is printed with its URL. It is
+# not an `alertFilter` job in the plan — this image rejects that job's parameters
+# and exits 2, which skipped the rest of the scan instead of filtering it.
 on:
   pull_request:
     branches: [main]
@@ -361,6 +363,7 @@ jobs:
           set -euo pipefail
           python3 "$RUNNER_TEMP/zap/summarise.py" \
             --reports "$RUNNER_TEMP/zap/reports" \
+            --store-path backend/app/ai/store.py \
             --out "$RUNNER_TEMP/zap/reports/zap-summary.md" \
             --proxy-log "$RUNNER_TEMP/zap/reports/auth-proxy.log" \
             --proxy-log "$RUNNER_TEMP/zap/reports/auth-proxy-ai.log" \
