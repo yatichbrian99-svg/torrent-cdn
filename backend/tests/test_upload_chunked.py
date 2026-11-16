@@ -293,7 +293,7 @@ class TestChunkedUpload:
         assert resp.json()["detail"] == "Invalid chunk index"
         self._cleanup_session(upload_id)
 
-    def test_chunk_put_has_its_own_per_ip_budget(self, client, auth_headers, mock_conn, monkeypatch):
+    def test_chunk_put_has_its_own_per_account_budget(self, client, auth_headers, mock_conn, monkeypatch):
         """R-11: chunk PUTs are outside the global limiter, so they carry a budget.
 
         Before this, an authenticated session could PUT chunks as fast as the
@@ -327,8 +327,17 @@ class TestChunkedUpload:
             upload_route._chunk_requests.clear()
             self._cleanup_session(upload_id)
 
-    def test_the_chunk_budget_is_per_ip_not_per_session(self, client, auth_headers, mock_conn, monkeypatch):
-        """Two sessions from one host share the budget — the DoS shape."""
+    def test_two_users_behind_one_ip_get_their_own_budgets(
+        self, client, auth_headers, mock_conn, monkeypatch
+    ):
+        """R-11: the budget is keyed by account, so a shared IP does not starve it.
+
+        Keying by address would make every tenant of one carrier-grade NAT share a
+        ceiling sized for a single big upload — the first real upload would 429 the
+        second user.
+        """
+        from app.auth import create_access_token
+
         monkeypatch.setattr(upload_route.settings, "rate_limit_chunks", 2)
         monkeypatch.setattr(upload_route.settings, "rate_limit_chunks_window", 60)
 
@@ -337,26 +346,39 @@ class TestChunkedUpload:
 
         monkeypatch.setattr(upload_route, "get_redis", _no_redis)
         upload_route._chunk_requests.clear()
+
+        other = {
+            "Authorization": "Bearer "
+            + create_access_token({"sub": "22222222-2222-4222-8222-222222222222"})
+        }
         first = self._create_session(client, auth_headers, mock_conn, filename="a.mp4")
-        second = self._create_session(client, auth_headers, mock_conn, filename="b.mp4")
+        second = self._create_session(client, other, mock_conn, filename="b.mp4")
         try:
-            r1 = client.post(
-                f"/upload/chunk/{first}/0",
-                headers=auth_headers,
-                files={"chunk": ("chunk-0", BytesIO(b"abc"), "application/octet-stream")},
-            )
-            r2 = client.post(
-                f"/upload/chunk/{second}/0",
-                headers=auth_headers,
-                files={"chunk": ("chunk-0", BytesIO(b"abc"), "application/octet-stream")},
-            )
-            r3 = client.post(
-                f"/upload/chunk/{second}/1",
-                headers=auth_headers,
-                files={"chunk": ("chunk-1", BytesIO(b"abc"), "application/octet-stream")},
-            )
-            assert (r1.status_code, r2.status_code) == (200, 200), (r1.status_code, r2.status_code)
-            assert r3.status_code == 429
+            statuses = []
+            for upload_id, headers, index in (
+                (first, auth_headers, 0),
+                (first, auth_headers, 0),
+                (second, other, 0),
+                (second, other, 0),
+            ):
+                resp = client.post(
+                    f"/upload/chunk/{upload_id}/{index}",
+                    headers=headers,
+                    files={
+                        "chunk": (
+                            f"chunk-{index}",
+                            BytesIO(b"abc"),
+                            "application/octet-stream",
+                        )
+                    },
+                )
+                statuses.append(resp.status_code)
+            # Two each: both budgets spent, neither user blocked by the other.
+            assert statuses == [200, 200, 200, 200], statuses
+            assert set(upload_route._chunk_requests) == {
+                f"user:{self.TEST_USER['id']}",
+                "user:22222222-2222-4222-8222-222222222222",
+            }, upload_route._chunk_requests
         finally:
             upload_route._chunk_requests.clear()
             self._cleanup_session(first)
