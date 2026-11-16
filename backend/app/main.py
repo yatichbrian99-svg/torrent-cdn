@@ -151,6 +151,15 @@ async def run_startup_migrations():
                 -- column lets Postgres prune old partitions of the index for
                 -- the 7-day bandwidth-history query too.
                 CREATE INDEX IF NOT EXISTS idx_analytics_file_created ON analytics(file_id, created_at DESC);
+                -- R-10: durable webhook idempotency. Redis held the only copy of
+                -- "this event was handled", so a flush or an eviction re-applied any
+                -- event Paystack retried afterwards. Additive and ignored by every
+                -- other code path: only the webhook's already-processed check reads it.
+                CREATE TABLE IF NOT EXISTS webhook_events (
+                    event_id TEXT PRIMARY KEY,
+                    event_type TEXT,
+                    received_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+                );
             """)
     except Exception as e:
         logger.warning("Startup migrations skipped (first run?): %s", e)

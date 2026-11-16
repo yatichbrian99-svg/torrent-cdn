@@ -515,32 +515,37 @@ class TestHoldHeadroomAndDisputes:
         assert ai_env.store.ledger.invariant_ok()
 
     @pytest.mark.asyncio
-    async def test_over_hold_receipt_is_capped_and_flagged(
+    async def test_an_input_overrun_is_capped_at_the_placed_prompt(
         self, ai_env, ai_worker_factory
     ):
+        """R-08: a direct-mode receipt cannot bill input past what was placed.
+
+        This is the test that used to assert the HOLD as the only cap: a receipt
+        claiming 100 000 input tokens was billed the whole reservation, because
+        nothing but the hold bounded input on the non-gateway path. Input is now
+        bounded by the count the coordinator placed, so the overrun never reaches
+        the hold — and, importantly, it is FLAGGED, which is what feeds the
+        node-level overclaim accounting that was blind here.
+        """
         agent = await ai_worker_factory()
         placement, text, receipt = await run_encrypted_job(ai_env, agent)
         hold_micro = (await ai_env.store.get_job(placement.job_id)).hold_micro
 
-        # Far beyond any reservation: this is a real overrun, not a rounding
-        # difference. The worker cannot bill past the hold it was granted, but
-        # the excess is recorded for review instead of voiding the charge.
         result = await self._settle_with_input_tokens(
             ai_env, agent, placement, text, receipt, input_tokens=100_000
         )
         assert result.status.value == "settled"
-        assert result.total_micro == hold_micro
-        assert "settlement_exceeds_hold" in (result.reason or "")
+        assert result.total_micro < hold_micro
+        assert result.billable_input_tokens <= 40, result.billable_input_tokens
+        assert "node_overclaim" in (result.reason or "")
 
-        # H-1: the reservation must not stay open forever.
+        # The hold is still released: a flagged bill is not an unpaid one.
         assert await ai_env.store.held_micro(ai_env.account_id) == 0
         job = await ai_env.store.get_job(placement.job_id)
         assert job.status == "settled"
-        assert job.dispute_reason == "settlement_exceeds_hold"
-        assert job.total_micro == hold_micro
-        # The node delivered the completion, so it is paid — capping is a
-        # platform decision, not a reason to stiff the worker.
-        assert job.compute_micro + job.seeder_micro + job.platform_micro == hold_micro
+        assert job.dispute_reason and "node_overclaim" in job.dispute_reason
+        # The node delivered the completion, so it is paid for what it may bill.
+        assert job.compute_micro + job.seeder_micro + job.platform_micro == job.total_micro
         assert (
             ai_env.store.ledger.balance(compute_earnings(job.node_id))
             == job.compute_micro

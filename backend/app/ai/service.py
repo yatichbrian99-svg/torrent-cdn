@@ -1452,6 +1452,32 @@ class Coordinator:
                 # an under-claiming engine is a correctness signal about the
                 # node, not a reason to charge the customer more.
                 review_reason = review_reason or "node_receipt_underclaim"
+        else:
+            # R-08: direct (non-gateway) placements have no coordinator
+            # measurement of the OUTPUT — the plaintext never comes back through
+            # us — but the prompt was placed by the coordinator, which recorded
+            # its own count in job.input_tokens. Before this, a direct-mode
+            # receipt could claim up to the hold as input tokens and `overclaim`
+            # stayed False, so the node-level overclaim detector — the control
+            # that suspends a node billing above what was placed — was blind on
+            # exactly the path where nothing can be verified.
+            #
+            # The bound is the placement count, not the true token count: a
+            # customer who under-states their prompt lowers this ceiling, which
+            # costs the node revenue (it is paid for fewer input tokens than it
+            # processed) and never costs the customer more than the hold they
+            # already committed to. That is the safe direction to be wrong in,
+            # and it restores the same accounting in both modes.
+            placed_input = int(job.prompt_tokens_estimate or 0)
+            tolerance = self.settings.gateway_token_tolerance_pct
+            if (
+                placed_input > 0
+                and receipt.input_tokens > placed_input + (placed_input * tolerance // 100)
+            ):
+                billed_input = placed_input
+                total = self._cost(job, billed_input, billed_output)
+                overclaim = True
+                review_reason = review_reason or "node_overclaim"
 
         if total > job.hold_micro:
             # A worker cannot bill past the reservation placed for this job: the
