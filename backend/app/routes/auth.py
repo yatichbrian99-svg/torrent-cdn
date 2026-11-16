@@ -77,8 +77,8 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 # In-memory rate-limiting fallbacks (used only when Redis is unavailable)
 # {key: [epoch_seconds, ...]} — failed login attempts per IP+email
 _login_attempts: dict[str, list[float]] = {}
-#: R-02: {ip: [epoch, ...]} — every login attempt from an IP, whatever the email.
-_login_ip_attempts: dict[str, list[float]] = {}
+#: R-02: {ip: [epoch, ...]} — failed logins from an IP, whatever the email.
+_login_ip_failures: dict[str, list[float]] = {}
 # {ip: last_request_epoch} — forgot-password requests per IP
 _forgot_requests: dict[str, float] = {}
 # {ip: [epoch_seconds, ...]} — registration attempts per IP (account/email spam)
@@ -214,36 +214,54 @@ def _validate_email_chars(email: str) -> None:
 
 
 async def _check_login_ip_budget(ip: str, redis) -> None:
-    """R-02: bound login cost per IP, not per (IP, email).
+    """R-02: refuse a network that has already produced too many FAILED logins.
 
-    Counts ATTEMPTS, not failures: the cost being protected is the password hash,
-    which runs on every request whether the account exists or not. A generous
-    ceiling (settings.rate_limit_login_ip per window) leaves shared/NAT addresses
-    alone while making "one bcrypt per forged email" pointless.
+    Deliberately counts failures, not attempts. Counting attempts would punish the
+    two shapes that share an IP for real reasons — carrier-grade NAT and campus or
+    office egress — where twenty people signing in normally look like one host, and
+    a per-attempt ceiling low enough to bound bcrypt cost would lock out the office
+    before it inconvenienced an attacker. Failures are what an attack produces, and
+    at 100 per 15 minutes the budget is generous for a human typing a bad password
+    and tight for a spray.
+
+    The ceiling bounds sustained cost, not the first N guesses: an attacker still
+    gets handshake-sized work per new IP. The per-(IP, email) lockout below remains
+    the control that stops an individual account being guessed at.
     """
-    key = f"login_ip:{ip}"
+    key = f"login_failures_ip:{ip}"
     limits = get_settings()
-    window = limits.rate_limit_login_ip_window
+    window = limits.rate_limit_login_failures_window
     if redis is not None:
         count = await redis.get(key)
-        if count and int(count) >= limits.rate_limit_login_ip:
+        if count and int(count) >= limits.rate_limit_login_failures_per_ip:
             raise HTTPException(
                 status_code=429,
-                detail="Too many login attempts from this network. Try again later.",
+                detail="Too many failed login attempts from this network. Try again later.",
             )
-        await redis.incr(key)
-        await redis.expire(key, window)
         return
     now = time.time()
-    recent = [t for t in _login_ip_attempts.get(ip, []) if now - t < window]
-    if len(recent) >= limits.rate_limit_login_ip:
+    recent = [t for t in _login_ip_failures.get(ip, []) if now - t < window]
+    _login_ip_failures[ip] = recent
+    if len(recent) >= limits.rate_limit_login_failures_per_ip:
         raise HTTPException(
             status_code=429,
-            detail="Too many login attempts from this network. Try again later.",
+            detail="Too many failed login attempts from this network. Try again later.",
         )
+
+
+async def _record_failed_login_ip(ip: str, redis) -> None:
+    """Count one failed login against the network budget (R-02)."""
+    key = f"login_failures_ip:{ip}"
+    if redis is not None:
+        await redis.incr(key)
+        await redis.expire(key, get_settings().rate_limit_login_failures_window)
+        return
+    now = time.time()
+    window = get_settings().rate_limit_login_failures_window
+    recent = [t for t in _login_ip_failures.get(ip, []) if now - t < window]
     recent.append(now)
-    _login_ip_attempts[ip] = recent
-    enforce_max_size(_login_ip_attempts)
+    _login_ip_failures[ip] = recent
+    enforce_max_size(_login_ip_failures)
 
 
 def _prune_login_attempts(now: float) -> None:
@@ -553,10 +571,10 @@ async def login(data: UserLogin, request: Request):
     pool = await get_db_pool()
     redis = await get_redis()
 
-    # R-02: a per-IP budget that does NOT depend on the email, checked before any
-    # bcrypt work. The per-IP+email lockout below cannot bound cost on its own: an
-    # attacker who changes the address every request never trips it, and each
-    # request still pays a full hash. This is the ceiling that makes that useless.
+    # R-02: a per-IP budget over FAILED logins that does not depend on the email,
+    # checked before any bcrypt work. The per-IP+email lockout below cannot bound
+    # cost on its own: an attacker who changes the address every request never
+    # trips it, and each request still pays a full hash.
     ip = get_client_ip(request)
     await _check_login_ip_budget(ip, redis)
 
@@ -606,6 +624,9 @@ async def login(data: UserLogin, request: Request):
         if not user:
             verify_password(data.password, _DUMMY_HASH)
         if not user or not verify_password(data.password, user["password_hash"]):
+            # Count the failure twice: against the (IP, email) lockout that
+            # protects this account, and against the per-IP budget (R-02).
+            await _record_failed_login_ip(ip, redis)
             # Increment failed attempt counter (Redis primary, in-memory fallback)
             if redis is not None:
                 await redis.incr(rate_key)
