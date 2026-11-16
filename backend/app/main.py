@@ -1006,7 +1006,14 @@ async def live_health():
             "segment_discovery_active": media_pipeline_ok,
         },
         "active_channels": int(h.get("active_channels") or 0),
-        "last_error": h.get("last_error"),
+        # A stable code and a timestamp, never the monitor's raw message: this
+        # route is unauthenticated, and that string is whatever the exception
+        # carried (has included the MediaMTX URL and driver text). Same posture as
+        # the rest of this payload — booleans and codes, no internals. The message
+        # itself stays in the server log and behind
+        # live_state.get_live_monitor_error_detail() for an authenticated surface.
+        "last_error_code": h.get("last_error_code"),
+        "last_error_at": h.get("last_error_at"),
     }
 
 
