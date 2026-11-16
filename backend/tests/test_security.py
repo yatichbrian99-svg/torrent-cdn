@@ -104,7 +104,11 @@ class TestAuthSetupGating:
         resp = client.post(self.URL, headers=auth_headers, params={"email": "newadmin@example.com"})
         assert resp.status_code == 200
         assert "promoted to admin" in resp.json()["detail"]
-        mock_conn.execute.assert_called_once()
+        statements = [c.args[0] for c in mock_conn.execute.call_args_list]
+        assert any("SET is_admin = TRUE" in q for q in statements), statements
+        # R-06: the promotion rotates every earlier session token, so the caller's
+        # own pre-promotion token cannot carry the new authority.
+        assert any("security_stamp = NOW()" in q for q in statements), statements
 
     def test_setup_no_email_promotes_first_user(self, client, auth_headers, mock_conn, monkeypatch):
         """Bootstrap mode without email → promotes the first registered user."""
@@ -202,7 +206,27 @@ class TestAuthSetupGating:
         )
         assert resp.status_code == 200
         assert "promoted to admin" in resp.json()["detail"]
-        mock_conn.execute.assert_called_once()
+        statements = [c.args[0] for c in mock_conn.execute.call_args_list]
+        assert any("SET is_admin = TRUE" in q for q in statements), statements
+        assert any("security_stamp = NOW()" in q for q in statements), statements
+
+    def test_an_api_key_cannot_promote_anyone(self, client, mock_conn, monkeypatch):
+        """R-06: /auth/setup takes a session JWT only.
+
+        An admin's long-lived `tcdn_` key used to satisfy this route's dependency
+        (A-04 fixed that for /admin/*), so a leaked key could make a new admin.
+        """
+        self._enable_setup(monkeypatch, enabled=True)
+        mock_conn.fetchval.return_value = False
+        resp = client.post(
+            self.URL,
+            headers={"Authorization": "Bearer tcdn_not_a_session_token"},
+            params={"email": "attacker@example.com"},
+        )
+        assert resp.status_code == 403, resp.text
+        assert "session token" in resp.json()["detail"]
+        statements = [c.args[0] for c in mock_conn.execute.call_args_list]
+        assert not any("SET is_admin = TRUE" in q for q in statements), statements
 
 
 class TestLoginLockout:
@@ -1385,3 +1409,107 @@ class TestInMemoryRateLimitFallbacks:
         return None
 
 
+
+class TestLoginPerIpBudget:
+    """R-02: a per-IP ceiling over FAILED logins that a rotating email cannot dodge.
+
+    The existing lockout is keyed by (IP, email), which is right for account
+    protection and useless as a cost ceiling: changing the address every request
+    never trips it, yet each request still pays a full bcrypt. Failures are what an
+    attack produces, and carrier-grade NAT means successes must not count.
+    """
+
+    URL = "/auth/login"
+
+    @staticmethod
+    def _force_in_memory(monkeypatch):
+        import app.routes.auth as auth_routes
+
+        async def _no_redis():
+            return None
+
+        monkeypatch.setattr(auth_routes, "get_redis", _no_redis)
+        auth_routes._login_ip_failures.clear()
+
+    @staticmethod
+    def _limit(monkeypatch, failures: int):
+        from app.config import get_settings
+
+        monkeypatch.setattr(get_settings(), "rate_limit_login_failures_per_ip", failures)
+
+    def _fail_login(self, client, email="nobody@example.com"):
+        return client.post(self.URL, json={"email": email, "password": "WrongPass123"})
+
+    def test_a_rotating_email_hits_the_ip_ceiling(self, client, mock_conn, monkeypatch):
+        self._force_in_memory(monkeypatch)
+        self._limit(monkeypatch, 2)
+        mock_conn.fetchrow.return_value = None
+        try:
+            last = None
+            codes = []
+            for i in range(3):
+                last = self._fail_login(client, f"nobody{i}@example.com")
+                codes.append(last.status_code)
+            assert codes[:2] == [401, 401], codes
+            assert codes[2] == 429, codes
+            assert "failed login attempts from this network" in last.json()["detail"]
+        finally:
+            import app.routes.auth as auth_routes
+
+            auth_routes._login_ip_failures.clear()
+
+    def test_the_default_ceiling_survives_a_shared_ip(self, client, mock_conn, monkeypatch):
+        """A hundred failures is the shipped default; 99 wrong passwords is not it.
+
+        The ceiling exists for a spray, not for a floor of people behind one NAT, so
+        the number that ships must leave real shared-network use untouched.
+        """
+        from app.config import get_settings
+
+        assert get_settings().rate_limit_login_failures_per_ip == 100
+        self._force_in_memory(monkeypatch)
+        mock_conn.fetchrow.return_value = None
+        try:
+            for i in range(99):
+                assert self._fail_login(client, f"nobody{i}@example.com").status_code == 401
+        finally:
+            import app.routes.auth as auth_routes
+
+            auth_routes._login_ip_failures.clear()
+
+    def test_successful_logins_do_not_consume_the_budget(self, client, mock_conn, monkeypatch):
+        """The ceiling counts failures only — ten good sign-ins from one IP are free."""
+        from uuid import UUID
+
+        import app.routes.auth as auth_routes
+        from app.auth import hash_password
+
+        self._force_in_memory(monkeypatch)
+        self._limit(monkeypatch, 2)
+        mock_conn.fetchrow.return_value = {
+            "id": UUID("11111111-1111-4111-8111-111111111111"),
+            "email": "real@example.com",
+            "password_hash": hash_password("RightPass123"),
+            "verified": True,
+            "mfa_enabled": False,
+            "is_admin": False,
+        }
+        mock_conn.execute.return_value = "UPDATE 1"
+        monkeypatch.setattr(
+            auth_routes, "get_settings", lambda: type("S", (), {
+                "email_verification_required": False,
+                "mfa_required": False,
+                "rate_limit_login_failures_per_ip": 2,
+                "rate_limit_login_failures_window": 900,
+                "access_token_expire_minutes": 60,
+            })()
+        )
+        try:
+            for _ in range(10):
+                resp = client.post(
+                    self.URL, json={"email": "real@example.com", "password": "RightPass123"}
+                )
+                assert resp.status_code == 200, resp.text
+            assert not any(auth_routes._login_ip_failures.values()), auth_routes._login_ip_failures
+        finally:
+            auth_routes._login_ip_failures.clear()

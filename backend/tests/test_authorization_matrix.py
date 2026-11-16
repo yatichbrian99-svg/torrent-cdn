@@ -343,6 +343,15 @@ CLASS_RULES = [
     ),
     ("admin", "require_admin", "admin JWT: require_admin() after get_current_user_id"),
     ("api-key", "authenticate", "AI API key bearer, scope-checked in the coordinator"),
+    # R-06: /auth/setup promotes an account to admin, so it must not accept the
+    # long-lived API-key credential that require_admin already refuses. Classified
+    # as its own jwt variant rather than folded into the generic jwt rule, so a
+    # route that quietly drops back to get_current_user_id is visible here.
+    (
+        "jwt",
+        "get_current_user_id_jwt_only",
+        "session JWT only: an API key is refused outright (R-06)",
+    ),
     ("jwt", "get_current_user_id", "session JWT"),
 ]
 
@@ -415,6 +424,10 @@ class TestAuthClassRefusals:
 
     def test_public_health_answers_without_credentials(self, client):
         assert client.get("/health").status_code == 200
+
+    def test_admin_setup_refuses_an_anonymous_caller(self, client):
+        """R-06: the promotion route is a jwt route, not an open bootstrap."""
+        assert client.post("/auth/setup").status_code == 401
 
     def test_jwt_routes_refuse_an_anonymous_caller(self, client):
         for path in ("/notifications", "/auth/verification-status"):

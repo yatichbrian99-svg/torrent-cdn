@@ -73,7 +73,7 @@ Prefix: `/api/ai/v1/console`.
 | GET | `/billing/packs` | credit packs with USD credits and KES price | static, operator-editable |
 | POST | `/billing/checkout` | start a Paystack **test-mode** transaction | refuses when `TCDN_AI_PAYMENTS_LIVE` is on; returns `authorization_url` + reference |
 | GET | `/billing/checkout/{reference}` | pending / paid / failed | "paid" = the provider reference is present in the ledger (idempotency key) |
-| POST | `/billing/checkout/{reference}/simulate` | **test seam only** | refuses unless `APP_ENV` ∈ {development, test} *and* `TCDN_AI_FAKE_CHECKOUT=1` *and* the flag is on; exists so the e2e journey can complete a purchase without a provider |
+| POST | `/billing/checkout/{reference}/simulate` | **test seam only** | not registered outside `TCDN_AI_ENVIRONMENT=development` (staging and production refuse to boot with the flag on); the handler also needs `TCDN_AI_FAKE_CHECKOUT=1` and only settles a checkout row this server recorded for the calling account — exists so the e2e journey can complete a purchase without a provider |
 
 Store additions: `revoke_api_key(account_id, key_id)` (memory + Postgres), and a
 `list_api_keys(account_id)`; both filter by account and never return `key_hash`.
@@ -277,9 +277,11 @@ origin.
 
 1. Deploy the staging backend with the AI flag on and the console reachable:
    `ENABLE_TCDN_AI=true`, `TCDN_AI_PAYMENTS_LIVE` **unset**, and
-   `TCDN_AI_FAKE_CHECKOUT` **unset** unless you want the simulated checkout
-   (it only exists outside production). Set `APP_ENV=staging` so the simulated
-   seam stays available for a dry run.
+   `TCDN_AI_FAKE_CHECKOUT` **unset** — the simulated checkout is dev-only now
+   (staging and production refuse to boot with it set), so a staging dry run of
+   the money path needs a Paystack **test** key, or it stops at the packs page.
+   To exercise the simulated purchase, run the backend locally with
+   `APP_ENV=development TCDN_AI_FAKE_CHECKOUT=1`.
 2. In Vercel, create a preview deployment from `feat/tcdn-ai-console`.
    Environment variables to set on that preview only (names, no values here):
    - `NEXT_PUBLIC_API_URL` → `https://<staging-backend-host>` (the preview is a

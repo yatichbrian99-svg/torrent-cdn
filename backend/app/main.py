@@ -508,11 +508,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # Chunked-upload chunk PUTs are exempt from the GLOBAL per-IP limiter:
         # a real file legitimately ships dozens-to-hundreds of ≤4MB chunks in a
         # burst (a 100MB video = 25+ requests), which would blow the budget and
-        # 429 mid-upload. These endpoints are already protected at
-        # the route layer — JWT auth, session-ownership + index-bounds checks,
-        # per-chunk size cap — and the per-IP upload limiter (10/hour) + usage
-        # gate still apply at finalize. Session CREATION stays under the global
-        # limiter, so an attacker can't mint unbounded sessions either.
+        # 429 mid-upload. These endpoints carry their own route-layer budget
+        # instead (R-11: `_check_chunk_rate_limit`, 1200 chunk PUTs/min per account),
+        # plus JWT auth, session-ownership + index-bounds checks, a per-chunk size
+        # cap, and the per-IP upload limiter (10/hour) + usage gate at finalize.
+        # Session CREATION stays under the global limiter, so an attacker can't
+        # mint unbounded sessions either. Before R-11 this exemption was the hole:
+        # the path had no rate control of its own at all.
         #
         # The public, already-route-limited endpoints are exempt for the same
         # reason: /analytics/event (600/min route limiter), /analytics/public/*
@@ -940,6 +942,12 @@ if _ai_enabled:
     from .ai import routes_console as ai_console_routes
 
     app.include_router(ai_console_routes.router)
+    # The simulated-checkout seam is a test seam: it registers credits without a
+    # provider. Staging and production do not register the path at all (the AI
+    # settings validator also refuses to boot them with the flag on), so the
+    # production route table cannot reach it.
+    if ai_console_routes.simulation_route_enabled():
+        app.include_router(ai_console_routes.simulation_router)
     # OpenAI-compatible surface (gateway mode), mounted at the app root so an
     # unmodified OpenAI client can use base_url=".../v1". Same flag, same auth.
     from .ai import routes_openai as ai_openai_routes
@@ -1001,7 +1009,14 @@ async def live_health():
             "segment_discovery_active": media_pipeline_ok,
         },
         "active_channels": int(h.get("active_channels") or 0),
-        "last_error": h.get("last_error"),
+        # A stable code and a timestamp, never the monitor's raw message: this
+        # route is unauthenticated, and that string is whatever the exception
+        # carried (has included the MediaMTX URL and driver text). Same posture as
+        # the rest of this payload — booleans and codes, no internals. The message
+        # itself stays in the server log and behind
+        # live_state.get_live_monitor_error_detail() for an authenticated surface.
+        "last_error_code": h.get("last_error_code"),
+        "last_error_at": h.get("last_error_at"),
     }
 
 

@@ -54,15 +54,19 @@ the rollback is in Part C.
 ## Part B — staging, flag on (the console itself, optional)
 
 **Before you start:** the staging backend must have `ENABLE_TCDN_AI=true`,
-`APP_ENV=staging`, `TCDN_AI_FAKE_CHECKOUT=1`, **no** Paystack live key and
-`TCDN_AI_PAYMENTS_LIVE` unset. Use a test account on staging — the credits are
-simulated. Full deploy notes: `FRONTEND_PLAN.md` §12.
+`APP_ENV=staging`, **no** Paystack live key and `TCDN_AI_PAYMENTS_LIVE` unset.
+`TCDN_AI_FAKE_CHECKOUT` must be **unset**: the simulated checkout is
+development-only and staging now refuses to boot with it set, so B3 on staging
+needs a Paystack **test** key (`sk_test_…`). To run the simulated purchase,
+deploy the backend locally with `APP_ENV=development TCDN_AI_FAKE_CHECKOUT=1`.
+Use a test account — simulated credits are not money. Full deploy notes:
+`FRONTEND_PLAN.md` §12.
 
 | # | Do this | Expected result |
 |---|---|---|
 | B1 | Sign in to staging | An **AI** entry appears in the navbar; signed out it does not. |
 | B2 | Open `/ai` | Balance in USD with an approximate KES figure, a usage summary, service status, and a getting-started checklist that ticks off as you complete it. |
-| B3 | Open `/ai/billing` and buy the smallest pack | A visible **test mode** marker, a receipt/confirmation, and the balance going up by exactly that pack. No real charge. |
+| B3 | Open `/ai/billing` and buy the smallest pack | A visible **test mode** marker, a receipt/confirmation, and the balance going up by exactly that pack. No real charge. (With no test key configured the page still lists packs and the purchase is refused — expected; see the note above.) |
 | B4 | Open `/ai/keys`, create a key with the inference scope | The key is shown **once**, with a copy button and a warning that it will not be shown again. |
 | B5 | Reload `/ai/keys` | Only the prefix is listed; the full key is gone. The key is not in localStorage, sessionStorage or cookies (check Application → Storage). |
 | B6 | `/ai/quickstart` → "Test my key" | A successful round trip and a job id. |

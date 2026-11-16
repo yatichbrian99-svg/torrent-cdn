@@ -23,6 +23,7 @@ from ..auth import (
     create_access_token,
     decode_access_token,
     get_current_user_id,
+    get_current_user_id_jwt_only,
     get_mfa_setup_user,
     hash_api_key,
     hash_password,
@@ -75,6 +76,8 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 # In-memory rate-limiting fallbacks (used only when Redis is unavailable)
 # {key: [epoch_seconds, ...]} — failed login attempts per IP+email
 _login_attempts: dict[str, list[float]] = {}
+#: R-02: {ip: [epoch, ...]} — failed logins from an IP, whatever the email.
+_login_ip_failures: dict[str, list[float]] = {}
 # {ip: last_request_epoch} — forgot-password requests per IP
 _forgot_requests: dict[str, float] = {}
 # {ip: [epoch_seconds, ...]} — registration attempts per IP (account/email spam)
@@ -254,6 +257,57 @@ def _validate_email_chars(email: str) -> None:
     query runs."""
     if contains_control_chars(email):
         raise HTTPException(status_code=400, detail="Invalid email address")
+
+
+async def _check_login_ip_budget(ip: str, redis) -> None:
+    """R-02: refuse a network that has already produced too many FAILED logins.
+
+    Deliberately counts failures, not attempts. Counting attempts would punish the
+    two shapes that share an IP for real reasons — carrier-grade NAT and campus or
+    office egress — where twenty people signing in normally look like one host, and
+    a per-attempt ceiling low enough to bound bcrypt cost would lock out the office
+    before it inconvenienced an attacker. Failures are what an attack produces, and
+    at 100 per 15 minutes the budget is generous for a human typing a bad password
+    and tight for a spray.
+
+    The ceiling bounds sustained cost, not the first N guesses: an attacker still
+    gets handshake-sized work per new IP. The per-(IP, email) lockout below remains
+    the control that stops an individual account being guessed at.
+    """
+    key = f"login_failures_ip:{ip}"
+    limits = get_settings()
+    window = limits.rate_limit_login_failures_window
+    if redis is not None:
+        count = await redis.get(key)
+        if count and int(count) >= limits.rate_limit_login_failures_per_ip:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts from this network. Try again later.",
+            )
+        return
+    now = time.time()
+    recent = [t for t in _login_ip_failures.get(ip, []) if now - t < window]
+    _login_ip_failures[ip] = recent
+    if len(recent) >= limits.rate_limit_login_failures_per_ip:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed login attempts from this network. Try again later.",
+        )
+
+
+async def _record_failed_login_ip(ip: str, redis) -> None:
+    """Count one failed login against the network budget (R-02)."""
+    key = f"login_failures_ip:{ip}"
+    if redis is not None:
+        await redis.incr(key)
+        await redis.expire(key, get_settings().rate_limit_login_failures_window)
+        return
+    now = time.time()
+    window = get_settings().rate_limit_login_failures_window
+    recent = [t for t in _login_ip_failures.get(ip, []) if now - t < window]
+    recent.append(now)
+    _login_ip_failures[ip] = recent
+    enforce_max_size(_login_ip_failures)
 
 
 def _prune_login_attempts(now: float) -> None:
@@ -563,9 +617,15 @@ async def login(data: UserLogin, request: Request):
     pool = await get_db_pool()
     redis = await get_redis()
 
+    # R-02: a per-IP budget over FAILED logins that does not depend on the email,
+    # checked before any bcrypt work. The per-IP+email lockout below cannot bound
+    # cost on its own: an attacker who changes the address every request never
+    # trips it, and each request still pays a full hash.
+    ip = get_client_ip(request)
+    await _check_login_ip_budget(ip, redis)
+
     # Rate limiting: keyed by IP + email so an attacker can't lock out a victim's
     # account from their own IP. Redis primary, in-memory fallback when down.
-    ip = get_client_ip(request)
     rate_key = f"login_attempts:{ip}:{data.email}"
     if redis is not None:
         attempts = await redis.get(rate_key)
@@ -610,6 +670,9 @@ async def login(data: UserLogin, request: Request):
         if not user:
             verify_password(data.password, _DUMMY_HASH)
         if not user or not verify_password(data.password, user["password_hash"]):
+            # Count the failure twice: against the (IP, email) lockout that
+            # protects this account, and against the per-IP budget (R-02).
+            await _record_failed_login_ip(ip, redis)
             # Increment failed attempt counter (Redis primary, in-memory fallback)
             if redis is not None:
                 await redis.incr(rate_key)
@@ -857,7 +920,10 @@ async def setup_first_admin(
     request: Request,
     email: str | None = None,
     presented_token: str | None = Header(default=None, alias="X-Admin-Setup-Token"),
-    requester_id: UUID = Depends(get_current_user_id),
+    # R-06: a long-lived `tcdn_` API key must not be able to promote anyone. The
+    # setup route accepts a session JWT only, like every other admin-granting
+    # route (A-04). The token/flag gate below is unchanged and still required.
+    requester_id: UUID = Depends(get_current_user_id_jwt_only),
 ):
     """
     Promote a user to admin.
@@ -937,6 +1003,10 @@ async def setup_first_admin(
             await conn.execute(
                 "UPDATE users SET is_admin = TRUE WHERE email = $1", email
             )
+            # R-06: a promotion is a privilege change, so every session token
+            # minted before it is rotated — the old token must not carry the new
+            # authority, and the response already says "log in again".
+            await revoke_user_sessions(user["id"])
             logger.info("Promoted user %s (%s) to admin via /auth/setup", user["id"], email)
             return {"detail": f"User {email} promoted to admin. Log in again."}
 

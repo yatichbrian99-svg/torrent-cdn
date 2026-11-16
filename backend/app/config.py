@@ -223,6 +223,22 @@ class Settings(BaseSettings):
     # global limiter only paces request rate, not cumulative uploads.
     rate_limit_uploads: int = 10           # max uploads per IP per window
     rate_limit_uploads_window: int = 3600  # window in seconds (1 hour)
+    # R-11: chunk PUTs are exempt from the GLOBAL burst limiter (a real upload is
+    # dozens of back-to-back requests), and before this they had no budget of
+    # their own beyond auth + bounds. 600/min is 10 chunks/second sustained —
+    # far above a 100MB upload (25 chunks) and far below a hammer that could
+    # fill the temp disk or keep the session store hot.
+    # R-11: chunk PUTs per account per minute. Sized for a multi-GB file uploaded
+    # over several parallel streams (1200 × 4 MiB ≈ 4.7 GiB/min), not for browsing.
+    rate_limit_chunks: int = 1200
+    rate_limit_chunks_window: int = 60
+    # R-02: FAILED logins per IP regardless of the email in the body, so a rotating
+    # address cannot dodge the cost of the hash. Failures only, and 100 per 15 min:
+    # carrier-grade NAT and office egress put many real users on one IP, so a
+    # per-attempt or small ceiling would lock out a shared network rather than an
+    # attacker. The per-(IP,email) lockout still guards individual accounts.
+    rate_limit_login_failures_per_ip: int = 100
+    rate_limit_login_failures_window: int = 900
 
     # Scaling (see render.yaml / Dockerfile): asyncpg pool size PER gunicorn
     # worker. Keep workers × db_pool_max_size under the Supabase pooler's
@@ -366,6 +382,21 @@ def get_settings() -> Settings:
     # production bootstrap flag and production payment keys can leak into a
     # throwaway instance that anyone with a PR can reach.
     settings.is_preview = os.environ.get("IS_PULL_REQUEST", "").strip().lower() == "true"
+    # The AI console's simulated checkout settles a purchase without a payment
+    # provider. "Not production" was the old scope, which left staging — a real
+    # deployment with real accounts — able to mint credits. Development is the
+    # only environment it may exist in, and a real deployment refuses to start
+    # with it set rather than booting with a seam nobody can see.
+    if os.environ.get("TCDN_AI_FAKE_CHECKOUT", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    } and settings.strict_env:
+        raise ValueError(
+            f"TCDN_AI_FAKE_CHECKOUT is development-only (APP_ENV={settings.app_env}): "
+            "the simulated checkout credits an account without a payment provider. "
+            "Unset it, or use APP_ENV=development for the test seam."
+        )
     # Fail closed: never allow the default/placeholder JWT secret, in ANY environment.
     # An attacker who can forge JWTs can impersonate any user, including admins.
     if settings.jwt_secret == "changeme" or len(settings.jwt_secret) < 32:
