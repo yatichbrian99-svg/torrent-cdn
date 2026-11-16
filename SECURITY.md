@@ -136,6 +136,14 @@ What moves a file to `unlisted` is the owner sharing it: opening the embed dialo
 
 Object keys for uploads created since R-01 are `{160 random bits}/{file_id}/{filename}`, so a storage URL no longer names its owner (rows written before that keep `{user_id}/{file_id}/{filename}` and are untouched). Legacy rows are also backfilled to `unlisted`, not `private`: they were reachable by id before visibility existed, and retracting that on deploy would break embeds already published.
 
+### Delivery counters are client-reported, not measured
+
+`POST /analytics/event` is unauthenticated by design: a logged-out embed viewer has to be able to report that it joined, and the SDK posts byte counts with it. Those counts are therefore a **claim by the browser**, not an observation by us. The rate limits (per IP, per IP+file, a 10x-file-size magnitude bound, sampling under load) bound how much one host can claim and how fast — they do not make the claim true.
+
+`analytics.verified` records which is which: a row carrying bytes is written `verified = false`; a view/leave row, which describes a connection the CDN itself served, stays `true`. `/analytics` and `/analytics/public` return `bytes_basis: "client_reported_unverified"` alongside the counters, so nothing downstream can mistake `p2p_offload_percent` for a measurement.
+
+**These counters must never price anything.** No billing, payout, ledger or node-settlement path reads `analytics.bytes_p2p` / `bytes_origin` (a test enforces that). If a future feature wants to settle on delivery bytes, it needs server-derived counters or signed events — not this column.
+
 ### Trusted Host
 
 `TrustedHostMiddleware` with `allowed_hosts=["*"]`. In production, restrict to specific hostnames.

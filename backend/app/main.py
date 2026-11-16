@@ -192,6 +192,14 @@ async def run_startup_migrations():
                     event_type TEXT,
                     received_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
                 );
+                -- R-04 / V-09: mark which analytics rows are a CLIENT CLAIM rather
+                -- than a server observation. The beacon is unauthenticated by
+                -- design, so its byte counters can be forged; this column is what
+                -- lets a reader tell "we measured this" from "a browser said so".
+                -- Idempotent: the backfill only ever demotes never-observed claims.
+                ALTER TABLE analytics ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT TRUE;
+                UPDATE analytics SET verified = FALSE
+                 WHERE (bytes_p2p > 0 OR bytes_origin > 0) AND verified;
             """)
     except Exception as e:
         logger.warning("Startup migrations skipped (first run?): %s", e)
