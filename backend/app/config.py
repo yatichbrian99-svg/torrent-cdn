@@ -228,13 +228,17 @@ class Settings(BaseSettings):
     # their own beyond auth + bounds. 600/min is 10 chunks/second sustained —
     # far above a 100MB upload (25 chunks) and far below a hammer that could
     # fill the temp disk or keep the session store hot.
-    rate_limit_chunks: int = 600           # max chunk PUTs per IP per minute
+    # R-11: chunk PUTs per account per minute. Sized for a multi-GB file uploaded
+    # over several parallel streams (1200 × 4 MiB ≈ 4.7 GiB/min), not for browsing.
+    rate_limit_chunks: int = 1200
     rate_limit_chunks_window: int = 60
-    # R-02: login attempts per IP regardless of the email in the body. Protects the
-    # bcrypt work, which the per-(IP,email) lockout cannot: a rotating address never
-    # trips that key. 30 per 15 min is well above a shared office/NAT IP's real use.
-    rate_limit_login_ip: int = 30
-    rate_limit_login_ip_window: int = 900
+    # R-02: FAILED logins per IP regardless of the email in the body, so a rotating
+    # address cannot dodge the cost of the hash. Failures only, and 100 per 15 min:
+    # carrier-grade NAT and office egress put many real users on one IP, so a
+    # per-attempt or small ceiling would lock out a shared network rather than an
+    # attacker. The per-(IP,email) lockout still guards individual accounts.
+    rate_limit_login_failures_per_ip: int = 100
+    rate_limit_login_failures_window: int = 900
 
     # Scaling (see render.yaml / Dockerfile): asyncpg pool size PER gunicorn
     # worker. Keep workers × db_pool_max_size under the Supabase pooler's

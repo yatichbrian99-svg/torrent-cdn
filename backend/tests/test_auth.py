@@ -233,8 +233,8 @@ class TestLogin:
         # reach the verification gate this test is about.
         monkeypatch.setattr(app.routes.auth, "get_settings", lambda: type("Settings", (), {
             "email_verification_required": True,
-            "rate_limit_login_ip": 30,
-            "rate_limit_login_ip_window": 900,
+            "rate_limit_login_failures_per_ip": 100,
+            "rate_limit_login_failures_window": 900,
         })())
 
         resp = client.post(self.LOGIN_URL, json={
