@@ -50,6 +50,12 @@ _mem_last_seq: dict[str, int] = {}
 _monitor_task: asyncio.Task | None = None
 _monitor_last_ok: float = 0.0
 _monitor_last_error: str | None = None
+#: Stable code (``monitor_tick_failed:<ExceptionClass>``) and epoch seconds, for
+#: the public health probe. The raw message stays in ``_monitor_last_error`` and
+#: the log line only: it can carry a MediaMTX URL, a host name or a driver string,
+#: and /api/health/live is unauthenticated.
+_monitor_last_error_code: str | None = None
+_monitor_last_error_at: float | None = None
 
 
 def _mem() -> dict:
@@ -723,8 +729,18 @@ def get_live_monitor_health() -> dict:
         "mediamtx_configured": bool(s.mediamtx_api_url),
         "mediamtx_reachable": (time.time() - _monitor_last_ok) < 30 if _monitor_last_ok else False,
         "active_channels": len(_mem_last_seq),
-        "last_error": _monitor_last_error,
+        "last_error_code": _monitor_last_error_code,
+        "last_error_at": _monitor_last_error_at,
     }
+
+
+def get_live_monitor_error_detail() -> str | None:
+    """The raw last error, for an authenticated/admin surface or a log line.
+
+    Never expose this from a public route: the text is whatever the exception
+    carried, which has included the MediaMTX URL.
+    """
+    return _monitor_last_error
 
 
 def start_live_monitor() -> None:
@@ -744,19 +760,34 @@ def start_live_monitor() -> None:
         logger.warning("live monitor failed to start: %s", e)
 
 
-async def _monitor_loop() -> None:
+async def _monitor_tick_guarded() -> None:
+    """One monitor tick, with the failure bookkeeping the health probe reads.
+
+    Split out of the loop so the public-redaction behaviour can be exercised in a
+    single call instead of by cancelling a loop that sleeps for at least 2s.
+    """
     global _monitor_last_ok, _monitor_last_error
+    global _monitor_last_error_code, _monitor_last_error_at
+    try:
+        await _monitor_tick()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        _monitor_last_error = str(e)[:200]
+        _monitor_last_error_code = f"monitor_tick_failed:{type(e).__name__}"
+        _monitor_last_error_at = time.time()
+        logger.warning("live monitor tick error: %s", e)
+        return
+    _monitor_last_ok = time.time()
+    _monitor_last_error = None
+    _monitor_last_error_code = None
+    _monitor_last_error_at = None
+
+
+async def _monitor_loop() -> None:
     from .live_settings import get_live_settings
 
     interval = max(2, get_live_settings().monitor_interval)
     while True:
-        try:
-            await asyncio.sleep(interval)
-            await _monitor_tick()
-            _monitor_last_ok = time.time()
-            _monitor_last_error = None
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            _monitor_last_error = str(e)[:200]
-            logger.warning("live monitor tick error: %s", e)
+        await asyncio.sleep(interval)
+        await _monitor_tick_guarded()
