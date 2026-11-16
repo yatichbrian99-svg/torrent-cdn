@@ -23,6 +23,7 @@ from ..auth import (
     create_access_token,
     decode_access_token,
     get_current_user_id,
+    get_current_user_id_jwt_only,
     get_mfa_setup_user,
     hash_api_key,
     hash_password,
@@ -857,7 +858,10 @@ async def setup_first_admin(
     request: Request,
     email: str | None = None,
     presented_token: str | None = Header(default=None, alias="X-Admin-Setup-Token"),
-    requester_id: UUID = Depends(get_current_user_id),
+    # R-06: a long-lived `tcdn_` API key must not be able to promote anyone. The
+    # setup route accepts a session JWT only, like every other admin-granting
+    # route (A-04). The token/flag gate below is unchanged and still required.
+    requester_id: UUID = Depends(get_current_user_id_jwt_only),
 ):
     """
     Promote a user to admin.
@@ -937,6 +941,10 @@ async def setup_first_admin(
             await conn.execute(
                 "UPDATE users SET is_admin = TRUE WHERE email = $1", email
             )
+            # R-06: a promotion is a privilege change, so every session token
+            # minted before it is rotated — the old token must not carry the new
+            # authority, and the response already says "log in again".
+            await revoke_user_sessions(user["id"])
             logger.info("Promoted user %s (%s) to admin via /auth/setup", user["id"], email)
             return {"detail": f"User {email} promoted to admin. Log in again."}
 

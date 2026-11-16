@@ -432,26 +432,6 @@ async def get_current_user_id_jwt_only(
     return await get_current_user_id(request, credentials)
 
 
-async def get_optional_user_id(
-    credentials: HTTPAuthorizationCredentials | None = Depends(
-        HTTPBearer(auto_error=False)
-    ),
-) -> UUID | None:
-    """Optional auth dependency — returns None if no token provided.
-
-    API keys work here too: a valid tcdn_ key resolves to its owner, an invalid
-    one resolves to None (optional — never an error)."""
-    if credentials is None:
-        return None
-    token = credentials.credentials
-    if token.startswith(API_KEY_PREFIX):
-        return await _resolve_api_key_user(token)
-    payload = decode_access_token(token)
-    if payload is None or "sub" not in payload:
-        return None
-    return UUID(payload["sub"])
-
-
 async def get_mfa_setup_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security),

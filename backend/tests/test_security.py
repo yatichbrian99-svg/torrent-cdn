@@ -104,7 +104,11 @@ class TestAuthSetupGating:
         resp = client.post(self.URL, headers=auth_headers, params={"email": "newadmin@example.com"})
         assert resp.status_code == 200
         assert "promoted to admin" in resp.json()["detail"]
-        mock_conn.execute.assert_called_once()
+        statements = [c.args[0] for c in mock_conn.execute.call_args_list]
+        assert any("SET is_admin = TRUE" in q for q in statements), statements
+        # R-06: the promotion rotates every earlier session token, so the caller's
+        # own pre-promotion token cannot carry the new authority.
+        assert any("security_stamp = NOW()" in q for q in statements), statements
 
     def test_setup_no_email_promotes_first_user(self, client, auth_headers, mock_conn, monkeypatch):
         """Bootstrap mode without email → promotes the first registered user."""
@@ -202,7 +206,27 @@ class TestAuthSetupGating:
         )
         assert resp.status_code == 200
         assert "promoted to admin" in resp.json()["detail"]
-        mock_conn.execute.assert_called_once()
+        statements = [c.args[0] for c in mock_conn.execute.call_args_list]
+        assert any("SET is_admin = TRUE" in q for q in statements), statements
+        assert any("security_stamp = NOW()" in q for q in statements), statements
+
+    def test_an_api_key_cannot_promote_anyone(self, client, mock_conn, monkeypatch):
+        """R-06: /auth/setup takes a session JWT only.
+
+        An admin's long-lived `tcdn_` key used to satisfy this route's dependency
+        (A-04 fixed that for /admin/*), so a leaked key could make a new admin.
+        """
+        self._enable_setup(monkeypatch, enabled=True)
+        mock_conn.fetchval.return_value = False
+        resp = client.post(
+            self.URL,
+            headers={"Authorization": "Bearer tcdn_not_a_session_token"},
+            params={"email": "attacker@example.com"},
+        )
+        assert resp.status_code == 403, resp.text
+        assert "session token" in resp.json()["detail"]
+        statements = [c.args[0] for c in mock_conn.execute.call_args_list]
+        assert not any("SET is_admin = TRUE" in q for q in statements), statements
 
 
 class TestLoginLockout:
