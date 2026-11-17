@@ -204,7 +204,15 @@ async def run_startup_migrations() -> None:
       platform keeps the previous instance serving. The old warning-then-serve
       behaviour turned a migration failure into per-request 500s.
     """
-    logger.info(
+    # WARNING, not INFO, on purpose: these two lines are the only externally
+    # visible proof that a deploy actually applied its schema. Render's deploy
+    # log is what an operator reads after a release, and an INFO line is easy to
+    # filter out of it — while a *refused* boot leaves the previous instance
+    # serving, so green /health cannot distinguish "new code is live and
+    # migrated" from "old code is still up". Grep the deploy log for
+    # "startup migrations: applied" and, when it is missing, for the ERROR form
+    # "startup migrations FAILED".
+    logger.warning(
         "startup migrations: applying (lock_timeout=%sms)", MIGRATION_LOCK_TIMEOUT_MS
     )
     last_error: BaseException | None = None
@@ -223,7 +231,11 @@ async def run_startup_migrations() -> None:
                     f"{MIGRATION_LOCK_TIMEOUT_MS}ms",
                 )
                 await _apply_cdn_migrations(conn)
-            logger.info("startup migrations: applied")
+            logger.warning(
+                "startup migrations: applied — schema is current (attempt %d/%d)",
+                attempt,
+                MIGRATION_ATTEMPTS,
+            )
             last_error = None  # a previous attempt may have failed
             break
         except Exception as exc:  # classified below; re-raised if fatal

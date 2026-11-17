@@ -576,10 +576,12 @@ class TestFailClosedConfig:
         monkeypatch.setenv("APP_ENV", "production")
         monkeypatch.setenv("APP_URL", "https://www.torrentcdn.store")
         monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
-        # Production boot also requires an explicit host allow-list and a real
-        # hook secret now; set them so these tests exercise the admin gate only.
+        # Production boot also requires an explicit host allow-list, a real
+        # hook secret and a non-zero hop count now; set them so these tests
+        # exercise the admin gate only.
         monkeypatch.setenv("TRUSTED_HOSTS", "www.torrentcdn.store,.onrender.com")
         monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "test-hook-secret-0123456789")
+        monkeypatch.setenv("TRUSTED_PROXY_HOPS", "2")
         monkeypatch.setenv("ADMIN_SETUP_ENABLED", "true")
         monkeypatch.delenv("ADMIN_SETUP_TOKEN", raising=False)
         with pytest.raises(ValueError) as exc:
@@ -595,10 +597,12 @@ class TestFailClosedConfig:
         monkeypatch.setenv("APP_ENV", "production")
         monkeypatch.setenv("APP_URL", "https://www.torrentcdn.store")
         monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
-        # Production boot also requires an explicit host allow-list and a real
-        # hook secret now; set them so these tests exercise the admin gate only.
+        # Production boot also requires an explicit host allow-list, a real
+        # hook secret and a non-zero hop count now; set them so these tests
+        # exercise the admin gate only.
         monkeypatch.setenv("TRUSTED_HOSTS", "www.torrentcdn.store,.onrender.com")
         monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "test-hook-secret-0123456789")
+        monkeypatch.setenv("TRUSTED_PROXY_HOPS", "2")
         monkeypatch.setenv("ADMIN_SETUP_ENABLED", "true")
         monkeypatch.setenv("ADMIN_SETUP_TOKEN", "super-secret-bootstrap")
         with caplog.at_level(logging.ERROR, logger="app.config"):
@@ -624,6 +628,7 @@ class TestProductionAppUrlGuard:
         monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
         monkeypatch.setenv("TRUSTED_HOSTS", "www.torrentcdn.store,.onrender.com")
         monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "test-hook-secret-0123456789")
+        monkeypatch.setenv("TRUSTED_PROXY_HOPS", "2")
         from app.config import get_settings
         get_settings.cache_clear()
         return get_settings
@@ -766,20 +771,64 @@ class TestRenderProxyConfigGuard:
         monkeypatch.delenv("JWT_VERIFY_SECRET", raising=False)
         monkeypatch.delenv("JWT_RESET_SECRET", raising=False)
         monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)
-        for name in ("TRUSTED_PROXY_HOPS", "EDGE_PROXY_AUTH", "IS_PULL_REQUEST"):
+        # A non-zero hop count is part of a valid production boot now (0 is a
+        # refused boot unless explicitly acknowledged), so the default here is
+        # the verified Render chain and the tests below override it to 0.
+        monkeypatch.setenv("TRUSTED_PROXY_HOPS", "2")
+        monkeypatch.delenv("TRUSTED_PROXY_HOPS_ZERO_OK", raising=False)
+        for name in ("EDGE_PROXY_AUTH", "IS_PULL_REQUEST"):
             monkeypatch.delenv(name, raising=False)
         for name, value in env.items():
             monkeypatch.setenv(name, value)
         get_settings.cache_clear()
         return get_settings
 
-    def test_unset_hops_warns_about_shared_bucket(self, monkeypatch, caplog):
+    @pytest.mark.parametrize("app_env", ["production", "staging"])
+    def test_zero_hops_refuses_to_boot(self, monkeypatch, app_env):
+        """0 does not degrade per-IP limiting, it removes it: every user lands
+        in one bucket and the R-02 ceiling becomes a single global budget. A
+        warning scrolls past in a deploy log while the process keeps serving,
+        so a real deployment must refuse."""
+        get_settings = self._fresh_prod_settings(
+            monkeypatch, APP_ENV=app_env, TRUSTED_PROXY_HOPS="0"
+        )
+        with pytest.raises(ValueError) as exc:
+            get_settings()
+        assert "TRUSTED_PROXY_HOPS is 0" in str(exc.value)
+        assert "TRUSTED_PROXY_HOPS_ZERO_OK" in str(exc.value)
+        get_settings.cache_clear()
+
+    def test_unset_hops_also_refuses_to_boot(self, monkeypatch):
+        """The default IS 0, so forgetting the variable is the same failure."""
+        get_settings = self._fresh_prod_settings(monkeypatch)
+        monkeypatch.delenv("TRUSTED_PROXY_HOPS", raising=False)
+        with pytest.raises(ValueError) as exc:
+            get_settings()
+        assert "TRUSTED_PROXY_HOPS is 0" in str(exc.value)
+        get_settings.cache_clear()
+
+    def test_zero_hops_with_override_boots_and_stays_loud(self, monkeypatch, caplog):
+        """The escape hatch exists for deployments that really have no proxy
+        (CI containers, the ZAP stack). It must boot — and keep saying what it
+        costs."""
         import logging
 
-        get_settings = self._fresh_prod_settings(monkeypatch)
+        get_settings = self._fresh_prod_settings(
+            monkeypatch, TRUSTED_PROXY_HOPS="0", TRUSTED_PROXY_HOPS_ZERO_OK="true"
+        )
         with caplog.at_level(logging.WARNING, logger="app.config"):
-            get_settings()
-        assert any("TRUSTED_PROXY_HOPS is 0" in r.message for r in caplog.records)
+            settings = get_settings()
+        assert settings.trusted_proxy_hops == 0
+        assert settings.trusted_proxy_hops_zero_ok is True
+        assert any("TRUSTED_PROXY_HOPS_ZERO_OK" in r.message for r in caplog.records)
+        get_settings.cache_clear()
+
+    def test_development_does_not_need_the_gate(self, monkeypatch):
+        """Development never runs the production gates (unset hops included)."""
+        get_settings = self._fresh_prod_settings(
+            monkeypatch, APP_ENV="development", TRUSTED_PROXY_HOPS="0"
+        )
+        assert get_settings().trusted_proxy_hops == 0
         get_settings.cache_clear()
 
     def test_hops_configured_no_warning(self, monkeypatch, caplog):
@@ -842,6 +891,10 @@ class TestAppEnvFailClosed:
         monkeypatch.setenv("APP_URL", "https://www.torrentcdn.store")
         monkeypatch.setenv("TRUSTED_HOSTS", "www.torrentcdn.store,.onrender.com")
         monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "test-hook-secret-0123456789")
+        # Production/staging refuse TRUSTED_PROXY_HOPS=0; these tests are about
+        # the APP_ENV resolution, so boot with the verified chain.
+        monkeypatch.setenv("TRUSTED_PROXY_HOPS", "2")
+        monkeypatch.delenv("TRUSTED_PROXY_HOPS_ZERO_OK", raising=False)
         monkeypatch.delenv("JWT_VERIFY_SECRET", raising=False)
         monkeypatch.delenv("JWT_RESET_SECRET", raising=False)
         monkeypatch.delenv("EMAIL_VERIFICATION_REQUIRED", raising=False)

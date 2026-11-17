@@ -150,6 +150,13 @@ services:
       PAYSTACK_AMOUNT_BUSINESS: ${PAYSTACK_AMOUNT_BUSINESS:-1200000}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://frontend:3000}
       TRUSTED_HOSTS: ${TRUSTED_HOSTS:-localhost,127.0.0.1,frontend}
+      # No proxy in front of this stack, so 0 (key on the socket peer) is the
+      # right answer — it must be passed through explicitly because the app's
+      # own default is also 0 and a production-shaped run refuses that value
+      # unless the override acknowledges it. Dev (APP_ENV=development) ignores
+      # both.
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
+      TRUSTED_PROXY_HOPS_ZERO_OK: ${TRUSTED_PROXY_HOPS_ZERO_OK:-}
       # ── Live streaming ──
       MEDIAMTX_API_URL: ${MEDIAMTX_API_URL:-http://mediamtx:9997}
       MEDIAMTX_RTMP_URL: ${MEDIAMTX_RTMP_URL:-rtmp://localhost:1935}

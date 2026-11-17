@@ -106,6 +106,11 @@ jobs:
           # allow-list would accept any Host header). The smoke test talks to
           # the container over localhost.
           TRUSTED_HOSTS: "localhost,127.0.0.1,testserver,ci.torrentcdn.invalid"
+          # This container is reached directly (no proxy, no X-Forwarded-For),
+          # so TRUSTED_PROXY_HOPS=0 is the correct posture and the production
+          # boot gate has to be told so explicitly.
+          TRUSTED_PROXY_HOPS: "0"
+          TRUSTED_PROXY_HOPS_ZERO_OK: "true"
         run: |
           docker compose build backend
           APP_ENV="production" \

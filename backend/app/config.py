@@ -147,6 +147,22 @@ class Settings(BaseSettings):
     # used (never an earlier, client-influenced entry).
     trusted_proxy_hops: int = 0
 
+    # Explicit acknowledgement that this deployment really has NO proxy in
+    # front of it, so the client IP IS the socket peer and one shared
+    # rate-limit bucket is the correct (not the accidental) behaviour.
+    #
+    # Without this, production and staging REFUSE TO BOOT with
+    # TRUSTED_PROXY_HOPS=0: behind Render that collapses every user into one
+    # bucket, which silently turns the per-IP login ceiling (R-02, 100 failed
+    # logins / 15 min) into a single global budget — one attacker can spend it
+    # for everybody, and no per-network limit exists at all. A warning was not
+    # enough (it scrolls past in a deploy log and the process keeps serving).
+    #
+    # Set TRUSTED_PROXY_HOPS_ZERO_OK=true only where it is true: a CI
+    # container, the ZAP scan stack, or local docker-compose — never a Render
+    # service.
+    trusted_proxy_hops_zero_ok: bool = False
+
     # Extra proxies this deployment's OWN same-origin frontend inserts when it
     # proxies a request here (the Vercel rewrite: browser → Vercel edge →
     # Cloudflare → Render). Only applied to requests that carry a VALID
@@ -479,20 +495,40 @@ def get_settings() -> Settings:
                 "Set REDIS_URL to your managed Redis connection string in production.",
                 redis_url or "unset",
             )
+        # Settings that make a production deploy unsafe on their own. These
+        # REFUSE TO BOOT rather than logging an error: an error line scrolls past
+        # in a deploy log, while the process serving the open door keeps
+        # running. A refused deploy is noticed within seconds.
+        unsafe: list[str] = []
+
         # Per-IP rate limits resolve the client from the Nth X-Forwarded-For
-        # entry from the right (TRUSTED_PROXY_HOPS). These are warnings, not
-        # boot failures: a wrong count degrades rate limiting (everyone shares
-        # the proxy's bucket, or limits key on the wrong hop) rather than
-        # opening an attack path — the resolver itself ignores a forged leading
-        # entry, which is what made the old TRUSTED_PROXIES scheme exploitable.
+        # entry from the right (TRUSTED_PROXY_HOPS). A wrong NON-ZERO count only
+        # degrades precision (limits key on the wrong hop), so it warns; zero is
+        # different in kind — it does not degrade per-IP limiting, it removes it
+        # and leaves one global bucket — so in a real deployment zero is a boot
+        # failure unless the operator says the deployment has no proxy at all.
         if settings.trusted_proxy_hops < 1:
-            logger.warning(
-                "TRUSTED_PROXY_HOPS is %d — X-Forwarded-For is ignored and every request "
-                "is keyed on the socket peer. Behind Render (Cloudflare + Render LB) that "
-                "is Render's private proxy address, i.e. ONE shared rate-limit bucket for "
-                "all users. Set TRUSTED_PROXY_HOPS=2.",
-                settings.trusted_proxy_hops,
-            )
+            if settings.trusted_proxy_hops_zero_ok:
+                logger.warning(
+                    "TRUSTED_PROXY_HOPS is %d and TRUSTED_PROXY_HOPS_ZERO_OK is set — "
+                    "X-Forwarded-For is ignored and every request is keyed on the socket "
+                    "peer: ONE shared rate-limit bucket for all users. Correct only when "
+                    "nothing sits in front of this process (CI container, ZAP, local "
+                    "compose). A Render service behind Cloudflare must set "
+                    "TRUSTED_PROXY_HOPS=2 and drop this override.",
+                    settings.trusted_proxy_hops,
+                )
+            else:
+                unsafe.append(
+                    f"TRUSTED_PROXY_HOPS is {settings.trusted_proxy_hops} — X-Forwarded-For "
+                    "is ignored and every request is keyed on the socket peer. Behind Render "
+                    "(Cloudflare + Render LB) that is Render's private proxy address, i.e. "
+                    "ONE shared rate-limit bucket for all users: the per-IP login ceiling "
+                    "(100 failed logins / 15 min) becomes a single global budget. Set "
+                    "TRUSTED_PROXY_HOPS=2 (verified chain: client → Cloudflare → Render LB "
+                    "→ app), or set TRUSTED_PROXY_HOPS_ZERO_OK=true if this deployment "
+                    "genuinely has no proxy in front of it."
+                )
         elif settings.trusted_proxy_hops != 2:
             logger.warning(
                 "TRUSTED_PROXY_HOPS=%d — the verified Render chain (client → Cloudflare → "
@@ -505,11 +541,6 @@ def get_settings() -> Settings:
                 "cannot be identified, so they resolve to the Vercel egress hop instead of "
                 "the browser. Rate limits then bucket all proxied traffic together."
             )
-        # Settings that make a production deploy unsafe on their own. These
-        # REFUSE TO BOOT rather than logging an error: an error line scrolls past
-        # in a deploy log, while the process serving the open door keeps
-        # running. A refused deploy is noticed within seconds.
-        unsafe: list[str] = []
 
         # The MediaMTX hooks (/api/internal/mediamtx/*) are internet-reachable
         # on Render: the onrender.com subdomain is public and only the Vercel

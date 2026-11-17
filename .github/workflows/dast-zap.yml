@@ -62,8 +62,11 @@ env:
   TRUSTED_HOSTS: "localhost,127.0.0.1,testserver,zap.ci.invalid"
   # Client-IP resolution for the scanned stack: Render + Cloudflare in
   # production, but this compose stack is reachable directly, so it trusts no
-  # forwarding header and keys limits on the socket peer.
+  # forwarding header and keys limits on the socket peer. That is a REFUSED
+  # boot in production unless acknowledged, so ZAP says so explicitly — the one
+  # case the override exists for.
   TRUSTED_PROXY_HOPS: "0"
+  TRUSTED_PROXY_HOPS_ZERO_OK: "true"
   STAGING_DEPLOYMENT: "true"
   ENABLE_TCDN_AI: "true"
   TCDN_AI_ENVIRONMENT: production

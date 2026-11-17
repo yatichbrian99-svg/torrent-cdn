@@ -14,6 +14,11 @@ os.environ.setdefault("APP_ENV", "production")
 # so give it CI-shaped values instead of requiring a real deployment.
 os.environ.setdefault("TRUSTED_HOSTS", "testserver,localhost,127.0.0.1")
 os.environ.setdefault("MEDIAMTX_HOOK_SECRET", "security-audit-hook-secret-0123")
+# The audit drives the app through TestClient: no proxy, no X-Forwarded-For, so
+# 0 hops is the correct answer here and the production boot gate needs it
+# acknowledged (a real deployment sets 2).
+os.environ.setdefault("TRUSTED_PROXY_HOPS", "0")
+os.environ.setdefault("TRUSTED_PROXY_HOPS_ZERO_OK", "true")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from starlette.testclient import TestClient

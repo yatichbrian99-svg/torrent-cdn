@@ -22,10 +22,13 @@ def _fresh_settings(monkeypatch, **env: str):
     # These tests are about the money guard; APP_URL is set so the unrelated
     # production APP_URL gate (refuses to boot on localhost) stays quiet.
     monkeypatch.setenv("APP_URL", "https://torrentcdn-staging-ai.onrender.com")
-    # Production-shaped boot also requires these two; they are not what these
+    # Production-shaped boot also requires these; they are not what these
     # tests are about, so give them valid values and keep the money guard loud.
+    # (Staging has no Vercel rewrite in front of it and is reached through
+    # Cloudflare + Render, i.e. the verified 2 hops.)
     monkeypatch.setenv("TRUSTED_HOSTS", ".onrender.com")
     monkeypatch.setenv("MEDIAMTX_HOOK_SECRET", "staging-test-hook-secret-012345")
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "2")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 

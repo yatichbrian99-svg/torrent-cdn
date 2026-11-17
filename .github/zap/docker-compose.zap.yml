@@ -54,3 +54,9 @@ services:
       # responses. Raised for the scanner only — the per-key AI limiter and every
       # other throttle are untouched, so they are still scanned as shipped.
       RATE_LIMIT_GLOBAL: "20000"
+      # The scanner talks to 127.0.0.1 directly: no proxy, no X-Forwarded-For,
+      # so the socket peer IS the client. The production boot gate refuses
+      # TRUSTED_PROXY_HOPS=0 unless this deployment says it has no proxy —
+      # which is exactly the case here.
+      TRUSTED_PROXY_HOPS: "0"
+      TRUSTED_PROXY_HOPS_ZERO_OK: "true"
