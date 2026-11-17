@@ -26,6 +26,8 @@ from uuid import UUID
 
 import httpx
 
+from app.config import get_settings
+
 USER_ID = UUID("11111111-1111-4111-8111-111111111111")
 
 
@@ -156,6 +158,18 @@ class TestPaystackWebhookPaymentGate:
             },
         )
 
+    @staticmethod
+    def _plan_updates(mock_conn) -> list:
+        """Only the plan-granting statements.
+
+        The handler also writes the durable event marker (R-10), so "execute was
+        called once" is no longer the same claim as "the plan was granted once".
+        """
+        return [
+            call for call in mock_conn.execute.call_args_list
+            if "UPDATE users SET plan" in str(call.args[0])
+        ]
+
     def test_bad_signature_rejected(self, client, mock_conn):
         resp = client.post(
             self.URL,
@@ -164,7 +178,7 @@ class TestPaystackWebhookPaymentGate:
         )
         assert resp.status_code == 400
         assert "Invalid webhook signature" in resp.json()["detail"]
-        mock_conn.execute.assert_not_called()
+        assert self._plan_updates(mock_conn) == []
 
     def test_failed_charge_does_not_grant_plan(self, client, mock_conn):
         resp = self._post(client, {
@@ -172,13 +186,15 @@ class TestPaystackWebhookPaymentGate:
             "data": {
                 "id": "ch_failed",
                 "status": "failed",
+                "amount": get_settings().paystack_amount_pro,
+                "currency": get_settings().paystack_currency,
                 "plan": {"plan_code": "PLN_pro"},
                 "metadata": {"user_id": str(USER_ID), "plan": "pro"},
             },
         })
         assert resp.status_code == 200
         assert "not successful" in resp.json()["detail"]
-        mock_conn.execute.assert_not_called()  # plan NOT upgraded
+        assert self._plan_updates(mock_conn) == []  # plan NOT upgraded
 
     def test_one_time_charge_ignored(self, client, mock_conn):
         """A one-time charge has no `plan` object — not a subscription."""
@@ -192,7 +208,7 @@ class TestPaystackWebhookPaymentGate:
         })
         assert resp.status_code == 200
         assert "Not a subscription charge" in resp.json()["detail"]
-        mock_conn.execute.assert_not_called()
+        assert self._plan_updates(mock_conn) == []
 
     def test_unknown_plan_code_ignored(self, client, mock_conn):
         resp = self._post(client, {
@@ -206,7 +222,7 @@ class TestPaystackWebhookPaymentGate:
         })
         assert resp.status_code == 200
         assert "Not a subscription charge" in resp.json()["detail"]
-        mock_conn.execute.assert_not_called()
+        assert self._plan_updates(mock_conn) == []
 
     def test_missing_user_id_metadata_ignored(self, client, mock_conn):
         from app.config import get_settings
@@ -215,12 +231,14 @@ class TestPaystackWebhookPaymentGate:
             "data": {
                 "id": "ch_nouser",
                 "status": "success",
+                "amount": get_settings().paystack_amount_pro,
+                "currency": get_settings().paystack_currency,
                 "plan": {"plan_code": get_settings().paystack_plan_pro},
             },
         })
         assert resp.status_code == 200
         assert "user_id" in resp.json()["detail"].lower()
-        mock_conn.execute.assert_not_called()
+        assert self._plan_updates(mock_conn) == []
 
     def test_malformed_user_id_metadata_ignored(self, client, mock_conn):
         """A bad user_id in metadata must not 500 the webhook (Paystack retries)."""
@@ -230,13 +248,15 @@ class TestPaystackWebhookPaymentGate:
             "data": {
                 "id": "ch_bad",
                 "status": "success",
+                "amount": get_settings().paystack_amount_pro,
+                "currency": get_settings().paystack_currency,
                 "plan": {"plan_code": get_settings().paystack_plan_pro},
                 "metadata": {"user_id": "not-a-uuid", "plan": "pro"},
             },
         })
         assert resp.status_code == 200
         assert "invalid user_id" in resp.json()["detail"].lower()
-        mock_conn.execute.assert_not_called()
+        assert self._plan_updates(mock_conn) == []
 
     def test_successful_subscription_charge_grants_plan(self, client, mock_conn):
         """A settled subscription charge upgrades the plan — the plan_code from
@@ -248,15 +268,100 @@ class TestPaystackWebhookPaymentGate:
             "data": {
                 "id": "ch_ok",
                 "status": "success",
+                "amount": settings.paystack_amount_pro,
+                "currency": settings.paystack_currency,
                 "plan": {"plan_code": settings.paystack_plan_pro},
                 "metadata": {"user_id": str(USER_ID), "plan": "pro"},
             },
         })
         assert resp.status_code == 200
-        mock_conn.execute.assert_called_once()
-        args = mock_conn.execute.call_args.args
+        updates = self._plan_updates(mock_conn)
+        assert len(updates) == 1
+        args = updates[0].args
         assert args[1] == "pro"
         assert args[2] == USER_ID
+
+    def test_a_charge_that_does_not_match_the_plan_price_is_refused(
+        self, client, mock_conn
+    ):
+        """R-10: a valid signature proves the SENDER, not the amount.
+
+        A signed event naming the pro plan but paying KES 1 is exactly what a
+        test charge, a prorated invoice or a mis-set plan key produces; granting
+        on the plan_code alone would hand out the tier for the wrong money.
+        """
+        from app.config import get_settings
+        settings = get_settings()
+        resp = self._post(client, {
+            "event": "charge.success",
+            "data": {
+                "id": "ch_underpaid",
+                "status": "success",
+                "amount": 100,  # KES 1, not the pro price
+                "currency": settings.paystack_currency,
+                "plan": {"plan_code": settings.paystack_plan_pro},
+                "metadata": {"user_id": str(USER_ID), "plan": "pro"},
+            },
+        })
+        assert resp.status_code == 400
+        assert "does not match" in resp.json()["detail"]
+        assert self._plan_updates(mock_conn) == []
+
+    def test_a_charge_in_another_currency_is_refused(self, client, mock_conn):
+        from app.config import get_settings
+        settings = get_settings()
+        resp = self._post(client, {
+            "event": "charge.success",
+            "data": {
+                "id": "ch_wrong_currency",
+                "status": "success",
+                "amount": settings.paystack_amount_pro,
+                "currency": settings.paystack_currency + "x",
+                "plan": {"plan_code": settings.paystack_plan_pro},
+                "metadata": {"user_id": str(USER_ID), "plan": "pro"},
+            },
+        })
+        assert resp.status_code == 400
+        assert self._plan_updates(mock_conn) == []
+
+    def test_a_missing_amount_is_refused(self, client, mock_conn):
+        """Absent is not the same as matching — never treat 'unknown' as paid."""
+        from app.config import get_settings
+        settings = get_settings()
+        resp = self._post(client, {
+            "event": "charge.success",
+            "data": {
+                "id": "ch_no_amount",
+                "status": "success",
+                "currency": settings.paystack_currency,
+                "plan": {"plan_code": settings.paystack_plan_pro},
+                "metadata": {"user_id": str(USER_ID), "plan": "pro"},
+            },
+        })
+        assert resp.status_code == 400
+        assert self._plan_updates(mock_conn) == []
+
+    def test_the_event_marker_is_persisted_for_a_flushed_redis(
+        self, client, mock_conn, mock_redis
+    ):
+        """R-10: idempotency outlives Redis — the marker also lands in Postgres."""
+        from app.config import get_settings
+        settings = get_settings()
+        mock_conn.fetchval.return_value = None  # not seen in Postgres either
+        resp = self._post(client, {
+            "event": "charge.success",
+            "data": {
+                "id": "ch_marker",
+                "status": "success",
+                "amount": settings.paystack_amount_pro,
+                "currency": settings.paystack_currency,
+                "plan": {"plan_code": settings.paystack_plan_pro},
+                "metadata": {"user_id": str(USER_ID), "plan": "pro"},
+            },
+        })
+        assert resp.status_code == 200
+        statements = [str(c.args[0]) for c in mock_conn.execute.call_args_list]
+        assert any("INSERT INTO webhook_events" in sql for sql in statements), statements
 
     def test_non_charge_event_ignored(self, client, mock_conn):
         """Other Paystack events (invoice.create, subscription.create, ...)
@@ -266,13 +371,15 @@ class TestPaystackWebhookPaymentGate:
             "data": {
                 "id": "inv_1",
                 "status": "success",
+                "amount": get_settings().paystack_amount_pro,
+                "currency": get_settings().paystack_currency,
                 "plan": {"plan_code": "PLN_pro"},
                 "metadata": {"user_id": str(USER_ID), "plan": "pro"},
             },
         })
         assert resp.status_code == 200
         assert resp.json()["detail"] == "Webhook received"
-        mock_conn.execute.assert_not_called()
+        assert self._plan_updates(mock_conn) == []
 
     def test_malformed_json_rejected(self, client, mock_conn):
         """A well-signed but non-JSON body is a 400, not a 500."""
@@ -288,7 +395,7 @@ class TestPaystackWebhookPaymentGate:
         )
         assert resp.status_code == 400
         assert "Invalid JSON payload" in resp.json()["detail"]
-        mock_conn.execute.assert_not_called()
+        assert self._plan_updates(mock_conn) == []
 
     def test_plan_code_is_authoritative_over_metadata(self, client, mock_conn):
         """The granted tier comes from Paystack's own charge.plan.plan_code,
@@ -300,14 +407,17 @@ class TestPaystackWebhookPaymentGate:
             "data": {
                 "id": "ch_auth",
                 "status": "success",
+                "amount": settings.paystack_amount_pro,
+                "currency": settings.paystack_currency,
                 "plan": {"plan_code": settings.paystack_plan_pro},
                 # metadata says business — must be ignored
                 "metadata": {"user_id": str(USER_ID), "plan": "business"},
             },
         })
         assert resp.status_code == 200
-        mock_conn.execute.assert_called_once()
-        assert mock_conn.execute.call_args.args[1] == "pro"
+        updates = self._plan_updates(mock_conn)
+        assert len(updates) == 1
+        assert updates[0].args[1] == "pro"
 
     def test_duplicate_event_is_idempotent(self, client, mock_conn, mock_redis):
         """Redis marks an event id as processed for 24h — a retried delivery of
@@ -319,13 +429,15 @@ class TestPaystackWebhookPaymentGate:
             "data": {
                 "id": "ch_dup",
                 "status": "success",
+                "amount": get_settings().paystack_amount_pro,
+                "currency": get_settings().paystack_currency,
                 "plan": {"plan_code": get_settings().paystack_plan_pro},
                 "metadata": {"user_id": str(USER_ID), "plan": "pro"},
             },
         })
         assert resp.status_code == 200
         assert resp.json()["detail"] == "Already processed"
-        mock_conn.execute.assert_not_called()
+        assert self._plan_updates(mock_conn) == []
 
 
 class TestPlanEndingEvents:
