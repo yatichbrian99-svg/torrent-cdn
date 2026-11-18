@@ -1,187 +1,259 @@
-# Paystack test mode — the exact checklist for row 4.4
+# Paystack test mode — the production run order
 
-Row **4.4** in `docs/tcdn-ai/PUSH_CHECKLIST.md` is the only P1 row that code cannot
-close: the billing state machine, signature checks and idempotency are tested, but
-no charge has ever been through Paystack's sandbox. This is the run that closes it.
+One pass through the money paths on the **production** Render service using
+**test-mode** (`sk_test_…`) keys, so the code runs exactly where it will run for
+real while no money moves. This file is the only run order; `docs/tcdn-ai/PUSH_CHECKLIST.md`
+row 4.4 cites its results.
 
-**Nothing here is a live setting.** Everything is done in Paystack **test mode** and
-on the **staging** stack. If a step would touch live keys, live plans or the
-production Render service, it is marked and you should stop.
+**Out of scope, and not to be done here:** live keys (`sk_live_…`), enabling
+M-Pesa, or any Paystack dashboard change that affects live mode. If a step would
+need one of those, stop — the run is already complete without it.
+
+The code paths under test, for reference:
+
+| Path | What it exercises |
+|---|---|
+| `POST /billing/create-checkout` | `transaction/initialize` against a recurring plan |
+| `POST /billing/webhook` | HMAC-SHA512 signature, plan mapping, price/currency gate, durable idempotency |
+| `POST /billing/admin/reconcile` | re-verifying a real charge with Paystack and granting it exactly once |
 
 ---
 
-## 1. Keys to set on staging
+## 0. Preflight
 
-Set these on the **staging** Render service only (`render.staging.yaml` already
-declares them as `sync: false`, so the dashboard value wins). Test-mode values all
-start `sk_test_` / `pk_test_`; if a value does not, it is a live key — do not save it.
+Confirm these **before** the first charge. Every one of them has produced a
+silent failure in this integration at least once.
 
-| Variable | Where it is used | Test-mode value |
+| Setting | Required value | Why |
 |---|---|---|
-| `PAYSTACK_SECRET_KEY` | CDN checkout + `POST /billing/webhook` signature (`app/routes/billing.py`) | `sk_test_…` from the Paystack dashboard's **Settings → API Keys** (test mode) |
-| `TCDN_AI_PAYSTACK_SECRET_KEY` | TCDN-AI credit purchases + `POST /api/ai/v1/billing/webhook` (`app/ai/payments.py`) | the same `sk_test_…` is fine; a second test key works too |
-| `PAYSTACK_CURRENCY` | currency sent to `initialize` | `KES` (matches the live default) |
-| `PAYSTACK_PLAN_PRO` | plan code the CDN webhook maps to `pro` | the **test-mode** plan code (`PLN_…` created in test mode — test and live plan codes are different objects) |
-| `PAYSTACK_PLAN_BUSINESS` | plan code mapped to `business` | the test-mode `PLN_…` for Business |
-| `PAYSTACK_AMOUNT_PRO` | amount sent on initialize, in **kobo/cents** | `400000` (= KES 4,000) |
-| `PAYSTACK_AMOUNT_BUSINESS` | same | `1200000` (= KES 12,000) |
-| `ENABLE_TCDN_AI` | whether the AI webhook exists at all | `true` on staging only |
+| `PAYSTACK_SECRET_KEY` | rotated `sk_test_…` | any other value signs and verifies against live money |
+| `PAYSTACK_CURRENCY` | `KES` | the webhook compares the charge currency to this |
+| `PAYSTACK_AMOUNT_PRO` | `400000` (= KES 4,000, **minor** units) | a shilling-shaped value never detects a mismatch |
+| `PAYSTACK_AMOUNT_BUSINESS` | `1200000` (= KES 12,000) | same |
+| `PAYSTACK_PLAN_PRO` / `_BUSINESS` | the **test-mode** `PLN_…` codes | test and live plan codes are different objects |
+| Webhook URL (test mode) | `https://torrent-cdn.onrender.com/billing/webhook` | the direct origin, so the result does not depend on the Vercel proxy |
 
-Also confirm on the staging service **before** charging anything:
+Then read the deploy log for one line:
 
-- `APP_ENV=production` and `STAGING_DEPLOYMENT=true` (the second is what lets
-  staging refuse a *live* Paystack key — `app/config.py`).
-- `APP_URL` is the staging URL. The webhook path is absolute and does not depend on
-  it, but checkout `callback_url` does.
-- `JWT_SECRET` is set (not needed for the charge, needed to read `users.plan` after).
+- **Pass:** no `paystack plan amount … looks like major units` warning.
+- **Fail:** that warning at any level. Fix the units in the env and redeploy
+  before charging anything — with a shillings value the price gate can never fire.
 
-## 2. Register the webhook URLs (test mode)
+Paystack's dashboard prices must match: **Pro KES 4,000, Business KES 12,000,
+currency KES**. A plan priced in shillings produces `amount=4000` in the charge
+and every real charge is then refused.
 
-In the Paystack dashboard, test mode, **Settings → API Keys & Webhooks**:
+You also need an **admin browser session** for step 3. An admin *API key* is
+refused by design and is not a substitute.
 
-| Product | URL |
-|---|---|
-| CDN | `https://<staging-host>/billing/webhook` |
-| TCDN-AI | `https://<staging-host>/api/ai/v1/billing/webhook` |
+---
 
-Both routes verify `x-paystack-signature`, which Paystack computes as
-**HMAC-SHA512 of the raw body, keyed with the secret key** — there is no separate
-webhook secret. If the two products use two different `sk_test_…` values, both
-URLs can still be registered: Paystack signs with the key that created the charge,
-so a charge made by the AI checkout is only verifiable by the AI product's key.
-
-## 3. The test checkout (card)
-
-1. Sign in to staging as a normal user (not admin).
-2. `POST /billing/checkout` for the Pro plan from the dashboard's upgrade button.
-   Expect a `200` with a Paystack `authorization_url` on `checkout.paystack.com`.
-   A `502` here means the key or the plan code is wrong — read the backend log line
-   `Paystack checkout session failed`.
-3. Pay with Paystack's documented test card. The values Paystack currently
-   publishes (verify them on **Test Payments** in the dashboard, they change):
-   card `4084 0840 8408 4081`, any future expiry, CVV `408`, PIN `0000`,
-   OTP `123456`.
-4. Expected result, in this order:
-   - Paystack redirects to `callback_url` with `?reference=…&trxref=…`;
-   - the webhook `charge.success` arrives within seconds;
-   - `SELECT plan, plan_ends_at FROM users WHERE id = '<the account>';` shows
-     `pro` (or `business`) and a period end;
-   - the UI shows the upgraded plan without a re-login.
-
-Record: the `reference`, the `event id` from the webhook body, the time to the plan
-change, and the response body (`{"detail": "Webhook received"}`).
-
-## 4. Replay test (the same event twice)
-
-Replay the **exact** body Paystack delivered, with the same signature:
+## 1. Test-card checkout (the happy path)
 
 ```bash
-BODY='<the raw body you captured>'
-SIG=$(printf '%s' "$BODY" | openssl dgst -sha512 -hmac "$PAYSTACK_SECRET_KEY" | awk '{print $2}')
-curl -sS -i -X POST "https://<staging-host>/billing/webhook" \
-  -H "content-type: application/json" -H "x-paystack-signature: $SIG" \
-  --data-binary "$BODY"
+# as a normal, throwaway account (not admin)
+curl -sS -X POST https://torrent-cdn.onrender.com/billing/create-checkout \
+  -H "authorization: Bearer <that account's session token>" \
+  -H 'content-type: application/json' -d '{"plan":"pro"}'
 ```
 
-Expected: `200 {"detail": "Already processed"}` and **no second plan write**.
-Confirm by setting `users.plan` to `free` first, replaying, and checking it stayed
-`free` — a replay must not re-grant. Then set it back.
+Expect `200 {"url":"https://checkout.paystack.com/…"}`. Open it and pay with
+Paystack's **test card** — take the digits from the dashboard's *Test Payments*
+page, they change; do not trust a copy from memory or from this file.
 
-Two variants worth doing while you are there:
+**Pass, in this order:**
 
-- **Crash-before-marker:** with Redis flushed (`FLUSHDB` on the staging Key Value),
-  replay the event — it will be processed again, and because every handler is an
-  idempotent `UPDATE … WHERE` this must be harmless (plan stays as it was).
-- **Tampered signature:** flip one hex character in `$SIG` → expect
-  `400 Invalid webhook signature` and no write.
+1. **`INFO billing: plan granted from webhook — user=<uuid> plan=pro event_id=<id>`**
+   in the backend log. This is the positive record; it lands with #87.
+2. Paystack dashboard → the webhook delivery returns `200 {"detail":"Webhook received"}`.
+3. `SELECT plan FROM users WHERE id = '<uuid>';` → `pro`.
+4. Exactly **one** `webhook_events` row for that event id.
+5. No `billing_amount_mismatch` in the admin security-events feed.
 
-## 5. Wrong-amount test
+**Fail:**
 
-Two different behaviours, and both are the point of the test:
-
-- **CDN plan webhook:** `plan.plan_code` decides the *tier* (Paystack sets it
-  server-side, so it cannot be forged), and the event's `amount`/`currency` must
-  then match that plan's price. Send a signed `charge.success` with
-  `amount: 100` and a valid `plan.plan_code` → expect **no plan change**, a
-  `400 Charge does not match plan price`, and a `billing_amount_mismatch` event
-  naming the paid amount and the expected one.
-  - **A mismatch is terminal.** The event id is recorded before the 400, so
-    Paystack's retries get `200 Already processed` and stop. Fixing the price
-    afterwards and clicking **Retry** in the Paystack dashboard therefore grants
-    nothing. The customer has paid and holds no plan until someone acts.
-  - **Recovery is the reconcile action:**
-    `POST /billing/admin/reconcile {"reference": "<paystack reference>"}` as an
-    admin session. It re-verifies the reference with Paystack, grants the plan
-    the charge names, and is idempotent on the reference — a second call returns
-    `already_reconciled` and changes nothing. It records the actor, the amount
-    paid and the amount the plan expects. Do not fix this with a database edit:
-    the table is the only record that the grant was deliberate.
-- **TCDN-AI credits:** the coordinator re-queries
-  `GET https://api.paystack.co/transaction/verify/<reference>` and compares what
-  Paystack actually collected with the amount being credited. Send a signed event
-  whose `amount` is higher than the real charge → expect a refusal (no ledger
-  credit) and the audit row naming the mismatch. This is the check that makes a
-  signed webhook insufficient on its own.
-
-## 6. Expected ledger / state entries
-
-| Action | What must appear |
+| Seen | Cause |
 |---|---|
-| Successful Pro charge | `users.plan = 'pro'`, `plan_ends_at` set, `updated_at` moved |
-| Replayed event | nothing new; `{"detail": "Already processed"}` |
-| AI credit purchase | one `ai_ledger_entries` row: `kind = 'credit_purchase'`, positive `amount_micro`, `reference` = the Paystack reference, and the sum of all entries unchanged by a replay |
-| `subscription.not_renew` (deferred end) | plan kept until `plan_ends_at`, then `free` |
-| `subscription.disable` / `charge.failed` (immediate) | plan `free` on the spot |
-| `transfer.success` / `transfer.failed` | `payouts.status` updated, admin notified — no plan change |
-
-Every one of those is visible in `ai_ledger_entries`, `users`, `payouts` and the audit log;
-capture the rows (not screenshots) into `docs/tcdn-ai/evidence/04-billing/` so the
-checklist row can cite them.
-
-## 7. Clean up afterwards
-
-- Delete the test-mode plans you created **only** if nothing references them;
-  otherwise leave them — test-mode objects cannot charge anyone.
-- Revoke nothing: the `sk_test_` key stays on staging, which is what staging is for.
-- Roll the staging test account's plan back to `free` if you changed it.
+| `502` + `ERROR Paystack initialize failed for user … (HTTP 4xx)` | wrong key, plan code, or amount |
+| `502 Checkout failed` after a network error | `ERROR Paystack checkout session failed for user …` |
+| `200` from Paystack but plan unchanged | signature rejected (`400`) or price gate (`400`) — check the webhook delivery body |
 
 ---
 
-## M-Pesa enablement — the facts to collect
+## 2. Replay (durability, not a cache hit)
 
-Paystack enables M-Pesa per account and per country, and asks for business
-information that the code cannot supply. Collect these **before** opening the
-request, because the form asks for them in one sitting:
+Re-send the **exact** event id already handled (dashboard delivery *resend*, or
+re-POST the identical body).
 
-1. **Business identity** — legal/trading name, registration number, country
-   (Kenya), registered address, business phone and email.
-2. **Settlement** — the M-Pesa paybill/till to settle into (or confirmation that
-   Paystack settles to a bank account), settlement currency (KES), and who is the
-   authorised signatory.
-3. **Expected volume** — monthly transaction count and average ticket size in KES.
-   Use the numbers from `backend/scripts/ai_capacity_test.py` and the plan prices
-   (KES 4,000 / 12,000) as the basis, not a guess.
-4. **Refund policy** — the wording you will publish, because Paystack asks how
-   refunds are handled for M-Pesa (they are not symmetric with card refunds).
-5. **Site evidence** — the live pricing page URL, terms of service URL, and a
-   reachable contact page. Paystack reviews these.
-6. **Technical confirmation** — that the integration uses Paystack's **hosted
-   checkout** (`POST /transaction/initialize`) and the standard
-   `/transaction/verify` + signed webhook pair, i.e. no direct M-Pesa (Daraja) API
-   integration. State this explicitly; it shortens the review.
-7. **Test-mode proof** — the results of §3–§6 above, including one M-Pesa test
-   charge if the test-mode channel is already enabled for the account. If M-Pesa is
-   not yet enabled in test mode, say so; that is the reason for the request.
+**Pass:**
 
-What the request does **not** need: any code change. The webhook path, signature
-check, amount re-verification and idempotency are channel-agnostic — a card charge
-and an M-Pesa charge differ only in the `channel` field of the event, which the
-current code does not branch on.
+- the delivery returns `200 {"detail":"Already processed"}`;
+- **no** second `plan granted from webhook` line;
+- no second `webhook_events` row, and `users.plan` unchanged.
 
-## What "row 4.4 closed" looks like
+Do it twice — once as-is, and once after flushing Redis. The second run is the
+R-10 point: with Redis empty the Postgres marker still answers, so the grant is
+not re-applied. (A re-grant would be harmless for the same tier, which is why the
+log line above is the thing you actually read.)
 
-`docs/tcdn-ai/PUSH_CHECKLIST.md` 4.4 becomes `VERIFIED` only when the evidence file
-holds: the test-mode reference ids, the replay response, the wrong-amount refusal,
-the `users.plan` / `ai_ledger` rows, and one M-Pesa charge (or a written statement
-from Paystack that M-Pesa cannot be enabled for this account yet — in which case
-the row stays `PARTIAL` and says exactly that, rather than being marked done).
+Also worth one request: flip a character in `x-paystack-signature` → expect
+`400 {"detail":"Invalid webhook signature"}` and no write.
+
+---
+
+## 3. Wrong amount, then the repair
+
+The event must carry the Pro `plan_code` but an amount that is not `400000`.
+The dashboard cannot retune an existing charge, so mint the event and sign it
+locally — **signed with the test key, read without echo, and unset afterwards.**
+Never put the key on a command line or in `export KEY=…`: it lands in shell
+history and in `ps`.
+
+```bash
+# Read the key without echoing it, refuse anything that is not a test key.
+read -rs -p "Paystack TEST secret key (sk_test_…): " PAYSTACK_SECRET_KEY; echo
+case "$PAYSTACK_SECRET_KEY" in
+  sk_test_*) ;;
+  *) echo "not a test key — aborting"; unset PAYSTACK_SECRET_KEY; exit 1 ;;
+esac
+
+export PAYSTACK_SECRET_KEY
+PRO_PLAN_CODE=PLN_test_pro      # the test-mode Pro plan code
+USER_ID=<the account's uuid>    # the throwaway account from step 1
+HOST=https://torrent-cdn.onrender.com
+
+python3 - <<'EOF'
+import hashlib, hmac, json, os, urllib.error, urllib.request
+
+body = json.dumps({
+    "event": "charge.success",
+    "data": {
+        "id": "test-mismatch-1",             # fixed id: replays step 2's check too
+        "status": "success",
+        "plan": {"plan_code": os.environ["PRO_PLAN_CODE"]},
+        "amount": 100,                       # KES 1.00 — deliberately wrong
+        "currency": "KES",
+        "metadata": {"user_id": os.environ["USER_ID"]},
+    },
+}).encode()
+
+sig = hmac.new(
+    os.environ["PAYSTACK_SECRET_KEY"].encode(), body, hashlib.sha512
+).hexdigest()
+
+req = urllib.request.Request(
+    os.environ["HOST"] + "/billing/webhook",
+    data=body,
+    headers={"content-type": "application/json", "x-paystack-signature": sig},
+)
+try:
+    r = urllib.request.urlopen(req)
+    print(r.status, r.read().decode())
+except urllib.error.HTTPError as e:
+    print(e.code, e.read().decode())
+EOF
+
+unset PAYSTACK_SECRET_KEY
+```
+
+**Pass:**
+
+- HTTP **400** `{"detail":"Charge does not match plan price"}`;
+- `ERROR Paystack charge.success for plan pro (…) does not match the price: paid=100 'KES' expected=400000 'KES' — refusing to grant`;
+- security-events feed shows `billing_amount_mismatch` with `plan=pro paid=100 'KES' expected=400000`;
+- `users.plan` **unchanged**, and a `webhook_events` row **written** — that is why
+  Paystack's retries stop rather than loop. A mismatch is terminal by design.
+
+Repeat with the amount right and the currency `NGN`: same 400. A gate that only
+compares amounts is exactly the bug this catches.
+
+**Then repair it the sanctioned way** (this is the F-05 recovery path, and the
+reason #87 exists). Use a reference Paystack really charged in test mode:
+
+```bash
+curl -sS -X POST https://torrent-cdn.onrender.com/billing/admin/reconcile \
+  -H "authorization: Bearer <admin session token>" \
+  -H 'content-type: application/json' -d '{"reference":"<test reference>"}'
+```
+
+- **Pass:** `granted: true`, `already_reconciled: false`, `amount_minor` is what
+  Paystack actually collected, plus
+  `INFO billing: plan granted by reconcile — user=<uuid> plan=pro reference=<ref>`
+  and a `billing_reconciled` feed entry naming the actor and both amounts.
+- **Second call:** `granted: false, already_reconciled: true`, no second grant —
+  the `billing_reconciliations` row is the exactly-once claim.
+- **Fail (correctly refusing):** `404 Unknown Paystack reference`;
+  `409 Paystack reports status '…'` for an unsettled charge;
+  `409 Charge does not name a subscription plan this deployment sells`;
+  `409 Charge carries no user_id metadata`. Each is the provider being the
+  authority, not an outage.
+- Do **not** repair a mismatch with a database edit: the reconcile row is the only
+  record that the grant was deliberate.
+
+---
+
+## 4. Renewal and plan-ending events
+
+Same signed-POST method as step 3, with `id` values of their own:
+
+| Event | Payload | Pass |
+|---|---|---|
+| Renewal charge | `charge.success`, **new** `id`, Business plan code, `amount: 1200000` | `200 {"detail":"Webhook received"}`, plan becomes/stays `business`, one new `webhook_events` row, one `plan granted from webhook` line |
+| Overpaid renewal (proration) | `amount: 1300000` | accepted — the gate refuses underpayment only (`paid < expected`) |
+| Failed renewal | `invoice.payment_failed` with the same `metadata` | `200 {"detail":"Plan ending recorded"}`, `users.plan = 'free'` immediately |
+| Cancelled renewal | `subscription.not_renew` | access kept until `plan_ends_at`, then `free` — a *deferred* end, not an immediate one |
+| Payout status | `transfer.success` / `transfer.failed` matching a `payouts.transfer_code` | `payouts.status` updated, admin notified, **no** plan change |
+
+**Fail:** a `500` from `/billing/webhook` on any of these. Paystack retries a 500,
+so treat it as a fail even when the state happened to change — and
+`log: warning "Paystack <event> with no identifiable account — ignoring"` means
+the metadata was missing, not that the handler worked.
+
+---
+
+## 5. What the run must leave behind
+
+| Action | Evidence |
+|---|---|
+| Pro test-card charge | `plan granted from webhook` line, `users.plan = 'pro'`, one `webhook_events` row |
+| Replay (Redis warm and flushed) | `Already processed`, no second grant line, no second row |
+| Wrong amount | 400 + `billing_amount_mismatch` + `webhook_events` row, plan untouched |
+| Reconcile | `granted: true` then `already_reconciled: true`, `billing_reconciled` row + log line |
+| Renewal / ending events | the state transitions in §4 |
+
+Capture the **rows and log lines** (not screenshots) next to the reference ids in
+`docs/tcdn-ai/evidence/04-billing/`. Row 4.4 in `PUSH_CHECKLIST.md` becomes
+`VERIFIED` only when that evidence set exists; if M-Pesa cannot be enabled for
+the account, the row stays `PARTIAL` and says so.
+
+## 6. Clean up
+
+- `DELETE FROM webhook_events WHERE event_id LIKE 'test-%';` and
+  `DELETE FROM billing_reconciliations WHERE reference LIKE 'test%';` to remove
+  the minted events (the real test-card charge's rows stay; they are history).
+- Roll the throwaway account back to `free` if you changed it.
+- Leave the test-mode plans and the `sk_test_` key in place — that is what they
+  are for. Nothing in this run can charge anyone.
+
+---
+
+## Appendix — M-Pesa enablement facts (unchanged, still not code)
+
+Paystack enables M-Pesa per account and per country and asks for information the
+repository cannot supply. Collect it before opening the request:
+
+1. Business identity — legal/trading name, registration number, country (Kenya),
+   registered address, phone, email.
+2. Settlement — the M-Pesa paybill/till to settle into (or bank-account
+   settlement confirmation), currency KES, authorised signatory.
+3. Expected volume — monthly transaction count and average ticket, based on
+   `backend/scripts/ai_capacity_test.py` and the KES 4,000 / 12,000 prices.
+4. Refund policy wording — M-Pesa refunds are not symmetric with card refunds.
+5. Site evidence — live pricing, terms of service and a reachable contact page.
+6. Technical confirmation — hosted checkout (`transaction/initialize`) plus
+   `/transaction/verify` and the signed webhook; **no** direct Daraja integration.
+7. Test-mode proof — the §1–§4 results, and one M-Pesa test charge if the channel
+   is already enabled in test mode.
+
+No code change is needed: card and M-Pesa charges differ only in the event's
+`channel` field, which the current code does not branch on.
