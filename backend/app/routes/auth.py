@@ -78,6 +78,9 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 _login_attempts: dict[str, list[float]] = {}
 #: R-02: {ip: [epoch, ...]} — failed logins from an IP, whatever the email.
 _login_ip_failures: dict[str, list[float]] = {}
+#: R-02 follow-up: {email: [epoch, ...]} — failed logins for an account, whatever
+#: the address. Bounds a distributed guess, which the per-(IP, email) key cannot.
+_login_email_failures: dict[str, list[float]] = {}
 # {ip: last_request_epoch} — forgot-password requests per IP
 _forgot_requests: dict[str, float] = {}
 # {ip: [epoch_seconds, ...]} — registration attempts per IP (account/email spam)
@@ -293,6 +296,72 @@ async def _check_login_ip_budget(ip: str, redis) -> None:
             status_code=429,
             detail="Too many failed login attempts from this network. Try again later.",
         )
+
+
+async def _check_login_email_budget(email: str, redis, ip: str = "") -> None:
+    """R-02 follow-up: bound failed guesses against ONE account, from anywhere.
+
+    The per-(IP, email) lockout protects an account from a single address, and the
+    per-IP budget protects a network. Neither bounds the case in between: an
+    attacker who rotates addresses gets five fresh guesses per address against the
+    same account, for ever. This counter is keyed on the email alone, so those
+    guesses share one budget.
+
+    The tradeoff is explicit: hitting the ceiling also locks out the real owner
+    for the window, so an attacker can deny a known account for 15 minutes at a
+    time. That is why the number (20) is well above a human's typos, why the
+    counter is cleared by a successful password check, and why hitting it is
+    recorded as a security event — a targeted lockout should be visible, not
+    silent.
+    """
+    limits = get_settings()
+    key = f"login_failures_email:{email}"
+    if redis is not None:
+        count = await redis.get(key)
+        if count and int(count) >= limits.rate_limit_login_failures_per_email:
+            record_event("login_email_budget_hit", detail=email, ip=ip)
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts for this account. Try again later.",
+            )
+        return
+    now = time.time()
+    window = limits.rate_limit_login_failures_email_window
+    recent = [t for t in _login_email_failures.get(email, []) if now - t < window]
+    _login_email_failures[email] = recent
+    if len(recent) >= limits.rate_limit_login_failures_per_email:
+        record_event("login_email_budget_hit", detail=email, ip=ip)
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed login attempts for this account. Try again later.",
+        )
+
+
+async def _record_failed_login_email(email: str, redis) -> None:
+    """Count one failed login against the account's budget (R-02 follow-up)."""
+    key = f"login_failures_email:{email}"
+    window = get_settings().rate_limit_login_failures_email_window
+    if redis is not None:
+        await redis.incr(key)
+        await redis.expire(key, window)
+        return
+    now = time.time()
+    recent = [t for t in _login_email_failures.get(email, []) if now - t < window]
+    recent.append(now)
+    _login_email_failures[email] = recent
+    enforce_max_size(_login_email_failures)
+
+
+async def _clear_login_email_budget(email: str, redis) -> None:
+    """The password was right: this account is not being guessed at right now."""
+    key = f"login_failures_email:{email}"
+    if redis is not None:
+        try:
+            await redis.delete(key)
+        except Exception:
+            pass
+        return
+    _login_email_failures.pop(email, None)
 
 
 async def _record_failed_login_ip(ip: str, redis) -> None:
@@ -623,6 +692,7 @@ async def login(data: UserLogin, request: Request):
     # trips it, and each request still pays a full hash.
     ip = get_client_ip(request)
     await _check_login_ip_budget(ip, redis)
+    await _check_login_email_budget(data.email, redis, ip)
 
     # Rate limiting: keyed by IP + email so an attacker can't lock out a victim's
     # account from their own IP. Redis primary, in-memory fallback when down.
@@ -670,9 +740,12 @@ async def login(data: UserLogin, request: Request):
         if not user:
             verify_password(data.password, _DUMMY_HASH)
         if not user or not verify_password(data.password, user["password_hash"]):
-            # Count the failure twice: against the (IP, email) lockout that
-            # protects this account, and against the per-IP budget (R-02).
+            # Count the failure against all three keys: the (IP, email) lockout
+            # that protects this account from this address, the per-IP budget
+            # (R-02) and the per-account budget that a rotating address cannot
+            # dodge (R-02 follow-up).
             await _record_failed_login_ip(ip, redis)
+            await _record_failed_login_email(data.email, redis)
             # Increment failed attempt counter (Redis primary, in-memory fallback)
             if redis is not None:
                 await redis.incr(rate_key)
@@ -703,6 +776,7 @@ async def login(data: UserLogin, request: Request):
         await redis.delete(rate_key)
     else:
         _login_attempts.pop(rate_key, None)
+    await _clear_login_email_budget(data.email, redis)
 
     # Second-factor gate: MFA-enabled accounts get a SHORT-LIVED mfa_token
     # instead of a session token. The real access token is only minted at

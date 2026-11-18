@@ -1501,6 +1501,8 @@ class TestLoginPerIpBudget:
                 "mfa_required": False,
                 "rate_limit_login_failures_per_ip": 2,
                 "rate_limit_login_failures_window": 900,
+                "rate_limit_login_failures_per_email": 20,
+                "rate_limit_login_failures_email_window": 900,
                 "access_token_expire_minutes": 60,
             })()
         )

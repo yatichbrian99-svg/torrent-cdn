@@ -239,6 +239,16 @@ class Settings(BaseSettings):
     # attacker. The per-(IP,email) lockout still guards individual accounts.
     rate_limit_login_failures_per_ip: int = 100
     rate_limit_login_failures_window: int = 900
+    # R-02 follow-up: FAILED logins per ACCOUNT, whatever address they come from.
+    # The per-IP budget bounds one network; it cannot bound a rotating one, and the
+    # per-(IP, email) lockout gives every new address five more guesses. Keyed on
+    # the email alone, this is what actually caps a distributed guess against one
+    # account. Higher than the per-network ceiling on purpose: a victim whose
+    # account hits this is locked out for the window too, so the number has to be
+    # far above a human's typos and low enough that 20 guesses is all an attacker
+    # gets. Cleared on a successful password check.
+    rate_limit_login_failures_per_email: int = 20
+    rate_limit_login_failures_email_window: int = 900
 
     # Scaling (see render.yaml / Dockerfile): asyncpg pool size PER gunicorn
     # worker. Keep workers × db_pool_max_size under the Supabase pooler's
