@@ -189,6 +189,23 @@ class CheckoutResponse(BaseModel):
     url: str
 
 
+class ReconcileRequest(BaseModel):
+    """A Paystack reference a staff member believes was paid but not granted."""
+
+    reference: str
+
+
+class ReconcileResponse(BaseModel):
+    reference: str
+    tier: str
+    granted: bool
+    already_reconciled: bool
+    amount_minor: int
+    currency: str
+    expected_amount: int
+    reconciled_at: str | None = None
+
+
 class UploadSessionRequest(BaseModel):
     """Create a chunked-upload session (client-side chunking fallback through the
     same-origin Vercel proxy — each chunk stays under the proxy's ~4.5MB body cap)."""

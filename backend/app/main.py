@@ -186,6 +186,19 @@ async def _apply_cdn_migrations(conn) -> None:
             event_type TEXT,
             received_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
         );
+        -- Review F-05: the ledger of charges a staff member reconciled by hand.
+        -- The reference is the primary key, so the grant is exactly once — a
+        -- double click, a retry or two admins racing all resolve to one row.
+        -- Additive; nothing else reads it.
+        CREATE TABLE IF NOT EXISTS billing_reconciliations (
+            id BIGSERIAL PRIMARY KEY,
+            reference TEXT NOT NULL UNIQUE,
+            tier TEXT NOT NULL,
+            amount_minor BIGINT NOT NULL DEFAULT 0,
+            currency TEXT NOT NULL DEFAULT '',
+            reconciled_by UUID REFERENCES users(id),
+            reconciled_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
     """)
 
 

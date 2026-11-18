@@ -21,6 +21,7 @@ Security gates under test (regression for the free-upgrade bypass):
 import hashlib
 import hmac
 import json
+import logging
 from unittest.mock import MagicMock
 from uuid import UUID
 
@@ -258,9 +259,10 @@ class TestPaystackWebhookPaymentGate:
         assert "invalid user_id" in resp.json()["detail"].lower()
         assert self._plan_updates(mock_conn) == []
 
-    def test_successful_subscription_charge_grants_plan(self, client, mock_conn):
+    def test_successful_subscription_charge_grants_plan(self, client, mock_conn, caplog):
         """A settled subscription charge upgrades the plan — the plan_code from
         Paystack's own charge object (not client metadata) is authoritative."""
+        caplog.set_level(logging.INFO, logger="app.routes.billing")
         from app.config import get_settings
         settings = get_settings()
         resp = self._post(client, {
@@ -280,6 +282,15 @@ class TestPaystackWebhookPaymentGate:
         args = updates[0].args
         assert args[1] == "pro"
         assert args[2] == USER_ID
+
+        # The grant is logged at INFO so a live run has a positive record to
+        # compare a replay against — user, plan and event id, nothing else.
+        grants = [
+            r.getMessage() for r in caplog.records if "plan granted from webhook" in r.getMessage()
+        ]
+        assert len(grants) == 1, [r.getMessage() for r in caplog.records]
+        assert str(USER_ID) in grants[0] and "pro" in grants[0] and "ch_ok" in grants[0]
+        assert "@" not in grants[0], "no email in the grant log line"
 
     def test_a_charge_that_does_not_match_the_plan_price_is_refused(
         self, client, mock_conn

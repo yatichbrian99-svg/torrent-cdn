@@ -29,8 +29,15 @@ from ..auth import get_current_user_id
 from ..checkout_url import is_safe_checkout_url
 from ..config import get_settings
 from ..database import get_db_pool, get_redis
-from ..models import BillingStatus, CheckoutRequest, CheckoutResponse
+from ..models import (
+    BillingStatus,
+    CheckoutRequest,
+    CheckoutResponse,
+    ReconcileRequest,
+    ReconcileResponse,
+)
 from ..security_events import record as record_money_event
+from .admin import require_admin_jwt
 
 VALID_PLANS = {"free", "pro", "business"}
 
@@ -184,6 +191,171 @@ async def get_billing_status(user_id: UUID = Depends(get_current_user_id)):
         usage_gb=usage_gb,
         limit_gb=limit_gb,
         can_upgrade=plan != "business",
+    )
+
+
+def _plan_code_to_tier() -> dict[str, str]:
+    return {p["plan_code"]: tier for tier, p in PLANS.items() if p["plan_code"]}
+
+
+async def _verify_transaction(reference: str) -> dict | None:
+    """Ask Paystack what actually happened for ``reference``.
+
+    Returns the ``data`` object on a 2xx, or None when Paystack does not know
+    the reference. Any transport failure raises: a reconcile that cannot reach
+    the provider must not guess.
+
+    This is the same call the AI console makes before crediting a pack; the CDN
+    webhook trusts the signed payload alone, which is fine for the normal path
+    (the signature proves the amount) but not for repairing one.
+    """
+    async with httpx.AsyncClient(
+        base_url=PAYSTACK_API_BASE, headers=_PAYSTACK_HEADERS, timeout=15
+    ) as client:
+        resp = await client.get(f"/transaction/verify/{reference}")
+    if resp.status_code == 404:
+        return None
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=502, detail="Paystack verify failed")
+    body = resp.json()
+    if not body.get("status"):
+        return None
+    return body.get("data") or {}
+
+
+@router.post("/admin/reconcile", response_model=ReconcileResponse)
+async def reconcile_charge(
+    data: ReconcileRequest,
+    admin_id: UUID = Depends(require_admin_jwt),
+):
+    """Grant the plan for a charge Paystack really took, exactly once.
+
+    **Why this exists.** A `charge.success` whose amount or currency does not
+    match the plan is refused and its event id recorded, so Paystack's retries
+    stop there (review F-05). That is correct for a forgery and for a price
+    mismatch — retrying cannot fix either — but it leaves a customer who has
+    paid without the plan, and the only recovery was hand-editing the database.
+
+    The rules this action follows:
+
+    * **the provider is the authority, not the webhook**: the reference is
+      re-verified against Paystack, so a staff member cannot grant a plan for a
+      payment that does not exist;
+    * **exactly once**: the reference is claimed in `billing_reconciliations`
+      with an `ON CONFLICT DO NOTHING … RETURNING`, so a double click, a retry,
+      or two admins racing produce one grant (the loser sees
+      `already_reconciled`);
+    * **audited**: the actor, the amount Paystack reported and the amount the
+      plan expects are all written to the row and to the security-event feed.
+
+    It deliberately does NOT check the amount against the plan: reconciling is
+    for the case where those disagree and the money is real.
+    """
+    reference = data.reference.strip()
+    if not reference or len(reference) > 128:
+        raise HTTPException(status_code=400, detail="Invalid reference")
+
+    verified = await _verify_transaction(reference)
+    if not verified:
+        raise HTTPException(status_code=404, detail="Unknown Paystack reference")
+    if verified.get("status") != "success":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Paystack reports status {verified.get('status')!r}; nothing to reconcile",
+        )
+
+    plan_code = (verified.get("plan") or {}).get("plan_code")
+    tier = _plan_code_to_tier().get(plan_code)
+    if tier is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Charge does not name a subscription plan this deployment sells",
+        )
+
+    metadata = verified.get("metadata") or {}
+    try:
+        user_id = UUID(str(metadata.get("user_id")))
+    except (ValueError, TypeError, AttributeError):
+        # The customer is identified by metadata because the email on the charge
+        # can have changed since. Without it there is no safe target.
+        raise HTTPException(
+            status_code=409, detail="Charge carries no user_id metadata"
+        )
+
+    amount = verified.get("amount")
+    currency = verified.get("currency")
+    pool = await get_db_pool()
+    async with pool.acquire() as conn, conn.transaction():
+        claim = await conn.fetchrow(
+            """
+                INSERT INTO billing_reconciliations
+                    (reference, tier, amount_minor, currency, reconciled_by)
+                VALUES ($1,$2,$3,$4,$5)
+                ON CONFLICT (reference) DO NOTHING
+                RETURNING id
+                """,
+            reference,
+            tier,
+            amount if isinstance(amount, int) else 0,
+            str(currency or ""),
+            admin_id,
+        )
+        if claim is None:
+            existing = await conn.fetchrow(
+                "SELECT tier, reconciled_at FROM billing_reconciliations "
+                "WHERE reference = $1",
+                reference,
+            )
+            return ReconcileResponse(
+                reference=reference,
+                tier=tier,
+                granted=False,
+                already_reconciled=True,
+                amount_minor=amount if isinstance(amount, int) else 0,
+                currency=str(currency or ""),
+                expected_amount=PLANS[tier]["amount"],
+                reconciled_at=str(existing["reconciled_at"]) if existing else None,
+            )
+        updated = await conn.fetchrow(
+            "UPDATE users SET plan = $1 WHERE id = $2 RETURNING id", tier, user_id
+        )
+        if updated is None:
+            # Roll the claim back: the reference must stay claimable once the
+            # right user id is known.
+            raise HTTPException(status_code=404, detail="Unknown user_id metadata")
+
+    record_money_event(
+        "billing_reconciled",
+        detail=(
+            f"{admin_id} granted {tier} to {user_id} for {reference} "
+            f"(paid {amount!r} {currency!r}, plan expects "
+            f"{PLANS[tier]['amount']} {settings.paystack_currency})"
+        ),
+    )
+    logger.info(
+        "billing: plan granted by reconcile — user=%s plan=%s reference=%s",
+        user_id,
+        tier,
+        reference,
+    )
+    logger.warning(
+        "billing reconcile: admin %s granted %s to %s for %s (paid %r %r)",
+        admin_id,
+        tier,
+        user_id,
+        reference,
+        amount,
+        currency,
+    )
+    return ReconcileResponse(
+        reference=reference,
+        tier=tier,
+        granted=True,
+        already_reconciled=False,
+        amount_minor=amount if isinstance(amount, int) else 0,
+        currency=str(currency or ""),
+        expected_amount=PLANS[tier]["amount"],
+        reconciled_at=None,
     )
 
 
@@ -440,6 +612,15 @@ async def paystack_webhook(request: Request):
                     tier, parsed_user_id,
                 )
             await mark_processed()
+            # The one positive record of a plan grant. Without it the only
+            # evidence a charge was honoured is a database row, which is
+            # exactly what a replay test cannot tell apart from a re-grant.
+            logger.info(
+                "billing: plan granted from webhook — user=%s plan=%s event_id=%s",
+                parsed_user_id,
+                tier,
+                event_id,
+            )
             return {"detail": "Webhook received"}
 
         # Plan-ending events. Nothing used to write 'free', so a cancelled,
