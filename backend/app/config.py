@@ -154,6 +154,16 @@ class Settings(BaseSettings):
     # claimed by a client. Set to 0 if the frontend stops proxying.
     edge_proxy_auth_hops: int = 1
 
+    # Staging-only diagnostic (GET /api/internal/hop-probe) that reports HOW MANY
+    # X-Forwarded-For entries actually arrive, so TRUSTED_PROXY_HOPS is set from
+    # an observation instead of a guess. Default off, and off means the path is
+    # not routed at all. It is a measurement tool, never a feature: config
+    # REFUSES TO BOOT with it on outside STAGING_DEPLOYMENT=true, because a
+    # deployment that serves users must not answer questions about its own proxy
+    # chain. Staging runs APP_ENV=production on purpose, so staging is the marker
+    # that actually means "a disposable deployment".
+    trusted_proxy_hops_probe: bool = False
+
     # Same-origin proxy authentication (EDGE_PROXY_AUTH). The app's own
     # frontend middleware injects this shared secret as the
     # `x-edge-proxy-auth` header on every request it proxies to this backend
@@ -510,6 +520,19 @@ def get_settings() -> Settings:
         # in a deploy log, while the process serving the open door keeps
         # running. A refused deploy is noticed within seconds.
         unsafe: list[str] = []
+
+        # The hop probe is a measurement tool for a deployment being verified,
+        # never for one that serves users. Requiring STAGING_DEPLOYMENT (rather
+        # than "not production") is deliberate: staging runs APP_ENV=production,
+        # so a not-production test would forbid the one deployment that needs it
+        # and let an APP_ENV typo expose it on production instead.
+        if settings.trusted_proxy_hops_probe and not staging_deployment:
+            unsafe.append(
+                "TRUSTED_PROXY_HOPS_PROBE=true without STAGING_DEPLOYMENT=true — the "
+                "diagnostic route would answer X-Forwarded-For questions on a deployment "
+                "that serves users. Turn the flag off, or set STAGING_DEPLOYMENT=true on a "
+                "disposable deployment."
+            )
 
         # The MediaMTX hooks (/api/internal/mediamtx/*) are internet-reachable
         # on Render: the onrender.com subdomain is public and only the Vercel
