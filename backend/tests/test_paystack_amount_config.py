@@ -56,12 +56,32 @@ class TestPlanAmounts:
         with pytest.raises(ValidationError):
             _settings(paystack_amount_business=200_000_000)
 
-    def test_a_shilling_shaped_price_only_warns(self, caplog):
-        """4000 could be a cheap plan, so it boots — loudly."""
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("paystack_amount_pro", 4000),     # KES 4,000 typed as shillings
+            ("paystack_amount_business", 12000),  # KES 12,000 typed as shillings
+        ],
+    )
+    def test_a_shilling_shaped_price_only_warns(self, caplog, field, value):
+        """Either amount in shillings could be a cheap plan, so it boots —
+        loudly. Both plans must warn: the business price is 12000 as shillings,
+        which a lower floor let through silently."""
         with caplog.at_level(logging.WARNING):
-            cfg = _settings(paystack_amount_pro=4000)
-        assert cfg.paystack_amount_pro == 4000
-        assert any("major units" in r.getMessage() for r in caplog.records)
+            cfg = _settings(**{field: value})
+        assert getattr(cfg, field) == value
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("major units" in m for m in messages), messages
+
+    def test_the_shipped_prices_do_not_warn(self, caplog):
+        """The warning is a unit tripwire, not noise: 400000/1200000 are silent."""
+        with caplog.at_level(logging.WARNING):
+            cfg = _settings(
+                paystack_amount_pro=400000, paystack_amount_business=1200000
+            )
+        assert cfg.paystack_amount_pro == 400000
+        assert cfg.paystack_amount_business == 1200000
+        assert [r.getMessage() for r in caplog.records] == []
 
     def test_a_non_integer_is_refused(self):
         with pytest.raises(ValidationError):

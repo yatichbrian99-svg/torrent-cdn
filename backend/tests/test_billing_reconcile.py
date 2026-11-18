@@ -19,6 +19,8 @@ each has its own failure mode:
 """
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from app.routes import billing as billing_route
@@ -130,8 +132,9 @@ class TestProviderIsTheAuthority:
 
 class TestExactlyOnce:
     def test_the_first_call_grants_and_audits(
-        self, client, mock_conn, mock_redis, admin_headers, admin_user_id, paystack
+        self, client, mock_conn, mock_redis, admin_headers, admin_user_id, paystack, caplog
     ):
+        caplog.set_level(logging.INFO, logger="app.routes.billing")
         mock_conn.fetchrow.side_effect = [
             {"id": 1},                       # the claim insert RETURNING id
             {"id": USER_ID},                 # the users UPDATE ... RETURNING id
@@ -156,6 +159,14 @@ class TestExactlyOnce:
         events = [e for e in recent(50) if e["type"] == "billing_reconciled"]
         assert events, "a hand grant must appear in the security-event feed"
         assert "pro" in events[0]["detail"] and REFERENCE in events[0]["detail"]
+
+        # Positive record of the grant in the log, by user/plan/reference — the
+        # reference is what a later audit or a second call is checked against.
+        grants = [
+            r.getMessage() for r in caplog.records if "plan granted by reconcile" in r.getMessage()
+        ]
+        assert len(grants) == 1, [r.getMessage() for r in caplog.records]
+        assert USER_ID in grants[0] and "pro" in grants[0] and REFERENCE in grants[0]
 
     def test_a_second_call_does_not_grant_again(
         self, client, mock_conn, mock_redis, admin_headers, paystack

@@ -110,8 +110,10 @@ class Settings(BaseSettings):
         almost any real charge, and entering 399999 (a rounding slip) makes it
         refuse every real charge — both silent until a customer complains.
         A price that is not a whole unit is therefore a hard error, and a price
-        low enough to look like shillings gets a loud warning instead of a boot
-        failure, because a genuinely cheap plan is not our call to block.
+        under KES 1,000 (100,000 minor units) — the whole range a shilling
+        mix-up lands in for these two plans, 4000 and 12000 — gets a loud
+        warning instead of a boot failure, because a genuinely cheap plan is not
+        our call to block.
         """
         if value < 1:
             raise ValueError(
@@ -128,13 +130,14 @@ class Settings(BaseSettings):
                 f"plan amount {value} is not a whole currency unit; Paystack "
                 "amounts are in minor units, so KES 4,000 is 400000"
             )
-        if value < 10_000:
+        if value < 100_000:
             logging.getLogger(__name__).warning(
-                "paystack plan amount %s looks like major units (KES %s), not "
-                "minor ones — a real charge would then look like an overpayment "
-                "and no mismatch would ever be detected",
+                "paystack plan amount %s looks like major units (KES %s, i.e. "
+                "%s minor units), not minor ones — a real charge would then look "
+                "like an overpayment and no mismatch would ever be detected",
                 value,
                 value,
+                value * 100,
             )
         return value
 

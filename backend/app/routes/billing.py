@@ -332,6 +332,12 @@ async def reconcile_charge(
             f"{PLANS[tier]['amount']} {settings.paystack_currency})"
         ),
     )
+    logger.info(
+        "billing: plan granted by reconcile — user=%s plan=%s reference=%s",
+        user_id,
+        tier,
+        reference,
+    )
     logger.warning(
         "billing reconcile: admin %s granted %s to %s for %s (paid %r %r)",
         admin_id,
@@ -606,6 +612,15 @@ async def paystack_webhook(request: Request):
                     tier, parsed_user_id,
                 )
             await mark_processed()
+            # The one positive record of a plan grant. Without it the only
+            # evidence a charge was honoured is a database row, which is
+            # exactly what a replay test cannot tell apart from a re-grant.
+            logger.info(
+                "billing: plan granted from webhook — user=%s plan=%s event_id=%s",
+                parsed_user_id,
+                tier,
+                event_id,
+            )
             return {"detail": "Webhook received"}
 
         # Plan-ending events. Nothing used to write 'free', so a cancelled,
