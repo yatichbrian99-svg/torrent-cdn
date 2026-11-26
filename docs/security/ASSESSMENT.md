@@ -534,6 +534,21 @@ quota-accuracy degradation, plus a ticket-claim path that needs review before TC
 enabled in production. **CWE:** CWE-1188, CWE-636 (Not Failing Securely).
 **Fix:** log at ERROR and expose a readiness flag; make the fallback explicit and opt-in.
 
+**Status 2026-11-26 — Fixed** (all three asks). Construction-time fallbacks now log at
+ERROR instead of `pass` (`ai/attestation.py::configure_redis`, `ai/tickets.py::from_redis`),
+and the rate limiter’s no-op branch is no longer silent. The readiness flag is
+`ephemeral_state` on `/api/ai/v1/status` — per store (`nonce_store`, `replay_cache`,
+`rate_limiter`, `verification_counter`), a `shared` boolean, `in_process_allowed`, and a
+`detail` naming exactly which stores are per process — alongside `redis_failures` counters.
+The fallback is opt-in: `config.py::_validate` refuses a production boot with neither
+`REDIS_URL` nor `TCDN_AI_ALLOW_IN_PROCESS_STORES=true`, `Coordinator.__init__` refuses the
+same combination independently, and the opted-in case logs at ERROR and uses a real
+per-process limiter rather than a no-op. Development and test behaviour is unchanged.
+Covering tests: `tests/test_ai_ephemeral_state.py` (gate, both opt-in directions, both
+construction-failure paths, dev default, status payload). Residual, not part of the ask:
+an opted-in single-instance production deployment still has per-process replay protection,
+which the status flag and the ERROR log now make visible but cannot make safe.
+
 ---
 
 ### V-15 — Session token in `localStorage`; no CSRF model  ·  **Medium** (added 2026-11-15)
@@ -819,9 +834,10 @@ regressed by a refactor.
 
 ## N. Prioritised remediation plan
 
-**Status as of 2026-11-15.** Per-finding state with commits and covering tests is in
-`docs/SECURITY_AUDIT_2026-11.md` §"Status after the 2026-11-15 pass". In short: P0 and the
-fail-closed validator (P1.2), V-02 (P1.3) and V-05 (P2.6) are done; V-04 (P2.5), V-07,
+**Status as of 2026-11-26.** Per-finding state with commits and covering tests is in
+`docs/SECURITY_AUDIT_2026-11.md` §"Status after the 2026-11-15 pass"; V-12 was closed
+separately on 2026-11-26 (see its status block). In short: P0 and the fail-closed validator
+(P1.2), V-02 (P1.3), V-05 (P2.6) and V-12 (P2.9) are done; V-04 (P2.5), V-07,
 V-08, V-09, V-11, V-13 and V-14 remain open; V-06 is partial (see A-06). The plan below is
 kept as written so the *reasoning* is not lost; read it against that status table rather
 than as a to-do list.

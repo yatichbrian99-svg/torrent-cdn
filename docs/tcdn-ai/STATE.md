@@ -1,13 +1,27 @@
 # TCDN-AI — STATE (single source of truth)
 
-Last updated: **2026-10-30** (failure-injection matrix, signup-abuse gates,
-cold start, compose walkthrough, capacity run, and the security scanners — the
-blocking image gate is now green)
-Branches: **`fix/tcdn-ai-redis-replay-nonce`** (TCDN-AI, pushed, no PR) and
-**`fix/product-security-hardening`** (the CDN-side fixes, branched off `main` at
-`200109e`, pushed, no PR). `main` still carries no TCDN-AI code and **not** the F-10 fix.
-Last committed revision: **`3b3c588`** on the feature branch (`7d3c8d2` on the product
-branch). The two branches carry byte-identical product fixes.
+Last updated: **2026-11-26** (audit refresh: AI code confirmed on `main`, V-12
+store posture, deprecated `TCDN_AI_ENABLED` removed)
+
+**Where it lives.** TCDN-AI is on **`main` @ `cef4b43`** — merged as `284d1fd`
+(recorded as PR #47 in `PUSH_CHECKLIST.md`), including the F-10 fix. Production
+nevertheless serves it **dark**: `ENABLE_TCDN_AI` is not set in `render.yaml`, so
+`/api/ai/v1/*` and `/v1/*` are not mounted there. Earlier revisions of this file
+said `main` carried no AI code and no F-10 fix; that was true before `284d1fd`
+and is not true now. The feature branches named in older notes
+(`fix/tcdn-ai-redis-replay-nonce`, `fix/product-security-hardening`) are merged
+and are history, not current work.
+
+**Measured 2026-11-26** on a worktree whose `app/ai` and `tcdn_ai_sdk` trees are
+identical to `main` (`898a7b1`, a CDN auth-only branch): AI subset with the flag
+on — **580 passed, 33 skipped, 0 failed**, 30 s, exit 0. Every skip is one of the
+real-service lanes (`TEST_POSTGRES_URL` / `TEST_REDIS_URL` unset), not a
+disabled test. `scripts/dead_code_audit.py` **passes** with 0 findings. Level 1
+status recomputed from `PUSH_CHECKLIST.md` (not copied): **55 rows — 53
+`VERIFIED`, 2 `PARTIAL` (4.4 live Paystack, 6.1 verification)**; 0 `MISSING`, and
+12.4 is closed. Two rows are `VERIFIED` with a qualifier in the note
+("limited", "scope in notes"); they are counted as verified because the note
+names the residual, not an open clause.
 
 **Measured 2026-10-30, the security scanners** (CI run **41013374030**, all three
 jobs green on `3b3c588`): the blocking Trivy gate reports **0** fixed CRITICAL/HIGH
@@ -81,8 +95,9 @@ New files: `render.staging.yaml`, `docs/tcdn-ai/STAGING.md`,
 - Official **JavaScript** OpenAI client: **19/19 checks** against a live uvicorn
   gateway (`evidence/09-openai-gateway/js-client.json`), now a committed, CI-gated check.
 - Boundary contracts: `CONTRACTS.md` TB1–TB7 + **23** contract tests.
-- Open blockers for Level 1: see `PUSH_CHECKLIST.md` — **5** unfinished [P1] rows
-  (0 `MISSING`; 3 `PARTIAL`: 4.4, 6.1, 12.4). Rows 3.3, 4.5, 7.2, 10.1, 10.2 and 12.5 closed on
+- Open blockers for Level 1 **at that date** (see the 2026-11-26 block at the top
+  for the current count): **5** unfinished [P1] rows (0 `MISSING`; 3 `PARTIAL`:
+  4.4, 6.1, 12.4). Rows 3.3, 4.5, 7.2, 10.1, 10.2 and 12.5 closed on
   2026-10-29/30, then 5.5, 12.3 and 12.4 on 2026-10-30; 2.3, 2.6 and 3.2 closed on 2026-10-28.
 - Release shape: **PR #46 (draft)** carries the CDN fixes **alone** — no `app/ai`, no
   `tcdn_ai_sdk`, no `render.staging.yaml` — for a dark merge; **PR #47 (draft)** carries the AI
@@ -239,9 +254,10 @@ each, no hang: `925 passed, 11 skipped` (flag on) and `879 passed, 57 skipped`
 
 ## 6. Known problems (current, ordered)
 
-1. **Nothing is on `main`**: the AI code is committed on
-   `fix/tcdn-ai-redis-replay-nonce` (`7b4df67`); a fresh clone of `main` has no
-   AI code. Owner action O4 (branch protection) governs how it gets there.
+1. ~~Nothing is on `main`~~ **Fixed**: the AI code is on `main` (`284d1fd`,
+   recorded as PR #47) and `main` is at `cef4b43`. What remains is not code —
+   it is that production has never had the flag on, so none of it has served a
+   real request there.
 2. ~~Feature flag is ineffective~~ **Fixed**: `ENABLE_TCDN_AI` defaults **off**,
 gates the `/api/ai/v1` routes, and now also gates the startup `ai_*` schema
 migration — a flag-off deployment no longer creates 17 AI tables
@@ -272,24 +288,41 @@ statements startup issues in both positions; break-tested).
    `0360b10`; the caveat is that the *scheduled* run is red until O1 is done.
    Coverage below gate (84 % < 85 %). Ollama-served jobs carry no verification transcript
    (its logprobs have no token ids) — see `LIMITATIONS.md` §8.
-8. Missing: host onboarding, payout issuance, consoles, legal drafts,
-   production deploy manifests, alerting, Redis-backed ephemeral state.
+8. Missing: host onboarding, payout issuance, legal drafts, alerting, and the
+   hosted staging deployment. (The old "Redis-backed ephemeral state" clause is
+   stale: `RedisNonceStore`, `RedisReplayCache` and `RedisRateLimiter` ship, and
+   since V-12 a production deployment must use them or explicitly opt out of
+   shared state — see §6.11.)
 9. Docs overclaim: `RedactingFilter` does not exist; suspension is unreachable
-   in the normal sample; dead-code audit is failing. (The journey's PASS-on-404
-   probe is gone: it now asserts the real gateway with the official client.)
+   in the normal sample. The dead-code audit clause is **stale**: the audit runs
+   clean (`[OK] No dead code found`, 0 findings, 2026-11-26). (The journey's
+   PASS-on-404 probe is gone: it now asserts the real gateway with the official
+   client.)
 10. Junk in the tree: `backend/.coverage` (gitignored build artefact), frontend
     debug scripts.
+11. ~~Ephemeral state falls back silently~~ **Fixed (V-12, 2026-11-26)**: the
+    nonce store, ticket replay cache, rate limiter and daily verification counter
+    each used to fall back to per-process state without a word. A construction
+    failure now logs at ERROR, the fallback is reported on `/api/ai/v1/status`
+    (`ephemeral_state`, `redis_failures`), and production refuses to boot without
+    Redis unless `TCDN_AI_ALLOW_IN_PROCESS_STORES=true` is set (a real limiter,
+    never a no-op, is used in that opted-in case). Runtime Redis failures already
+    failed closed and logged; that path is unchanged.
 
 ## 7. Next three actions
 
-1. Section C item 3: Redis-backed rate limits / replay cache / attestation
-   nonces, a Postgres service in CI so `PostgresStore` is tested for real, and
-   the full suite green in one invocation (already achieved locally).
-2. Commit the work on a feature branch, separated from pre-existing CDN changes
-   (audit item B1.1) — do not push to `main`.
-3. Section C item 4 follow-up: make the verification sample unpredictable and
-   commitment-derived, and give SDK jobs a path (a commitment-only re-scoring run
-   is the only one available without the plaintext).
+Dependency order from the 2026-11-26 audit. The first two items this list used to
+carry — Redis-backed ephemeral state and “get the code onto `main`” — are done.
+
+1. Apply the hosted staging blueprint (`render.staging.yaml`) and run
+   `scripts/staging_bootstrap.py` + `scripts/staging_smoke.py` against it. Until
+   that run exists, every production-shaped claim is local-host evidence only.
+2. Checklist 3.4: outbound worker mode per `WORKER_NETWORKING.md`. Today a worker
+   behind NAT registers, heartbeats, looks healthy and then fails every placement
+   with `worker_unreachable` — a liveness lie the scheduler cannot see through.
+3. Checklist 2.8: canonical token counting at the gateway (a real tokenizer per
+   model, not `len(text)//4`), because billing authority currently rests on an
+   estimate that favours the client.
 
 ## 8. Exact commands
 
@@ -342,7 +375,7 @@ TCDN_AI_ENGINE_URL=http://127.0.0.1:11434 TCDN_AI_ENGINE_MODEL=qwen2.5:0.5b \
 ENABLE_TCDN_AI=true .venv/bin/python -m pytest tests/test_ai_openai_compat.py -q
 # live check with the official JS client: see evidence/09-openai-gateway/README.md
 .venv/bin/python scripts/sql_injection_audit.py
-.venv/bin/python scripts/dead_code_audit.py          # currently FAILS (7)
+.venv/bin/python scripts/dead_code_audit.py          # passes: [OK] no dead code
 .venv/bin/python scripts/secret_scan.sh --full       # via bash
 bash scripts/secret_scan.sh --full
 gitleaks git --no-banner --redact
