@@ -488,6 +488,8 @@ class TestAttestation:
             payment_provider="paystack",
             api_key_pepper="prod-pepper",
             coordinator_key_file="/run/secrets/tcdn-ai-keys.json",
+            # This test is about attestation verdicts, not storage posture.
+            allow_in_process_stores=True,
         )
         service = AttestationService(keyring=ring, settings=prod)
         dev_service = AttestationService(keyring=ring, settings=dev)

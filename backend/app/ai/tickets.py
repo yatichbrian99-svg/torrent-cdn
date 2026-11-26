@@ -14,6 +14,7 @@ Properties enforced on every verification (all fail closed):
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 from typing import Any, Protocol
 
@@ -27,6 +28,8 @@ from .models import Confidentiality, PlacementTicket
 from .redis_cache import RedisReplayCache
 
 TICKET_DOMAIN = "tcdn-ai/ticket/v1"
+
+logger = logging.getLogger(__name__)
 
 
 class ReplayCache(Protocol):
@@ -120,6 +123,14 @@ class TicketService:
                     on_failure=on_failure,
                 )
             except Exception:
+                # Falling back here means replay protection is per process: two
+                # coordinators can each accept the same ticket. That is why it
+                # is logged at ERROR and reported in the coordinator's store
+                # posture rather than swallowed (audit V-12).
+                logger.exception(
+                    "tcdn-ai ticket replay cache could not use Redis; "
+                    "falling back to the per-process cache"
+                )
                 replay = MemoryReplayCache(clock=clock)
 
         # Redis-backed: verification claims the jti atomically in Redis so two

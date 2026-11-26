@@ -122,6 +122,37 @@ class AuthContext:
     key_prefix: str
 
 
+@dataclass(frozen=True)
+class StorePosture:
+    """Where the coordinator's ephemeral state actually lives (audit V-12).
+
+    Every field is ``redis`` (shared, safe across instances) or a per-process
+    variant. ``shared`` is true only when all four are ``redis``; the status
+    endpoint publishes this so "are the replay caches shared?" is answerable
+    without a shell, and an operator can see a degradation instead of inferring
+    it from duplicated quota.
+    """
+
+    nonce_store: str
+    replay_cache: str
+    rate_limiter: str
+    verification_counter: str
+    shared: bool
+    in_process_allowed: bool
+    detail: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "nonce_store": self.nonce_store,
+            "replay_cache": self.replay_cache,
+            "rate_limiter": self.rate_limiter,
+            "verification_counter": self.verification_counter,
+            "shared": self.shared,
+            "in_process_allowed": self.in_process_allowed,
+            "detail": self.detail,
+        }
+
+
 class Coordinator:
     def __init__(
         self,
@@ -138,15 +169,27 @@ class Coordinator:
         self.keyring = keyring
         self.settings = settings
         self.clock = clock
+        # Fail closed before any state is built. ``_validate`` already refuses to
+        # boot a production deployment with neither Redis nor the opt-in; this
+        # covers callers that construct a Coordinator with production settings
+        # directly (scripts, tests, a future entry point).
+        if redis_client is None and not settings.in_process_stores_allowed:
+            raise RuntimeError(
+                "TCDN-AI requires Redis in production: in-process nonce, replay "
+                "and rate-limit state is unsafe across coordinator instances. "
+                "Set REDIS_URL, or TCDN_AI_ALLOW_IN_PROCESS_STORES=true to "
+                "accept per-process state."
+            )
         self.attestation = attestation or AttestationService(
             keyring=keyring, settings=settings, clock=clock
         )
+        shared_nonces = False
         if redis_client is not None:
-            self.attestation.configure_redis(
+            shared_nonces = self.attestation.configure_redis(
                 on_failure=self._note_redis_failure, redis_client=redis_client
             )
         # Imported here to avoid a module cycle: tickets only needs the keyring.
-        from .ratelimit import NoOpRateLimiter, RedisRateLimiter
+        from .ratelimit import MemoryRateLimiter, NoOpRateLimiter, RedisRateLimiter
         from .tickets import TicketService
 
         try:
@@ -165,15 +208,21 @@ class Coordinator:
                 skew_seconds=settings.ticket_skew_seconds,
                 clock=clock,
             )
-        self._rate_limiter: RateLimiter = (
-            RedisRateLimiter(
+        if redis_client is not None:
+            self._rate_limiter: RateLimiter = RedisRateLimiter(
                 redis_client,
                 max_per_window=settings.rate_limit_per_minute,
                 window_seconds=60,
             )
-            if redis_client is not None
-            else NoOpRateLimiter()
-        )
+        elif settings.is_production:
+            # The opt-in was given, so limits may be per process — but they must
+            # still exist. NoOp would mean a production deployment with no rate
+            # limiting at all, which is not what "accept in-process state" means.
+            self._rate_limiter = MemoryRateLimiter(
+                max_per_window=settings.rate_limit_per_minute, window_seconds=60
+            )
+        else:
+            self._rate_limiter = NoOpRateLimiter()
         self.verification = VerificationSampler(
             settings.verification_sample_pct,
             secret=settings.verification_sampling_secret(),
@@ -181,6 +230,9 @@ class Coordinator:
         # Kept for the shared daily-cap counter (and for anything else that needs
         # cross-instance state); None in dev/test without Redis.
         self._redis = redis_client
+        self.store_posture = self._record_store_posture(
+            redis_client, shared_nonces=shared_nonces
+        )
         # Daily dispatch cap so a sample rate cannot turn into an unbounded
         # second-inference bill. Shared through Redis when present, so two
         # coordinator instances cannot each spend the whole cap (checklist 5.4);
@@ -197,6 +249,88 @@ class Coordinator:
         self.payment_provider = payment_provider or get_payment_provider(
             settings,
             secret_key=os.environ.get("TCDN_AI_PAYSTACK_SECRET_KEY", ""),
+        )
+
+    def _record_store_posture(
+        self, redis_client: Any, *, shared_nonces: bool
+    ) -> StorePosture:
+        """Describe and log where ephemeral state lives (audit V-12).
+
+        Construction-time fallbacks used to be silent: a missing Redis gave a
+        no-op rate limiter, a per-process replay cache and a per-process nonce
+        store, and the only way to find out was duplicated quota or a rejected
+        nonce from another instance. Everything here is now either shared or
+        logged and published.
+        """
+        from .ratelimit import MemoryRateLimiter, RedisRateLimiter
+        from .redis_cache import RedisReplayCache
+        from .tickets import MemoryReplayCache
+
+        nonce = "redis" if shared_nonces else "in-process"
+        replay_obj = getattr(self.tickets, "replay", None)
+        if isinstance(replay_obj, RedisReplayCache):
+            replay = "redis"
+        else:
+            replay = (
+                "in-process" if isinstance(replay_obj, MemoryReplayCache) else "custom"
+            )
+        if isinstance(self._rate_limiter, RedisRateLimiter):
+            limiter = "redis"
+        elif isinstance(self._rate_limiter, MemoryRateLimiter):
+            limiter = "in-process"
+        else:
+            limiter = "in-process (no-op)"
+        counter = "redis" if redis_client is not None else "in-process"
+
+        states = (nonce, replay, limiter, counter)
+        shared = all(state == "redis" for state in states)
+        detail = None
+        if redis_client is None:
+            detail = (
+                "no Redis client: ticket replay, attestation nonces, rate limits "
+                "and the daily verification counter are per process"
+            )
+            message = (
+                "tcdn-ai has no Redis — nonce store, ticket replay cache, rate "
+                "limiter and daily verification counter are per-process"
+            )
+            if self.settings.is_production:
+                logger.error(
+                    "%s; allowed by TCDN_AI_ALLOW_IN_PROCESS_STORES=true, so "
+                    "limits and replay protection do not span instances",
+                    message,
+                )
+            else:
+                logger.warning("%s (fine for one development instance)", message)
+        elif not shared:
+            per_process = [
+                name
+                for name, state in zip(
+                    (
+                        "nonce_store",
+                        "replay_cache",
+                        "rate_limiter",
+                        "verification_counter",
+                    ),
+                    states,
+                    strict=True,
+                )
+                if state != "redis"
+            ]
+            detail = "not shared with Redis: " + ", ".join(per_process)
+            logger.error(
+                "tcdn-ai is only partly Redis-backed — %s; those controls are "
+                "per instance",
+                detail,
+            )
+        return StorePosture(
+            nonce_store=nonce,
+            replay_cache=replay,
+            rate_limiter=limiter,
+            verification_counter=counter,
+            shared=shared,
+            in_process_allowed=self.settings.in_process_stores_allowed,
+            detail=detail,
         )
 
     # ── authentication ─────────────────────────────────────────────────────

@@ -429,5 +429,11 @@ class TestProductionValidation:
         assert "DAILY_CAP" in str(exc.value)
 
     def test_a_valid_live_config_boots(self):
-        settings = self._production(payments_live=True, payments_live_allowlist=ALLOWED)
+        settings = self._production(
+            payments_live=True,
+            payments_live_allowlist=ALLOWED,
+            # Storage posture is a separate gate; this test asserts that a
+            # complete live-payments config is accepted.
+            allow_in_process_stores=True,
+        )
         assert settings.payments_live_accounts == frozenset({ALLOWED})

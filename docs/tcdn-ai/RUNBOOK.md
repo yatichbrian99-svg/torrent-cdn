@@ -94,7 +94,7 @@ explicitly after review.
 | API key leak | Revoke the key (`UPDATE ai_api_keys SET status='revoked'`), issue a new one | Check usage for anomalous jobs and holds |
 | Corrupt shards reported | Inspect `ai_transfer_receipts` + worker logs for the banned peer id | Drop the seeder's reputation, require re-verification before it earns again |
 | Payment webhook abuse | Rotate the provider secret, replay the audit log by reference | Idempotency keys make duplicate credits impossible, but verify balances anyway |
-| Ledger imbalance alarm | Freeze new placements (`TCDN_AI_ENABLED=false`) | Reconcile `ai_ledger_entries` (every posting is double-entry and sums to zero), replay `settle:*` keys |
+| Ledger imbalance alarm | Freeze new placements (`ENABLE_TCDN_AI=false` and restart — that is the only feature switch; it unmounts the whole AI surface) | Reconcile `ai_ledger_entries` (every posting is double-entry and sums to zero), replay `settle:*` keys |
 
 ## 6. Payouts
 

@@ -21,6 +21,7 @@ import os
 import time
 from typing import Any
 
+from .redis_cache import redis_failure_counts
 from .service import HEARTBEAT_TIMEOUT_SECONDS, Coordinator
 
 #: Short commit shown to the operator. Render injects RENDER_GIT_COMMIT on every
@@ -131,6 +132,12 @@ async def build_status(
         "statement": "Gateway mode: the coordinator sees prompts in transit and stores none.",
         "database": await database_probe(),
         "redis": await redis_probe(),
+        # Where replay caches, nonces, rate limits and the verification counter
+        # actually live. A deployment that lost Redis keeps serving, and this is
+        # how an operator sees that instead of inferring it from duplicate quota
+        # (audit V-12).
+        "ephemeral_state": coordinator.store_posture.as_dict(),
+        "redis_failures": redis_failure_counts(),
         "workers": workers,
         **({"workers_error": workers_error} if workers_error else {}),
         "server_time": now_ts,

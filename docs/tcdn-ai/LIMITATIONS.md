@@ -42,11 +42,15 @@ your deployment, the corresponding guarantee does not exist.
    the decision is taken at placement rather than after a commitment; and the
    comparison is exact-hash, so two honest but non-deterministic runs disagree
    and are recorded as `inconclusive` with no penalty instead of attributed.
-5. **In-process coordination state.** Rate-limit buckets, ticket replay caches and
-   attestation nonces live in process memory. With multiple coordinator instances
-   the effective limits multiply and a ticket could be replayed across instances.
-   The protocols match a Redis-backed implementation; that implementation is not
-   shipped.
+5. **Coordination state is shared only when Redis is configured.** The
+   Redis-backed nonce store, ticket replay cache and rate limiter ship
+   (`app/ai/redis_cache.py`, `app/ai/ratelimit.py`), and since audit V-12 a
+   production deployment refuses to boot without `REDIS_URL` unless
+   `TCDN_AI_ALLOW_IN_PROCESS_STORES=true` is set explicitly. The residual risk is
+   the opted-in case: with per-process state, limits multiply across coordinator
+   instances and a ticket could be claimed on two of them. The opted-in posture is
+   logged at ERROR and published on `/api/ai/v1/status`, so it is visible rather
+   than silent, but it is still unsafe for more than one instance.
 6. **Admin surface shares the backend listener.** It is protected by the existing
    admin JWT and cannot be reached with an AI key, but the prompt asked for a
    separate listener or strong separation. Network-level separation is a follow-up.

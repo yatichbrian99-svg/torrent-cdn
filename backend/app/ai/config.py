@@ -35,10 +35,16 @@ class AISettings(BaseSettings):
 
     environment: Environment = "development"
 
-    # Legacy field kept only so existing .env files do not break; it is no longer
-    # the feature gate. The real gate is ENABLE_TCDN_AI at startup (default off).
-    # Removed in the next cleanup pass once no code reads it.
-    enabled: bool = Field(default=True, deprecated=True)
+    # ── Ephemeral coordination state (audit V-12) ──────────────────────────
+    # Ticket replay caches, attestation nonces and rate-limit buckets are safe
+    # for one coordinator only while they live in process memory: a second
+    # instance neither sees a replay nor shares the quota, so limits multiply and
+    # a ticket can be claimed twice across instances. In production a deployment
+    # must therefore either configure Redis (REDIS_URL) or say so explicitly with
+    # TCDN_AI_ALLOW_IN_PROCESS_STORES=true; the startup gate refuses to boot with
+    # neither, instead of degrading quietly. Development and tests default to
+    # per-process state, which is what they want.
+    allow_in_process_stores: bool | None = None
 
     # ── Revenue split (percent, must sum to exactly 100) ────────────────────
     compute_share_pct: int = Field(default=70, ge=0, le=100)
@@ -216,6 +222,18 @@ class AISettings(BaseSettings):
         return self.environment == "production"
 
     @property
+    def in_process_stores_allowed(self) -> bool:
+        """Whether per-process nonce/replay/rate-limit state is acceptable.
+
+        Unset means "the environment's default": refused in production, allowed
+        everywhere else. Setting it explicitly overrides that, so a
+        single-instance production deployment can opt in knowingly.
+        """
+        if self.allow_in_process_stores is not None:
+            return self.allow_in_process_stores
+        return not self.is_production
+
+    @property
     def payments_live_accounts(self) -> frozenset[str]:
         """Parsed allowlist. Kept as a string field so an env var is just a
         comma-separated list, not JSON."""
@@ -280,6 +298,15 @@ class AISettings(BaseSettings):
                     )
             if not self.api_key_pepper:
                 problems.append("TCDN_AI_API_KEY_PEPPER must be set in production")
+            if (
+                not self.in_process_stores_allowed
+                and not os.environ.get("REDIS_URL", "").strip()
+            ):
+                problems.append(
+                    "REDIS_URL must be set in production (or "
+                    "TCDN_AI_ALLOW_IN_PROCESS_STORES=true to accept "
+                    "per-process nonce/replay/rate-limit state)"
+                )
             if not self.coordinator_key_file and not self.coordinator_keyring_json:
                 problems.append(
                     "TCDN_AI_COORDINATOR_KEY_FILE or TCDN_AI_COORDINATOR_KEYRING_JSON must "

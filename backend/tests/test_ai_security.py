@@ -87,6 +87,7 @@ class TestSecretHandling:
             payment_provider="paystack",
             api_key_pepper="p",
             coordinator_key_file=str(tmp_path / "missing.json"),
+            allow_in_process_stores=True,
         )
         with pytest.raises(CryptoError) as excinfo:
             load_keyring(settings)
@@ -154,6 +155,9 @@ class TestProductionGates:
             payment_provider="paystack",
             api_key_pepper="prod-pepper",
             coordinator_key_file="/run/secrets/keys.json",
+            # Storage posture has its own test below; this one is about the
+            # production config being accepted at all.
+            allow_in_process_stores=True,
         )
         assert settings.is_production
 
@@ -168,6 +172,7 @@ class TestProductionGates:
             payment_provider="paystack",
             api_key_pepper="prod-pepper",
             coordinator_key_file="/run/secrets/keys.json",
+            allow_in_process_stores=True,
         )
         with pytest.raises(RuntimeError, match="not available in production"):
             MemoryStore(production)
