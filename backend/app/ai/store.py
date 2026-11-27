@@ -127,6 +127,17 @@ CREATE TABLE IF NOT EXISTS ai_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_ai_jobs_account ON ai_jobs(account_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ai_jobs_status ON ai_jobs(status);
+-- Canonical tokenizer shadow measurements (Phase B2). Nullable on purpose: a
+-- job placed before these columns existed, or for a model with no verified
+-- profile, has no canonical count, and "unknown" must never read as zero.
+-- They are recorded next to the billing numbers and never feed back into them.
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS tokenizer_id TEXT;
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS profile_hash TEXT;
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_prompt_tokens INTEGER;
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_output_tokens INTEGER;
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_delta_prompt INTEGER;
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_delta_output INTEGER;
+CREATE INDEX IF NOT EXISTS idx_ai_jobs_tokenizer ON ai_jobs(tokenizer_id, profile_hash);
 
 CREATE TABLE IF NOT EXISTS ai_holds (
     job_id VARCHAR(64) PRIMARY KEY,

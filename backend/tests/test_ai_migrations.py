@@ -162,6 +162,54 @@ async def test_additive_column_statement_is_reentrant(db):
 
 @requires_db
 @pytest.mark.asyncio
+async def test_shadow_tokenizer_columns_are_additive_and_idempotent(db):
+    """T4: the B2 shadow columns exist, are nullable, and survive a re-run.
+
+    A previous version of the schema has no shadow columns at all, so the test
+    starts from the ai_jobs table as it shipped and then upgrades — which is
+    exactly what a deployment does on boot.
+    """
+    shadow_columns = {
+        "tokenizer_id": "text",
+        "profile_hash": "text",
+        "shadow_prompt_tokens": "integer",
+        "shadow_output_tokens": "integer",
+        "shadow_delta_prompt": "integer",
+        "shadow_delta_output": "integer",
+    }
+    async with db.acquire() as conn:
+        await conn.execute(AI_TABLES_DDL)
+        for column in shadow_columns:
+            await conn.execute(f"ALTER TABLE ai_jobs DROP COLUMN IF EXISTS {column}")
+        await conn.execute("DROP INDEX IF EXISTS idx_ai_jobs_tokenizer")
+
+        # Applying the block twice must leave exactly one of each column.
+        for _ in range(2):
+            await conn.execute(AI_TABLES_DDL)
+
+        rows = await conn.fetch(
+            """
+            SELECT column_name, data_type, is_nullable
+            FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'ai_jobs'
+            """
+        )
+        found = {row["column_name"]: row for row in rows}
+        for column, data_type in shadow_columns.items():
+            assert column in found, f"{column} was not added by the DDL block"
+            assert found[column]["data_type"] == data_type, column
+            assert found[column]["is_nullable"] == "YES", column
+        indexes = await conn.fetch(
+            """
+            SELECT indexname FROM pg_indexes
+            WHERE schemaname = current_schema() AND tablename = 'ai_jobs'
+            """
+        )
+        assert "idx_ai_jobs_tokenizer" in {row["indexname"] for row in indexes}
+
+
+@requires_db
+@pytest.mark.asyncio
 async def test_missing_column_is_not_reconciled(db):
     """Pins the limitation: a dropped column is NOT restored by the DDL block.
 
