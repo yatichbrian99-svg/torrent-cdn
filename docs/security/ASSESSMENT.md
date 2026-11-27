@@ -536,18 +536,34 @@ enabled in production. **CWE:** CWE-1188, CWE-636 (Not Failing Securely).
 
 **Status 2026-11-26 — Fixed** (all three asks). Construction-time fallbacks now log at
 ERROR instead of `pass` (`ai/attestation.py::configure_redis`, `ai/tickets.py::from_redis`),
-and the rate limiter’s no-op branch is no longer silent. The readiness flag is
-`ephemeral_state` on `/api/ai/v1/status` — per store (`nonce_store`, `replay_cache`,
-`rate_limiter`, `verification_counter`), a `shared` boolean, `in_process_allowed`, and a
-`detail` naming exactly which stores are per process — alongside `redis_failures` counters.
-The fallback is opt-in: `config.py::_validate` refuses a production boot with neither
-`REDIS_URL` nor `TCDN_AI_ALLOW_IN_PROCESS_STORES=true`, `Coordinator.__init__` refuses the
-same combination independently, and the opted-in case logs at ERROR and uses a real
+and the rate limiter’s no-op branch is no longer silent. The readiness flag is the
+`ephemeral_state` payload — per store (`nonce_store`, `replay_cache`, `rate_limiter`,
+`verification_counter`), a `shared` boolean, `in_process_allowed`, and a `detail` naming
+exactly which stores are per process — alongside `redis_failures` counters. The fallback
+is opt-in: `config.py::_validate` refuses a production boot with neither `REDIS_URL` nor
+`TCDN_AI_ALLOW_IN_PROCESS_STORES=true`, `Coordinator.__init__` refuses the same
+combination independently, and the opted-in case logs at ERROR and uses a real
 per-process limiter rather than a no-op. Development and test behaviour is unchanged.
-Covering tests: `tests/test_ai_ephemeral_state.py` (gate, both opt-in directions, both
-construction-failure paths, dev default, status payload). Residual, not part of the ask:
-an opted-in single-instance production deployment still has per-process replay protection,
-which the status flag and the ERROR log now make visible but cannot make safe.
+
+**Status 2026-11-27 — hardened, still Fixed.** Four corrections from the architecture
+review: (1) the production rule binds only when `ENABLE_TCDN_AI` is on, so a flag-off CDN
+is never refused a boot by an AI-only requirement; (2) the mount decision is
+extracted (`app/ai/mount.py`) and reads the flag before constructing any AI settings —
+flag-off is silent, and a flag-on refusal is an ERROR naming the setting to fix, never its
+value; (3) the detailed posture moved off the public `/api/ai/v1/status` to
+`GET /api/ai/v1/admin/stores` (`require_admin_jwt`, enumerated by
+`tests/test_ai_admin_dependencies.py`), and the public payload is back to its pre-V-12
+shape; (4) a Redis failure **after** boot now fails closed on all three paths with stable
+codes — `503 ticket_store_unavailable` (previously reported as a replay),
+`nonce_store_unavailable`, and `503 rate_limit_unavailable` (previously fail-open, a
+deliberate reversal) — with no per-process fallback, and recovery needs no restart.
+Covering tests: `tests/test_ai_ephemeral_state.py` (gate and its flag scoping, both opt-in
+directions, both construction-failure paths, dev default, public/admin payload split),
+`tests/test_ai_mount_decision.py` (the four-row matrix), `tests/test_ai_fail_closed.py`
+and the updated assertions in `tests/test_ai_redis.py` (three refusal paths plus recovery), `tests/test_ai_status_surface.py` (HTTP public/admin split).
+**Residual:** an opted-in single-instance production deployment still has per-process
+replay protection, which the ERROR log and the admin posture route now make visible but
+cannot make safe across instances.
 
 ---
 

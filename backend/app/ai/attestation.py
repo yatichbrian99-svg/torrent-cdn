@@ -183,8 +183,8 @@ class AttestationService:
         logging; a client that *cannot* be wrapped is a failure and is logged at
         ERROR, because the consequence — nonces that only this process knows
         about — is invisible until a second instance rejects a valid nonce. The
-        coordinator records both outcomes in its store posture and reports them
-        on ``/api/ai/v1/status`` (audit V-12).
+        coordinator records both outcomes in its store posture; the admin route
+        ``GET /api/ai/v1/admin/stores`` publishes them (audit V-12, ruling C4).
 
         ``on_failure`` is the runtime alert seam: the Redis store reports every
         failed consume/issue through it (the coordinator turns those into an

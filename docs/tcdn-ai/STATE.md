@@ -1,6 +1,9 @@
 # TCDN-AI — STATE (single source of truth)
 
-Last updated: **2026-11-26** (audit refresh: AI code confirmed on `main`, V-12
+Last updated: **2026-11-27** (V-12 hardening: flag-scoped production rule, tested
+mount decision, admin-only store posture, fail-closed runtime Redis loss)
+
+Previous: **2026-11-26** (audit refresh: AI code confirmed on `main`, V-12
 store posture, deprecated `TCDN_AI_ENABLED` removed)
 
 **Where it lives.** TCDN-AI is on **`main` @ `cef4b43`** — merged as `284d1fd`
@@ -300,14 +303,26 @@ statements startup issues in both positions; break-tested).
    client.)
 10. Junk in the tree: `backend/.coverage` (gitignored build artefact), frontend
     debug scripts.
-11. ~~Ephemeral state falls back silently~~ **Fixed (V-12, 2026-11-26)**: the
-    nonce store, ticket replay cache, rate limiter and daily verification counter
-    each used to fall back to per-process state without a word. A construction
-    failure now logs at ERROR, the fallback is reported on `/api/ai/v1/status`
-    (`ephemeral_state`, `redis_failures`), and production refuses to boot without
-    Redis unless `TCDN_AI_ALLOW_IN_PROCESS_STORES=true` is set (a real limiter,
-    never a no-op, is used in that opted-in case). Runtime Redis failures already
-    failed closed and logged; that path is unchanged.
+11. ~~Ephemeral state falls back silently~~ **Fixed (V-12, 2026-11-26;
+    hardened 2026-11-27)**: the nonce store, ticket replay cache, rate limiter and
+    daily verification counter each used to fall back to per-process state
+    without a word. A construction failure now logs at ERROR, and production
+    refuses to boot without Redis unless
+    `TCDN_AI_ALLOW_IN_PROCESS_STORES=true` is set (a real limiter, never a no-op,
+    is used in that opted-in case). The rule binds only when `ENABLE_TCDN_AI` is
+    on: a flag-off CDN is never refused a boot by an AI-only requirement, and the
+    mount decision (`app/ai/mount.py`) reads the flag before it constructs any AI
+    settings, logging an ERROR that names the setting to fix when a flag-on
+    deployment is refused. The detailed posture (`ephemeral_state`,
+    `redis_failures`) is **admin-only** at `GET /api/ai/v1/admin/stores`;
+    `/api/ai/v1/status` keeps only what it exposed before V-12. Runtime Redis loss
+    after a successful boot now fails closed with a stable code on every path —
+    `ticket_store_unavailable`, `nonce_store_unavailable`,
+    `rate_limit_unavailable` — with no fallback to a per-process dictionary, and
+    recovery is automatic (no restart). **Residual:** an opted-in single-instance
+    production deployment still has per-process replay protection; the ERROR log
+    and the admin posture route make it visible but cannot make it safe across
+    instances.
 
 ## 7. Next three actions
 
