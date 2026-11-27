@@ -49,8 +49,21 @@ your deployment, the corresponding guarantee does not exist.
    `TCDN_AI_ALLOW_IN_PROCESS_STORES=true` is set explicitly. The residual risk is
    the opted-in case: with per-process state, limits multiply across coordinator
    instances and a ticket could be claimed on two of them. The opted-in posture is
-   logged at ERROR and published on `/api/ai/v1/status`, so it is visible rather
-   than silent, but it is still unsafe for more than one instance.
+   logged at ERROR and published on the admin posture route
+   (`GET /api/ai/v1/admin/stores`), so it is visible rather than silent, but it is
+   still unsafe for more than one instance.
+   **A Redis outage after a successful boot fails closed on all three paths**
+   (C3): a ticket whose replay claim cannot reach Redis is refused
+   `503 ticket_store_unavailable`, a nonce that cannot be popped is refused
+   `nonce_store_unavailable`, and a rate-limit check that cannot reach Redis is
+   refused `503 rate_limit_unavailable` rather than allowing an unbounded
+   budget. The absolute paths are unchanged. No path falls back to a per-process
+   dictionary: `tests/test_ai_fail_closed.py` proves each refusal and that the
+   same object accepts the operation once Redis answers again, i.e. recovery is
+   automatic and does not require a restart. Note that the rate-limiter
+   behaviour is a deliberate reversal of the earlier fail-open choice: with
+   Redis configured, placement is already refused by the replay/nonce paths
+   during an outage, so a distinct 503 is more honest than a silent burst.
 6. **Admin surface shares the backend listener.** It is protected by the existing
    admin JWT and cannot be reached with an AI key, but the prompt asked for a
    separate listener or strong separation. Network-level separation is a follow-up.

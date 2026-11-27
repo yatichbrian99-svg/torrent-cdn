@@ -28,7 +28,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import clock
-from .errors import AttestationError
+from .errors import AttestationError, UnavailableError
 from .nonce_store import NonceStore
 
 logger = logging.getLogger(__name__)
@@ -267,13 +267,17 @@ class RedisReplayCache:  # pragma: no cover - exercised through coordinator brea
             ttl = max(1, expires_at - int(self._clock()))
             try:
                 return twin.set(key, "1", nx=True, ex=ttl) is not None
-            except Exception as exc:  # Redis is optional by design
-                # Fail closed AND signal it: with Redis configured, this branch
-                # refusing every claim is indistinguishable from every ticket
-                # being a replay, which is exactly the outage that used to be a
-                # warning nobody saw.
+            except Exception as exc:
+                # Fail closed *and* say why. Returning False made a Redis outage
+                # look like "every ticket is a replay" — a stable but false
+                # code — and was one step away from a silent fallback to the
+                # per-process dict, which would let a ticket be claimed on
+                # another instance.
                 note_redis_failure("ticket_claim", ticket_jti, exc, self._on_failure)
-                return False
+                raise UnavailableError(
+                    "ticket replay store is unavailable",
+                    code="ticket_store_unavailable",
+                ) from exc
         return _run_sync(self._claim(ticket_jti, expires_at))
 
     async def _claim(self, ticket_jti: str, expires_at: int) -> bool:
@@ -282,9 +286,11 @@ class RedisReplayCache:  # pragma: no cover - exercised through coordinator brea
         ttl = max(1, expires_at - now)
         try:
             ok = await self._redis.set(key, "1", nx=True, ex=ttl)
-        except Exception as exc:  # never crash the coordinator; fail closed
+        except Exception as exc:
             note_redis_failure("ticket_claim", ticket_jti, exc, self._on_failure)
-            return False
+            raise UnavailableError(
+                "ticket replay store is unavailable", code="ticket_store_unavailable"
+            ) from exc
         return ok is not None
 
 
