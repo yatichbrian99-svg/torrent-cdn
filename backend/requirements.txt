@@ -32,3 +32,11 @@ resend>=2.30.0,<3.0.0
 # maintained by the Python Cryptographic Authority and is the vetted primitive
 # library required by docs/tcdn-ai/SECURITY.md — no hand-rolled crypto.
 cryptography>=50.0.0,<51.0.0
+# TCDN-AI canonical token counting (Phase B2 shadow mode). Pinned exactly: the
+# canonical count is defined as THIS tokenizer's count of the profile-normalized
+# text, so a version bump silently changes what every shadow record means and
+# needs a new profile hash. Apache-2.0; the abi3 wheel
+# (cp310-abi3-manylinux_2_17_x86_64) covers the 3.11 deploy image and the dev
+# interpreter, and nothing else is installed for the deploy target. The import
+# is lazy and AI-path-only, so a missing wheel cannot break CDN boot.
+tokenizers==0.23.3
