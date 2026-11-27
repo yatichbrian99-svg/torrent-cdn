@@ -700,7 +700,9 @@ class Coordinator:
             enriched: list[WorkerCandidate] = []
             for candidate in candidates:
                 if candidate.transport == "pull":
-                    ready = await self.pull.is_parked(candidate.node_id)
+                    # Backoff suppresses pull_ready on every replica, not just
+                    # the one that saw the failure (G4).
+                    ready = await self.pull.is_ready(candidate.node_id)
                     p95, _measured = self.pull.metrics.dispatch_p95(candidate.node_id)
                     candidate = replace(candidate, parked=ready, dispatch_ms_p95=p95)
                 enriched.append(candidate)
@@ -1696,8 +1698,53 @@ class Coordinator:
         if self.pull is not None:
             self.pull.metrics.record_early_fail()
             await self.pull.forget(job_id)
+        if reason == "pull_start_timeout" and job.node_id:
+            await self._record_pull_strike(job.node_id)
         logger.warning("pull job %s failed early (%s)", job_id, reason)
         return True
+
+    async def _record_pull_strike(self, node_id: str) -> int:
+        """Back off a pull node that keeps missing the start window (G4).
+
+        Reuses the existing suspension machinery: ``store.penalize_node(...
+        suspend=True)`` sets the persisted ``suspended`` flag that placement
+        and the admin health counts already honour, so a suspended pull node is
+        reported exactly like a suspended push node and needs an operator to
+        clear. Below the threshold the suppression is a Redis backoff key, so
+        it applies across replicas and expires without a restart.
+        """
+        if self.pull is None:
+            return 0
+        strikes = await self.pull.register_strike(node_id)
+        if strikes <= 0:
+            return 0
+        threshold = self.settings.pull_strike_suspend_threshold
+        if strikes >= threshold:
+            await self.store.penalize_node(node_id, reputation_delta=-10, suspend=True)
+            await self.store.audit(
+                "pull.node_suspended",
+                actor="coordinator",
+                subject=node_id,
+                detail={"strikes": strikes},
+            )
+            logger.warning(
+                "pull node %s suspended after %d start-window failures",
+                node_id,
+                strikes,
+            )
+            return strikes
+        delay = min(
+            self.settings.pull_strike_backoff_base_seconds * (2 ** (strikes - 1)),
+            self.settings.pull_strike_backoff_max_seconds,
+        )
+        await self.pull.begin_backoff(node_id, delay)
+        await self.store.audit(
+            "pull.backoff",
+            actor="coordinator",
+            subject=node_id,
+            detail={"strikes": strikes, "backoff_seconds": int(delay)},
+        )
+        return strikes
 
     async def attest(self, auth: AuthContext, envelope: SignedEnvelope) -> dict:
         self.require_scope(auth, "worker")

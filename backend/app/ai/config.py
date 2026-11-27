@@ -212,6 +212,16 @@ class AISettings(BaseSettings):
     # free plan allows 50 connections (docs/tcdn-ai/LIMITATIONS.md).
     redis_max_connections: int = Field(default=50, ge=1)
     redis_reserved_shared: int = Field(default=10, ge=0)
+    # ── Pull strike backoff (C4/G4) ────────────────────────────────────────
+    # A node whose claimed job misses the start window is not immediately
+    # eligible again: each consecutive strike doubles the suppression from
+    # ``base`` up to ``max``. At ``threshold`` the node is suspended through the
+    # existing ``penalize_node(suspend=True)`` machinery, which persists on the
+    # node row and needs an operator to clear.
+    pull_strike_backoff_base_seconds: float = Field(default=5.0, gt=0, le=3600)
+    pull_strike_backoff_max_seconds: float = Field(default=300.0, gt=0, le=86400)
+    pull_strike_suspend_threshold: int = Field(default=5, ge=1, le=100)
+    pull_strike_decay_seconds: int = Field(default=3600, ge=60, le=7 * 86_400)
     # Verified profile documents injected at deploy (JSON object or array). Each
     # is checked exactly like a fetched one; a bad entry is logged at ERROR and
     # never registered, so it can only make counting unavailable, never wrong.

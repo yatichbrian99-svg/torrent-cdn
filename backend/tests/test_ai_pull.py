@@ -47,12 +47,24 @@ class FakeRedis:
         self.values: dict[str, bytes] = {}
         self.lists: dict[str, list[bytes]] = {}
         self.events: dict[str, asyncio.Event] = {}
+        self.expiry: dict[str, int | None] = {}
 
     async def set(self, key, value, *, nx=False, ex=None):
         if nx and key in self.values:
             return None
         self.values[key] = value if isinstance(value, bytes) else str(value).encode()
+        self.expiry[key] = ex
         return True
+
+    async def incr(self, key):
+        current = int(self.values.get(key, b"0") or 0) + 1
+        self.values[key] = str(current).encode()
+        return current
+
+    async def ttl(self, key):
+        if key not in self.values:
+            return -2
+        return int(self.expiry.get(key) or -1)
 
     async def get(self, key):
         return self.values.get(key)

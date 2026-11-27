@@ -166,12 +166,18 @@ async def admin_worker_health(
             bucket["healthy"] += 1
     pull_runtime: dict[str, Any] | None = None
     if coordinator.pull is not None:
+        pull_nodes = [n.node_id for n in nodes if n.transport == "pull"]
+        strike_report = await coordinator.pull.strike_report(pull_nodes)
         pull_runtime = {
             "parked": await coordinator.pull.parked_count(),
             "active_parks": coordinator.pull.active_parks,
             "capacity": coordinator.pull.capacity,
             "pool_size": coordinator.settings.pull_park_pool_size,
             "dispatch": coordinator.pull.metrics.snapshot(),
+            # G4: consecutive start-window failures and the remaining
+            # suppression, per pull node. Operator detail only.
+            "strikes": strike_report["strikes"],
+            "backoff_seconds": strike_report["backoff_seconds"],
         }
     return {
         "transports": counts,

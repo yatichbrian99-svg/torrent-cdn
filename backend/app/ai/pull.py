@@ -43,6 +43,12 @@ INFLIGHT_KEY = "ai:pull:inflight:{node_id}:{park_id}"
 NONCE_KEY = "ai:pull:nonce:{node_id}:{nonce}"
 CLAIM_KEY = "ai:pull:claimed:{job_id}"
 START_KEY = "ai:pull:started:{job_id}"
+#: Consecutive start-window failures. Redis (not the process) because a strike
+#: on one replica must suppress the node on every replica.
+STRIKES_KEY = "ai:pull:strikes:{node_id}"
+#: While this key exists the node is not offered pull work (exponential
+#: backoff, G4). TTL is the suppression itself, so no reader has to clock it.
+BACKOFF_KEY = "ai:pull:backoff:{node_id}"
 
 #: Delete the park key only if it still belongs to this park. Without the
 #: compare, a disconnecting zombie park could delete the *new* park's key.
@@ -101,6 +107,7 @@ class PullMetrics:
         self.claim_misses = 0
         self.cancelled_parks = 0
         self.recovered_handoffs = 0
+        self.strikes_recorded = 0
 
     def record_dispatch(self, node_id: str, milliseconds: float) -> None:
         value = max(0.0, float(milliseconds))
@@ -127,6 +134,10 @@ class PullMetrics:
     def record_recovered_handoff(self) -> None:
         with self._lock:
             self.recovered_handoffs += 1
+
+    def record_strike(self) -> None:
+        with self._lock:
+            self.strikes_recorded += 1
 
     def dispatch_p95(self, node_id: str) -> tuple[int, bool]:
         """(p95 milliseconds, measured?). Unmeasured means the default is used."""
@@ -158,6 +169,7 @@ class PullMetrics:
                 "claim_misses": self.claim_misses,
                 "cancelled_parks": self.cancelled_parks,
                 "recovered_handoffs": self.recovered_handoffs,
+                "strikes_recorded": self.strikes_recorded,
             }
 
 
@@ -280,6 +292,71 @@ class PullStore:
 
     async def is_parked(self, node_id: str) -> bool:
         return await self.current_park(node_id) is not None
+
+    async def is_ready(self, node_id: str) -> bool:
+        """Parked *and* not in strike backoff: what the scheduler may pick."""
+        if await self.in_backoff(node_id):
+            return False
+        return await self.is_parked(node_id)
+
+    # ── strikes and backoff (G4) ────────────────────────────────────
+
+    async def register_strike(self, node_id: str) -> int:
+        """Count one start-window failure and return the new consecutive count."""
+        try:
+            count = int(await self.redis.incr(STRIKES_KEY.format(node_id=node_id)))
+            await self.redis.expire(
+                STRIKES_KEY.format(node_id=node_id),
+                self.settings.pull_strike_decay_seconds,
+            )
+        except Exception:
+            return 0
+        self.metrics.record_strike()
+        return count
+
+    async def strike_count(self, node_id: str) -> int:
+        try:
+            raw = await self.redis.get(STRIKES_KEY.format(node_id=node_id))
+        except Exception:
+            return 0
+        if raw is None:
+            return 0
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 0
+
+    async def begin_backoff(self, node_id: str, seconds: float) -> None:
+        try:
+            await self.redis.set(
+                BACKOFF_KEY.format(node_id=node_id),
+                b"1",
+                ex=max(1, int(seconds)),
+            )
+        except Exception:
+            pass
+
+    async def in_backoff(self, node_id: str) -> bool:
+        try:
+            return bool(await self.redis.exists(BACKOFF_KEY.format(node_id=node_id)))
+        except Exception:
+            return False
+
+    async def strike_report(self, node_ids: list[str]) -> dict[str, Any]:
+        """Per-node strikes and remaining backoff for the admin report (G4)."""
+        strikes: dict[str, int] = {}
+        backoff: dict[str, int] = {}
+        for node_id in node_ids:
+            count = await self.strike_count(node_id)
+            if count:
+                strikes[node_id] = count
+            try:
+                ttl = int(await self.redis.ttl(BACKOFF_KEY.format(node_id=node_id)))
+            except Exception:
+                ttl = -2
+            if ttl > 0:
+                backoff[node_id] = ttl
+        return {"strikes": strikes, "backoff_seconds": backoff}
 
     async def parked_count(self) -> int | None:
         try:
