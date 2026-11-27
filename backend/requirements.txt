@@ -39,4 +39,9 @@ cryptography>=50.0.0,<51.0.0
 # (cp310-abi3-manylinux_2_17_x86_64) covers the 3.11 deploy image and the dev
 # interpreter, and nothing else is installed for the deploy target. The import
 # is lazy and AI-path-only, so a missing wheel cannot break CDN boot.
+#
+# Installed from requirements-tokenizers.lock with --no-deps (K5b): the package
+# metadata's huggingface-hub requirement is for from_pretrained, which no code
+# here calls — the verified artifact is loaded with Tokenizer.from_str. Keeping
+# it in the main lock would drag the whole unused Hub closure into the image.
 tokenizers==0.23.3

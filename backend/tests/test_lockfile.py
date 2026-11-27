@@ -28,13 +28,14 @@ sys.path.insert(0, str(BACKEND / "scripts"))
 import check_lockfile
 
 RUNTIME_LOCK = BACKEND / "requirements.lock"
+TOKENIZER_LOCK = BACKEND / "requirements-tokenizers.lock"
 DEV_LOCK = BACKEND / "requirements-dev.lock"
 
 
 class TestTheCommittedLockfiles:
     def test_the_runtime_lock_agrees_with_requirements(self):
         problems = check_lockfile.check(
-            BACKEND / "requirements.txt", RUNTIME_LOCK
+            BACKEND / "requirements.txt", RUNTIME_LOCK, TOKENIZER_LOCK
         )
         assert problems == [], problems
 
@@ -43,6 +44,29 @@ class TestTheCommittedLockfiles:
             BACKEND / "requirements-dev.txt", DEV_LOCK
         )
         assert problems == [], problems
+
+    def test_the_tokenizer_lives_only_in_the_no_deps_lock(self):
+        """K5b: the image installs tokenizers alone, not its unused Hub closure."""
+        main, _ = check_lockfile.parse_lock(RUNTIME_LOCK)
+        extra, extra_hashes = check_lockfile.parse_lock(TOKENIZER_LOCK)
+        assert extra == {"tokenizers": "0.23.3"}
+        assert "tokenizers" not in main
+        assert all(count >= 1 for count in extra_hashes.values())
+        # The closure tokenizers declares but does not import must not be left
+        # in the main lock: --no-deps makes it unreachable, and keeping it would
+        # ship nine packages no code path uses.
+        for dropped in (
+            "huggingface-hub",
+            "httpx2",
+            "httpcore2",
+            "hf-xet",
+            "fsspec",
+            "filelock",
+            "pyyaml",
+            "tqdm",
+            "truststore",
+        ):
+            assert dropped not in main, dropped
 
     def test_torrentool_stays_at_the_infohash_compatible_version(self):
         versions, _ = check_lockfile.parse_lock(RUNTIME_LOCK)
@@ -106,6 +130,37 @@ class TestDriftIsCaught:
         lock = self._write(tmp_path, "requirements.lock", "")
         problems = check_lockfile.check(reqs, lock)
         assert problems
+
+    def test_an_extra_lock_package_not_in_requirements_is_reported(self, tmp_path):
+        """The no-deps lock may narrow the image, never add to it."""
+        reqs = self._write(tmp_path, "requirements.txt", "httpx>=0.25\n")
+        lock = self._write(
+            tmp_path,
+            "requirements.lock",
+            "httpx==0.28.1 \\\n    --hash=sha256:" + "d" * 64 + "\n",
+        )
+        extra = self._write(
+            tmp_path,
+            "extra.lock",
+            "left-pad==1.0.0 \\\n    --hash=sha256:" + "e" * 64 + "\n",
+        )
+        problems = check_lockfile.check(reqs, lock, extra)
+        assert any("not in requirements.txt" in p for p in problems), problems
+
+    def test_a_package_in_both_locks_is_reported(self, tmp_path):
+        reqs = self._write(tmp_path, "requirements.txt", "httpx>=0.25\n")
+        entry = "httpx==0.28.1 \\\n    --hash=sha256:" + "f" * 64 + "\n"
+        lock = self._write(tmp_path, "requirements.lock", entry)
+        extra = self._write(tmp_path, "extra.lock", entry)
+        problems = check_lockfile.check(reqs, lock, extra)
+        assert any("in both" in p for p in problems), problems
+
+    def test_a_requirement_only_in_a_missing_extra_lock_is_reported(self, tmp_path):
+        reqs = self._write(tmp_path, "requirements.txt", "tokenizers==0.23.3\n")
+        lock = self._write(tmp_path, "requirements.lock", "")
+        extra = self._write(tmp_path, "extra.lock", "")
+        problems = check_lockfile.check(reqs, lock, extra)
+        assert any("tokenizers" in p for p in problems), problems
 
 
 class TestMarkerAndCommentHandling:
