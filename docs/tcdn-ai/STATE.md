@@ -20,11 +20,18 @@ identical to `main` (`898a7b1`, a CDN auth-only branch): AI subset with the flag
 on — **580 passed, 33 skipped, 0 failed**, 30 s, exit 0. Every skip is one of the
 real-service lanes (`TEST_POSTGRES_URL` / `TEST_REDIS_URL` unset), not a
 disabled test. `scripts/dead_code_audit.py` **passes** with 0 findings. Level 1
-status recomputed from `PUSH_CHECKLIST.md` (not copied): **55 rows — 53
-`VERIFIED`, 2 `PARTIAL` (4.4 live Paystack, 6.1 verification)**; 0 `MISSING`, and
-12.4 is closed. Two rows are `VERIFIED` with a qualifier in the note
-("limited", "scope in notes"); they are counted as verified because the note
-names the residual, not an open clause.
+status recomputed from `PUSH_CHECKLIST.md` (not copied): **56 P1 rows — 47
+clean `VERIFIED`, 7 `VERIFIED` carrying a qualifier, 2 `PARTIAL` (4.4 live
+Paystack, 6.1 verification)**; 0 `MISSING`. The seven qualifier cells, verbatim:
+`**VERIFIED (scope in notes)**` (1.9), `**VERIFIED (limited)**` (3.1),
+`**VERIFIED (self-review)**` (5.1), `**VERIFIED (limited)**` (5.3),
+`**VERIFIED (one HIGH accepted on evidence)**` (5.5), `**VERIFIED** (real swarm
+still absent)` (7.1), `**VERIFIED (limit found)**` (10.2).
+
+*Corrected 2026-11-27:* this paragraph previously said 55 rows / 53 verified.
+The parser had dropped **2.4b**, the only P1 row with a non-numeric id. No row
+status changes: the same file parsed correctly gives 56, and the old figure is
+withdrawn.
 
 **Measured 2026-10-30, the security scanners** (CI run **41013374030**, all three
 jobs green on `3b3c588`): the blocking Trivy gate reports **0** fixed CRITICAL/HIGH

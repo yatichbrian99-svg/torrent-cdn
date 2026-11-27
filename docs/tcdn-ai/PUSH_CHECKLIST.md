@@ -14,6 +14,25 @@ Nothing here is inherited from an earlier report.
 | **P2** | 0 | 2 | 0 | **28** | 0 | 1 | 31 |
 | **DEFER** | 0 | 0 | 0 | 0 | 2 | 0 | 2 |
 
+**P1 detail (2026-11-27, statuses unchanged):** **47 clean `VERIFIED`, 7
+`VERIFIED` with a qualifier, 2 `PARTIAL` — 56 rows.** The seven qualifier cells,
+verbatim, with their rows:
+
+| Row | Status cell (verbatim) |
+|---|---|
+| 1.9 | `**VERIFIED (scope in notes)**` |
+| 3.1 | `**VERIFIED (limited)**` |
+| 5.1 | `**VERIFIED (self-review)**` |
+| 5.3 | `**VERIFIED (limited)**` |
+| 5.5 | `**VERIFIED (one HIGH accepted on evidence)**` |
+| 7.1 | `**VERIFIED** (real swarm still absent)` |
+| 10.2 | `**VERIFIED (limit found)**` |
+
+The two `PARTIAL` rows are 4.4 and 6.1. The `VERIFIED` column above counts all
+54 verified rows together (47 + 7); no row status was changed in this pass. An
+earlier note in this repo said 55 rows / 53 verified; that parse dropped 2.4b,
+the only P1 row with a non-numeric id.
+
 Counts produced by parsing the tables in this file (not estimated). **Recounted 2026-11-01** at
 `b3e0300`, the commit whose five PR-triggered workflows are all green: P1 is
 **54 / 2 / 0 / 0** of 56, the two being **4.4** (owner-blocked) and **6.1** (gateway-mode-only,
