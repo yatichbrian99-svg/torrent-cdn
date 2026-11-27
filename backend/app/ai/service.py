@@ -1202,14 +1202,20 @@ class Coordinator:
         until the 900 s sweep: the customer's available balance would be
         reduced for a request that never ran.
 
-        Idempotent and only touches jobs that have not started: a settled or
-        already-failed job is left alone.
+        Idempotent, and **only** reachable before dispatch. A job that has a
+        receipt or a gateway measurement has proved it reached a worker: it is
+        settled (or awaiting review), and abandoning it would release a hold
+        against work that was really done and then let the late settlement
+        charge a job marked failed. So both signals are checked, not trusted to
+        the caller's position in the code, and ``running`` is refused because a
+        job that has started is exactly the one this method must not touch.
         """
         job = await self.store.get_job(job_id)
-        if job is None or job.status not in {
-            JobStatus.PLACED.value,
-            JobStatus.RUNNING.value,
-        }:
+        if job is None or job.status != JobStatus.PLACED.value:
+            return False
+        if job.receipt is not None or await self.store.get_receipt(job_id) is not None:
+            return False
+        if await self.store.get_gateway_measurement(job_id) is not None:
             return False
         await self.store.release_hold(job_id)
         await self.store.mark_job(job_id, status=JobStatus.FAILED.value)

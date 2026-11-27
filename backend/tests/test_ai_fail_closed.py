@@ -227,10 +227,129 @@ class TestPlacementCleanup:
 
         # Idempotent: the cleanup cannot fail a settled job or double-release.
         assert (
-            await ai_env.coordinator.abandon_placement(jobs[0].job_id, "again")
-            is False
+            await ai_env.coordinator.abandon_placement(jobs[0].job_id, "again") is False
         )
         assert await ai_env.store.held_micro(ai_env.account_id) == 0
+
+
+class TestAbandonIsPreDispatchOnly:
+    """Ruling 4: the cleanup path must not be able to undo delivered work."""
+
+    @pytest.mark.asyncio
+    async def test_a_job_with_a_gateway_measurement_is_not_abandoned(
+        self, ai_env, ai_worker_factory
+    ):
+        import hashlib
+
+        from app.ai.clock import now_unix
+        from app.ai.models import GatewayMeasurement, PlacementRequest
+
+        await ai_worker_factory()
+        placement = await ai_env.coordinator.place(
+            ai_env.auth,
+            PlacementRequest(model=ai_env.model.model_id, max_tokens=64),
+        )
+        job = await ai_env.store.get_job(placement.job_id)
+        await ai_env.coordinator.submit_gateway_measurement(
+            job.job_id,
+            GatewayMeasurement(
+                job_id=job.job_id,
+                prompt_tokens=10,
+                completion_tokens=20,
+                token_frames=20,
+                output_sha256=hashlib.sha256(b"delivered").hexdigest(),
+                measured_at=int(now_unix()),
+            ),
+        )
+
+        assert await ai_env.coordinator.abandon_placement(job.job_id, "late") is False
+        row = await ai_env.store.get_job(job.job_id)
+        assert row.status == "placed"
+        # The hold is untouched: a measured job is awaiting settlement, not lost.
+        assert await ai_env.store.held_micro(ai_env.account_id) > 0
+
+    @pytest.mark.asyncio
+    async def test_a_settled_job_with_a_receipt_is_not_abandoned(
+        self, ai_env, ai_worker_factory
+    ):
+        import hashlib
+
+        from app.ai.models import PlacementRequest, SignedEnvelope
+        from app.ai.receipts import sign_receipt
+
+        agent = await ai_worker_factory()
+        placement = await ai_env.coordinator.place(
+            ai_env.auth,
+            PlacementRequest(model=ai_env.model.model_id, max_tokens=64),
+        )
+        job = await ai_env.store.get_job(placement.job_id)
+        payload = {
+            "job_id": job.job_id,
+            "node_id": job.node_id,
+            "account_id": job.account_id,
+            "model": job.model,
+            "manifest_hash": job.manifest_hash,
+            "input_tokens": 10,
+            "output_tokens": 10,
+            "output_sha256": hashlib.sha256(b"delivered").hexdigest(),
+            "started_at": job.created_at,
+            "finished_at": job.created_at + 1,
+        }
+        document = sign_receipt(payload, agent.identity.identity_private_key)
+        settled = await ai_env.coordinator.submit_receipt(
+            SignedEnvelope(
+                payload=document["payload"],
+                key_id=document["key_id"],
+                alg=document["alg"],
+                sig=document["sig"],
+            )
+        )
+
+        assert await ai_env.coordinator.abandon_placement(job.job_id, "late") is False
+        row = await ai_env.store.get_job(job.job_id)
+        assert row.status == settled.status.value == "settled"
+
+    def test_the_only_call_site_is_before_dispatch(self):
+        """Structural proof, not a promise: the call is above every send.
+
+        ``Gateway.open`` is the only caller, and its ``abandon_placement`` call
+        precedes the point where the encrypted request to a worker is built and
+        the frames are drained. A future call site added after dispatch fails
+        this test, and so does a new caller in another module.
+        """
+        import ast
+        import inspect
+        import textwrap
+        from pathlib import Path
+
+        from app.ai.gateway import Gateway
+
+        tree = ast.parse(textwrap.dedent(inspect.getsource(Gateway.open)))
+        abandon_lines = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and getattr(node.func, "attr", "") == "abandon_placement"
+        ]
+        dispatch_lines = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and getattr(node.func, "attr", "") == "_decrypt_frames"
+        ]
+        assert abandon_lines, "the pre-dispatch cleanup disappeared"
+        assert dispatch_lines, "the dispatch point moved; re-derive the ordering"
+        assert max(abandon_lines) < min(dispatch_lines)
+
+        package = Path(inspect.getfile(Gateway)).parent
+        call_sites = {}
+        for path in sorted(package.glob("*.py")):
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                if "abandon_placement(" in line:
+                    call_sites.setdefault(path.name, []).append(number)
+        assert set(call_sites) == {"gateway.py", "service.py"}, call_sites
+        # service.py holds the definition; gateway.py holds the one call.
+        assert len(call_sites["gateway.py"]) == 1
 
 
 class TestRateLimitFailsClosed:
