@@ -189,6 +189,20 @@ class HeartbeatPayload(_Strict):
     sent_at: int
 
 
+class PullRequestPayload(_Strict):
+    """Signed park request (Phase C3). Domain ``tcdn-ai/pull/v1``.
+
+    ``park_nonce`` is single-use: it is spent in Redis after the signature is
+    verified, so a replayed body is refused before a park key exists. The node
+    id here must match both the path and the authenticated key's node owner.
+    """
+
+    node_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    park_nonce: str = Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+    wait_seconds: int = Field(default=25, ge=1, le=60)
+    sent_at: int
+
+
 class SignedEnvelope(_Strict):
     """Self-signed request body (registration, heartbeat, receipts).
 

@@ -164,10 +164,24 @@ async def admin_worker_health(
         age = max(0, now_ts - int(node.last_heartbeat))
         if age <= HEARTBEAT_TIMEOUT_SECONDS and not node.suspended:
             bucket["healthy"] += 1
+    pull_runtime: dict[str, Any] | None = None
+    if coordinator.pull is not None:
+        pull_runtime = {
+            "parked": await coordinator.pull.parked_count(),
+            "active_parks": coordinator.pull.active_parks,
+            "capacity": coordinator.pull.capacity,
+            "pool_size": coordinator.settings.pull_park_pool_size,
+            "dispatch": coordinator.pull.metrics.snapshot(),
+        }
     return {
         "transports": counts,
         "health_source": "heartbeat_age",
         "heartbeat_timeout_seconds": HEARTBEAT_TIMEOUT_SECONDS,
+        # Pull nodes cannot carry a verification run until C4, so every
+        # registered pull node is reported as unverified rather than silently
+        # sampled and failed.
+        "pull_unverified": counts["pull"]["registered"],
+        "pull_runtime": pull_runtime,
     }
 
 

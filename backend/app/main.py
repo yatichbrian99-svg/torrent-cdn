@@ -1042,6 +1042,9 @@ if _ai_enabled:
     # run the CDN backend.
     app.include_router(ai_routes.router)
     app.include_router(ai_routes.admin_router)
+    # Pull transport (C3) is a separate router so flag-off means the paths are
+    # absent from the route table, not merely refusing requests.
+    ai_routes.include_pull_routes(app, ai_routes.get_ai_settings())
     # Account-scoped console API (JWT, not API key) behind the same flag: the
     # dashboard is a browser, and the gateway's routes are key-authenticated on
     # purpose. Flag off ⇒ none of these paths exist.

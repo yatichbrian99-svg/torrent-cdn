@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from ..database import get_db_pool, get_redis
 from ..routes.admin import require_admin_jwt
@@ -31,6 +32,7 @@ from .errors import (
     AuthenticationError,
     LimitExceeded,
     PayloadTooLarge,
+    UnavailableError,
     ValidationError,
 )
 from .keyring import KeyRing, load_keyring
@@ -57,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ai/v1", tags=["tcdn-ai"])
 admin_router = APIRouter(prefix="/api/ai/v1/admin", tags=["tcdn-ai-admin"])
+# Mounted only when TCDN_AI_PULL_TRANSPORT is on (C3/R6). Off means these
+# paths do not exist at all, not that they answer 503.
+pull_router = APIRouter(prefix="/api/ai/v1", tags=["tcdn-ai-pull"])
 
 _coordinator: Coordinator | None = None
 _coordinator_override: Coordinator | None = None
@@ -101,11 +106,21 @@ async def get_coordinator() -> Coordinator:
         pool = await get_db_pool()
         store = PostgresStore(pool, settings)
         redis_client = await get_redis()
+        pull_store = None
+        if settings.pull_transport_enabled:
+            # A dedicated, bounded pool: one connection is held for the whole
+            # long-poll, so parks must not compete with tickets/nonces.
+            from .pull import PullStore
+
+            redis_url = os.environ.get("REDIS_URL", "").strip()
+            if redis_url:
+                pull_store = PullStore.from_url(redis_url, settings)
         _coordinator = Coordinator(
             store=store,
             keyring=_keyring(settings),
             settings=settings,
             redis_client=redis_client,
+            pull_store=pull_store,
             clock=now_unix,
         )
     return _coordinator
@@ -281,6 +296,68 @@ async def heartbeat(
     _limit: Annotated[None, Depends(enforce_body_size)],
 ) -> dict:
     return await coordinator.heartbeat(envelope)
+
+
+@pull_router.post("/nodes/{node_id}/pull")
+async def park_node(
+    node_id: str,
+    envelope: SignedEnvelope,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(authenticate)],
+    coordinator: Annotated[Coordinator, Depends(get_coordinator)],
+    _limit: Annotated[None, Depends(enforce_body_size)],
+):
+    """Long-poll for one job: 200 with a sealed envelope, or 204 on timeout.
+
+    No database connection is held while parked: the node lookup and signature
+    check finish before the blocking pop starts. The park budget is per
+    instance, and the blocking connection comes from the dedicated park pool.
+    """
+    payload, _node = await coordinator.authorize_pull(auth, envelope)
+    if payload.node_id != node_id:
+        raise ValidationError(
+            "park node_id does not match the path", code="node_mismatch"
+        )
+    pull = coordinator.pull
+    if pull is None:
+        raise UnavailableError(
+            "pull transport is not configured on this coordinator",
+            code="pull_store_unavailable",
+            details={"retry_after": 2},
+        )
+    if not pull.try_acquire_park():
+        raise UnavailableError(
+            "this instance has no free park slots",
+            code="pull_capacity",
+            details={"retry_after": 1, "capacity": pull.capacity},
+        )
+    task = asyncio.create_task(pull.open_park(node_id, payload.wait_seconds))
+    try:
+        while not task.done():
+            if await request.is_disconnected():
+                task.cancel()
+                break
+            await asyncio.sleep(0.2)
+        if task.cancelled():
+            return Response(status_code=204)
+        try:
+            item = await task
+        except asyncio.CancelledError:
+            return Response(status_code=204)
+    finally:
+        pull.release_park()
+    if item is None:
+        return Response(status_code=204)
+    await coordinator.mark_pull_started(item["job_id"])
+    return JSONResponse({"job_id": item["job_id"], "sealed": item.get("sealed")})
+
+
+def include_pull_routes(app, settings: AISettings) -> bool:
+    """Mount the pull surface only when the flag is on (R6)."""
+    if not settings.pull_transport_enabled:
+        return False
+    app.include_router(pull_router)
+    return True
 
 
 @router.post("/nodes/{node_id}/attestation-nonce")
@@ -554,6 +631,11 @@ _RETRY_AFTER_FOR_CODE = {
     # slot to free, and telling the client avoids a hot retry loop.
     "tokenizer_busy": "1",
     "tokenizer_timeout": "1",
+    # Pull capacity/store outages are transient: a slot frees, or Redis
+    # reconnects, without a process restart.
+    "pull_capacity": "1",
+    "pull_store_unavailable": "2",
+    "pull_handoff_failed": "2",
 }
 
 

@@ -1,0 +1,202 @@
+# ruff: noqa: F811 — fixture imported from test_ai_pull for reuse.
+"""C3d/C3f: the pull channel over a real Redis.
+
+Skips unless ``TEST_REDIS_URL`` is set. Uses database 14 so it cannot collide
+with the rest of the Redis lane (database 0) or the two-instance lane (15).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+import time
+
+import pytest
+import pytest_asyncio
+
+from app.ai.errors import ConflictError, UnavailableError
+from app.ai.pull import PARK_KEY, PullStore
+from app.ai.service import Coordinator
+from tests.test_ai_pull import _envelope, _place, pull_env  # noqa: F401
+
+pytest.importorskip("redis.asyncio")
+
+REDIS_URL = os.environ.get("TEST_REDIS_URL") or os.environ.get("REDIS_URL")
+pytestmark = pytest.mark.skipif(
+    not REDIS_URL, reason="TEST_REDIS_URL/REDIS_URL not set — real-Redis lane only"
+)
+BASE_URL = (REDIS_URL or "").rstrip("/").rpartition("/")[0]
+LIVE_URL = f"{BASE_URL}/14"
+
+
+@pytest_asyncio.fixture
+async def live_redis():
+    from redis.asyncio import Redis
+
+    client = Redis.from_url(LIVE_URL, decode_responses=False)
+    await client.flushdb()
+    try:
+        assert await client.ping() is True
+        yield client
+    finally:
+        await client.flushdb()
+        await client.aclose()
+
+
+def _store(settings, *, pool_size=8):
+    from redis.asyncio import ConnectionPool, Redis
+
+    updated = settings.model_copy(update={"pull_park_pool_size": pool_size})
+    pool = ConnectionPool.from_url(
+        LIVE_URL,
+        max_connections=pool_size,
+        decode_responses=False,
+        socket_timeout=updated.pull_wait_max_seconds + 10,
+    )
+    return PullStore(Redis(connection_pool=pool), updated)
+
+
+async def _wait(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if await predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition never became true")
+
+
+@pytest.mark.asyncio
+async def test_two_replicas_wake_the_new_park_and_not_the_zombie(pull_env):
+    env = pull_env
+    a = _store(env.ai.settings)
+    b = _store(env.ai.settings)
+    try:
+        zombie = asyncio.create_task(a.open_park(env.node_id, 0.4))
+        await _wait(lambda: b.is_parked(env.node_id))
+        zombie_park = await b.current_park(env.node_id)
+        assert zombie_park is not None
+
+        fresh = asyncio.create_task(b.open_park(env.node_id, 3))
+        await _wait(lambda: _new_park(b, env.node_id, zombie_park["park_id"]))
+        fresh_park = await b.current_park(env.node_id)
+        assert fresh_park is not None
+
+        # A claim on replica A reads the CURRENT key, which is B's park.
+        current = await a.current_park(env.node_id)
+        assert current is not None and current["park_id"] == fresh_park["park_id"]
+        await a.push(current, "job_live_1", {"ciphertext": "sealed"})
+        received = await asyncio.wait_for(fresh, 3)
+        assert received is not None and received["job_id"] == "job_live_1"
+
+        assert await asyncio.wait_for(zombie, 3) is None
+    finally:
+        await a.redis.aclose()
+        await b.redis.aclose()
+
+
+async def _new_park(store, node_id, old):
+    park = await store.current_park(node_id)
+    return park is not None and park["park_id"] != old
+
+
+@pytest.mark.asyncio
+async def test_park_nonce_is_single_use_on_a_real_server(pull_env):
+    env = pull_env
+    store = _store(env.ai.settings)
+    env.ai.coordinator.pull = store
+    try:
+        envelope = _envelope(env.agent)
+        await env.ai.coordinator.authorize_pull(env.ai.auth, envelope)
+        with pytest.raises(ConflictError):
+            await env.ai.coordinator.authorize_pull(env.ai.auth, envelope)
+    finally:
+        await store.redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_parks_do_not_starve_the_shared_redis_client(pull_env, live_redis):
+    """Every park slot held, while ticket/nonce/rate-limit work still answers."""
+    env = pull_env
+    store = _store(env.ai.settings, pool_size=3)
+    nodes = [f"node_park_{i}" for i in range(3)]
+    try:
+        for _ in nodes:
+            assert store.try_acquire_park() is True
+        parks = [asyncio.create_task(store.open_park(node, 3)) for node in nodes]
+        await _wait(lambda: _all_parked(nodes, live_redis))
+        # Every pool slot is held by a blocking BLPOP, not just counted.
+        assert len(store.redis.connection_pool._in_use_connections) == 3
+        assert store.try_acquire_park() is False
+        assert store.metrics.snapshot()["skipped_parks"] == 1
+
+        # The shared client is a different pool and must still serve.
+        assert await live_redis.set("normal:key", "1") is True
+        assert await live_redis.get("normal:key") == b"1"
+        assert await live_redis.incr("normal:counter") == 1
+        assert await live_redis.ping() is True
+
+        for task in parks:
+            task.cancel()
+        await asyncio.gather(*parks, return_exceptions=True)
+        for _ in nodes:
+            store.release_park()
+    finally:
+        await store.redis.aclose()
+
+
+async def _all_parked(node_ids, client):
+    for node_id in node_ids:
+        if await client.get(PARK_KEY.format(node_id=node_id)) is None:
+            return False
+    return True
+
+
+@pytest.mark.asyncio
+async def test_async_redis_connection_refused_fails_closed(pull_env):
+    env = pull_env
+    from redis.asyncio import Redis
+
+    dead = Redis.from_url("redis://127.0.0.1:1/0", socket_connect_timeout=0.2)
+    store = PullStore(dead, env.ai.settings)
+    try:
+        with pytest.raises(UnavailableError) as caught:
+            await store.consume_nonce(env.node_id, secrets.token_hex(16))
+        assert caught.value.code == "pull_store_unavailable"
+        with pytest.raises(UnavailableError):
+            await store.open_park(env.node_id, 0.1)
+        assert await store.is_parked(env.node_id) is False
+    finally:
+        await dead.aclose()
+
+
+@pytest.mark.asyncio
+async def test_two_coordinators_claim_a_job_once(pull_env):
+    env = pull_env
+    a = _store(env.ai.settings)
+    b = _store(env.ai.settings)
+    env.ai.coordinator.pull = a
+    second = Coordinator(
+        store=env.ai.store,
+        keyring=env.ai.coordinator.keyring,
+        settings=env.ai.settings,
+        redis_client=env.ai.coordinator._redis,
+        pull_store=b,
+    )
+    try:
+        await a._set_park(
+            PARK_KEY.format(node_id=env.node_id),
+            json.dumps({"park_id": "live", "instance_id": "a", "parked_at": 1}),
+        )
+        placement = await _place(env)
+        results = await asyncio.gather(
+            env.ai.coordinator.claim_pull_job(
+                env.node_id, placement.job_id, {"ciphertext": "x"}
+            ),
+            second.claim_pull_job(env.node_id, placement.job_id, {"ciphertext": "x"}),
+        )
+        assert results.count(True) == 1, results
+    finally:
+        await a.redis.aclose()
+        await b.redis.aclose()

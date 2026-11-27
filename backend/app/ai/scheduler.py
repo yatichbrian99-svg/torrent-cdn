@@ -41,9 +41,11 @@ class WorkerCandidate:
     #: `push` (coordinator dials ``endpoint``) or `pull` (the node parks a
     #: request; C3). C2 records it and filters on it, but no node is parked yet.
     transport: str = "push"
-    #: True only while a pull node has a live parked request. Never true until
-    #: C3, which is why pull nodes are rejected as `pull_not_parked` today.
+    #: True only while a pull node has a live parked request.
     parked: bool = False
+    #: Measured enqueue->pop p95 for a pull node, or None before the first
+    #: samples. ``parked`` and this field are filled at selection time.
+    dispatch_ms_p95: int | None = None
 
     @property
     def attested(self) -> bool:
@@ -71,6 +73,9 @@ class Requirements:
     #: through the parked-request path. False for SDK/direct placements: the
     #: client dials the worker itself, which cannot work for a pull node.
     via_gateway: bool = False
+    #: True for the redundant-execution placement. Pull nodes are excluded until
+    #: C4 gives verification a pull path.
+    verification: bool = False
 
 
 @dataclass
@@ -94,6 +99,8 @@ def _reject_reason(node: WorkerCandidate, req: Requirements, now: int) -> str | 
     # these here means the gateway's `no_worker_endpoint` is a defence in depth
     # rather than the first place a missing endpoint is noticed.
     if node.transport == "pull":
+        if req.verification:
+            return "pull_unverified"
         if not req.via_gateway:
             return "pull_requires_gateway"
         if not node.parked:
@@ -138,7 +145,12 @@ def score(node: WorkerCandidate, req: Requirements) -> float:
     price_penalty = min(
         1.0, node.price_micro_per_mtok / 50_000_000
     )  # 50 credits/1M = max
-    latency_penalty = min(1.0, node.latency_ms_p95 / 2000.0)
+    # Pull nodes have no dial latency; use the measured enqueue->pop p95 (or
+    # the flagged 250 ms default) instead of the heartbeat's dial figure.
+    latency_ms = node.latency_ms_p95
+    if node.transport == "pull" and node.dispatch_ms_p95 is not None:
+        latency_ms = node.dispatch_ms_p95
+    latency_penalty = min(1.0, latency_ms / 2000.0)
     region_bonus = 0.15 if req.region and node.region == req.region else 0.0
     return round(
         (node.reputation / 100.0) * 0.55

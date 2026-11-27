@@ -180,6 +180,29 @@ class AISettings(BaseSettings):
     # Shadow recording itself. Off never changes a response; on never changes a
     # charge.
     tokenizer_shadow_enabled: bool = True
+    # ── Pull transport (Phase C3) ──────────────────────────────────────────
+    # Off by default, and off means the pull routes are not mounted at all.
+    # Requires a shared Redis: the park key, per-park queue and nonce replay
+    # cache are cross-instance state, and per-process state would let two
+    # coordinators park the same node twice.
+    pull_transport_enabled: bool = False
+    #: Dedicated connection pool for blocking parks. A parked worker holds one
+    #: connection for the whole long-poll, so this pool is separate from the
+    #: client every ticket/nonce/rate-limit path uses.
+    pull_park_pool_size: int = Field(default=40, ge=1, le=500)
+    #: Per-instance parked cap. The effective cap is the smaller of this and
+    #: ``pull_park_pool_size``: a park above the pool size would wait for a
+    #: connection instead of being refused, which is not a park.
+    pull_max_parked_per_instance: int = Field(default=200, ge=1, le=5000)
+    #: Long-poll ceiling. A client asking for more is refused, not clamped.
+    pull_wait_max_seconds: int = Field(default=25, ge=1, le=60)
+    #: How long a claimed pull job may go without the worker acknowledging the
+    #: handoff before the hold is released and the job fails early.
+    pull_start_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
+    pull_park_ttl_seconds: int = Field(default=40, ge=5, le=120)
+    pull_queue_ttl_seconds: int = Field(default=60, ge=5, le=300)
+    pull_nonce_ttl_seconds: int = Field(default=120, ge=30, le=600)
+    pull_clock_skew_seconds: int = Field(default=30, ge=0, le=300)
     # Verified profile documents injected at deploy (JSON object or array). Each
     # is checked exactly like a fetched one; a bad entry is logged at ERROR and
     # never registered, so it can only make counting unavailable, never wrong.

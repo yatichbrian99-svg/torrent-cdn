@@ -155,6 +155,25 @@ def decide_ai_mount(
             detail=detail,
         )
 
+    # Pull transport is cross-instance by construction: a park key, its queue
+    # and the nonce cache are read by a different replica than the one that
+    # wrote them. Without a shared Redis there is no correct single-process
+    # fallback (two processes would each believe they own the park), so a
+    # deployment that turns it on without REDIS_URL must not mount AI at all.
+    if settings.pull_transport_enabled and not str(source.get("REDIS_URL", "")).strip():
+        detail = (
+            "TCDN-AI pull transport is enabled but REDIS_URL is not set, so the "
+            "API stays unmounted. Fix TCDN_AI_PULL_TRANSPORT or REDIS_URL"
+        )
+        logger.error("%s", detail)
+        return AIMountDecision(
+            enabled=False,
+            reason="config_refused",
+            settings=("TCDN_AI_PULL_TRANSPORT", "REDIS_URL"),
+            log_level="error",
+            detail=detail,
+        )
+
     if settings.is_production and settings.in_process_stores_allowed:
         detail = (
             "TCDN-AI is mounted with per-process nonce/replay/rate-limit state "

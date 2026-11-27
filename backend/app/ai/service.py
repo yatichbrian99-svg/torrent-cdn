@@ -22,7 +22,7 @@ import logging
 import os
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -63,6 +63,7 @@ from .models import (
     NodeRegistrationResponse,
     NodeType,
     PlacementRequest,
+    PullRequestPayload,
     ReceiptPayload,
     SettlementResponse,
     SignedEnvelope,
@@ -103,6 +104,7 @@ HEARTBEAT_DOMAIN = "tcdn-ai/heartbeat/v1"
 # Worker heartbeat interval is 30s; three missed beats means the node is gone.
 HEARTBEAT_TIMEOUT_SECONDS = 120
 ATTESTATION_EVIDENCE_DOMAIN = "tcdn-ai/attestation-evidence/v1"
+PULL_DOMAIN = "tcdn-ai/pull/v1"
 
 JOB_TTL_SECONDS = 900
 
@@ -166,12 +168,19 @@ class Coordinator:
         attestation: AttestationService | None = None,
         payment_provider: PaymentProvider | None = None,
         redis_client: Any = None,
+        pull_store: Any = None,
         clock=now_unix,
     ) -> None:
         self.store = store
         self.keyring = keyring
         self.settings = settings
         self.clock = clock
+        # Pull transport (C3). None when the flag is off; placement then never
+        # considers a pull node (`pull_not_parked`), and the routes are not
+        # mounted. Injected so tests and the two-replica lane can share one
+        # real Redis without constructing the HTTP app's pool twice.
+        self.pull = pull_store
+        self._pull_watch_tasks: set[asyncio.Task[Any]] = set()
         # Canonical token counting (Phase B2, shadow only). The registry starts
         # empty unless verified documents were injected; an empty registry means
         # "no model can be counted", which the gateway records as a shadow error
@@ -677,6 +686,15 @@ class Coordinator:
             and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
         ]
         candidates = [self._candidate(node, now=now) for node in nodes]
+        if self.pull is not None:
+            enriched: list[WorkerCandidate] = []
+            for candidate in candidates:
+                if candidate.transport == "pull":
+                    ready = await self.pull.is_parked(candidate.node_id)
+                    p95, _measured = self.pull.metrics.dispatch_p95(candidate.node_id)
+                    candidate = replace(candidate, parked=ready, dispatch_ms_p95=p95)
+                enriched.append(candidate)
+            candidates = enriched
         requirements = Requirements(
             model=request.model,
             vram_gb=request.vram_gb or model.required_vram_gb,
@@ -836,7 +854,7 @@ class Coordinator:
         try:
             selection = select_worker(
                 candidates,
-                requirements,
+                replace(requirements, verification=True),
                 now=now,
                 exclude=frozenset({primary_node.node_id}),
             )
@@ -1265,6 +1283,14 @@ class Coordinator:
         """Fail jobs whose worker never reported and release their holds."""
         await self.flush_redis_failures()
         expired = await self.store.expire_stale_jobs(JOB_TTL_SECONDS)
+        if self.pull is not None:
+            # Durable backstop for the per-claim watch task: a claimed pull job
+            # that never started fails early on whichever replica sweeps.
+            for job_id in await self.pull.stale_unstarted(
+                self.settings.pull_start_timeout_seconds
+            ):
+                if await self.fail_pull_job(job_id, "pull_start_timeout"):
+                    expired.append(job_id)
         if expired:
             await self.store.audit(
                 "job.expired",
@@ -1315,6 +1341,7 @@ class Coordinator:
             attestation_verdict=node.attestation_verdict,
             endpoint=node.endpoint,
             transport=node.transport,
+            dispatch_ms_p95=None,
         )
 
     # ── node registry ──────────────────────────────────────────────────────
@@ -1415,6 +1442,135 @@ class Coordinator:
         )
         return {"node_id": node.node_id, "acknowledged_at": int(self.clock())}
 
+    # ── pull transport (C3) ──────────────────────────────────────────────
+
+    async def authorize_pull(
+        self, auth: AuthContext, envelope: SignedEnvelope
+    ) -> tuple[PullRequestPayload, NodeRecord]:
+        """Worker key **and** signature over tcdn-ai/pull/v1, then spend a nonce.
+
+        Order is deliberate: a leaked API key alone reaches the node lookup and
+        the owner check, never a park; a signature from another node's key is
+        refused by the key id; the nonce is spent only after both, so an
+        unauthenticated caller cannot burn a legitimate nonce.
+        """
+        self.require_scope(auth, "worker")
+        payload = parse_signed_payload(PullRequestPayload, envelope)
+        node = await self.store.get_node(payload.node_id)
+        if node is None:
+            raise NotFoundError("unknown node")
+        if not node.owner_id or node.owner_id != auth.account_id:
+            raise AuthorizationError("node belongs to a different account")
+        self._verify_self_signed(envelope, PULL_DOMAIN, node.identity_public_key)
+        now = int(self.clock())
+        if abs(now - int(payload.sent_at)) > self.settings.pull_clock_skew_seconds:
+            raise ValidationError(
+                "pull request is outside the allowed clock skew",
+                code="stale_pull_request",
+            )
+        if payload.wait_seconds > self.settings.pull_wait_max_seconds:
+            raise ValidationError(
+                "wait_seconds exceeds this deployment's maximum",
+                code="invalid_wait",
+                details={"limit": self.settings.pull_wait_max_seconds},
+            )
+        if self.pull is None:
+            raise UnavailableError(
+                "pull transport is not configured on this coordinator",
+                code="pull_store_unavailable",
+                details={"retry_after": 2},
+            )
+        if not await self.pull.consume_nonce(payload.node_id, payload.park_nonce):
+            raise ConflictError(
+                "this park nonce was already used", code="pull_nonce_replayed"
+            )
+        return payload, node
+
+    async def claim_pull_job(
+        self, node_id: str, job_id: str, sealed: dict[str, Any]
+    ) -> bool:
+        """DB claim first, then enqueue on the queue the current park reads.
+
+        The dispatch marker is set before the sealed envelope can reach Redis,
+        so the existing abandon path already refuses this job (K2). If the
+        enqueue fails the job fails **early**: the hold is released, the job is
+        terminal, and no second worker is ever offered it.
+        """
+        if self.pull is None:
+            raise UnavailableError(
+                "pull transport is not configured on this coordinator",
+                code="pull_store_unavailable",
+                details={"retry_after": 2},
+            )
+        job = await self.store.get_job(job_id)
+        if job is None or job.status != JobStatus.PLACED.value:
+            return False
+        if job.node_id != node_id:
+            return False
+        node = await self.store.get_node(node_id)
+        if node is None or node.transport != "pull":
+            return False
+        if job.dispatched_at is not None:
+            return False
+        park = await self.pull.current_park(node_id)
+        if park is None:
+            # The park expired or was replaced between selection and claim.
+            # Re-read once, then give up: never dispatch into a dead queue.
+            self.pull.metrics.record_claim_miss()
+            return False
+        if not await self.store.mark_dispatched(job_id, int(self.clock())):
+            return False
+        try:
+            await self.pull.push(park, job_id, sealed)
+        except Exception:
+            await self.fail_pull_job(job_id, "pull_handoff_failed")
+            raise
+        task = asyncio.create_task(self._watch_pull_start(job_id))
+        self._pull_watch_tasks.add(task)
+        task.add_done_callback(self._pull_watch_tasks.discard)
+        return True
+
+    async def mark_pull_started(self, job_id: str) -> None:
+        """The parked worker popped the job; record start and latency."""
+        if self.pull is None:
+            return
+        await self.pull.mark_started(job_id)
+
+    async def _watch_pull_start(self, job_id: str) -> None:
+        await asyncio.sleep(self.settings.pull_start_timeout_seconds)
+        if self.pull is None:
+            return
+        if await self.pull.started(job_id):
+            return
+        await self.fail_pull_job(job_id, "pull_start_timeout")
+
+    async def fail_pull_job(self, job_id: str, reason: str) -> bool:
+        """Terminal early failure for a claimed pull job that never started.
+
+        Mirrors the push path's billing rule: a completion that never arrived is
+        never billed. Unlike the push path, the hold is released immediately
+        instead of at the 900 s sweep, because a pull handoff has a short,
+        explicit start window.
+        """
+        job = await self.store.get_job(job_id)
+        if job is None or job.status != JobStatus.PLACED.value:
+            return False
+        if job.dispatched_at is None:
+            return False
+        await self.store.release_hold(job_id)
+        await self.store.mark_job(job_id, status=JobStatus.FAILED.value)
+        await self.store.audit(
+            "pull.early_fail",
+            actor="coordinator",
+            subject=job_id,
+            detail={"reason": reason, "node_id": job.node_id},
+        )
+        if self.pull is not None:
+            self.pull.metrics.record_early_fail()
+            await self.pull.forget(job_id)
+        logger.warning("pull job %s failed early (%s)", job_id, reason)
+        return True
+
     async def attest(self, auth: AuthContext, envelope: SignedEnvelope) -> dict:
         self.require_scope(auth, "worker")
         evidence = parse_signed_payload(AttestationEvidencePayload, envelope)
@@ -1500,6 +1656,10 @@ class Coordinator:
         if job.status == "settled":
             await self._reconcile_verification(job_id)
             return self._settlement_response(job, "already settled")
+        if job.status in {"failed", "expired"}:
+            # Terminal before any receipt: a pull handoff that failed early (or
+            # a job the sweep expired) must never settle on a late receipt.
+            raise ReceiptError("job is no longer settleable", code="job_failed")
         if job.node_id != node.node_id:
             raise ReceiptError(
                 "receipt is from a node that was not assigned this job",
