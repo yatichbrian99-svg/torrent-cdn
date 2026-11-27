@@ -41,6 +41,21 @@ class ValidationError(AIError):
     code = "invalid_request"
 
 
+class BadRequest(ValidationError):
+    """Malformed input at the character/message level, refused before any work.
+
+    400 rather than the 422 ``ValidationError`` produces: the body parsed and
+    authenticated fine, and the offending value is not a schema field a client
+    can point at — it is a lone surrogate, a content part, or a role ordering.
+    Refusing before tokenization (and therefore before any hold or job row) is
+    the whole point, so this never reaches the 500 a raw ``UnicodeEncodeError``
+    would have produced.
+    """
+
+    status_code = 400
+    code = "invalid_input"
+
+
 class InvalidPayload(ValidationError):
     """A signed envelope carried a payload the route's model refuses.
 
