@@ -123,8 +123,14 @@ reports zero tokens.
 `POST /nodes/register` — API key (`worker` scope) + `SignedEnvelope` whose payload
 is a `WorkerRegistrationPayload`; signature domain `tcdn-ai/node-register/v1`.
 The server derives `node_id` from the identity key; a client cannot choose it.
+The signed payload may carry `transport` (`push` default, or `pull`); a change
+on re-registration is audited as `node.transport_changed`. `pull` is stored but
+not dispatchable yet, and is never selected (see `WORKER_NETWORKING.md`).
 
 `POST /nodes/heartbeat` — signed `HeartbeatPayload`, domain `tcdn-ai/heartbeat/v1`.
+No API key: the signature against the registered node key is the
+authentication. `relay_reachable` is accepted and ignored for placement; health
+is heartbeat age measured by the coordinator.
 
 `POST /nodes/{node_id}/attestation-nonce` — API key; returns a single-use nonce.
 
@@ -153,6 +159,10 @@ All require the existing admin JWT.
 
 - `POST /admin/api-keys?account_id=<uuid>&scopes=inference,worker` — returns the
   raw key once.
+- `GET /admin/workers` — `{"transports": {"push": {"registered", "healthy"},
+  "pull": {…}, "unknown": {…}}, "health_source": "heartbeat_age",
+  "heartbeat_timeout_seconds": 120}`. Counts only; the public status payload
+  keeps its existing keys.
 - `GET /admin/kill-switch` — `{"paused": bool, "state": {…}}`, the money-out
   switch every coordinator instance honours.
 - `POST /admin/kill-switch` with body `{"paused": true|false, "reason": "…"}` —
@@ -244,18 +254,21 @@ Stable codes: `unauthenticated`, `forbidden`, `not_found`, `invalid_request`,
 `worker_not_attested`, `unsupported_currency`, `burn_disabled`.
 
 Canonical token counting (Phase B2) adds these. They describe counting, not
-billing: a counting failure is recorded and the request proceeds, **except**
-the three refusals below (`prompt_too_long`, `tokenizer_busy`,
-`tokenizer_timeout`), which are decided before any hold and returned to the
-caller (see `LIMITATIONS.md` §"Canonical token counting is shadow-only").
+billing: a counting failure is recorded and the request proceeds. In shadow
+mode the same is true of `tokenizer_busy` and `tokenizer_timeout` (K3b): the
+count is skipped, `tokenizer.shadow_skipped` is recorded, and the completion
+proceeds. `prompt_too_long` is the one counting refusal that still reaches the
+caller, and only when a count proves it (see `LIMITATIONS.md` §"Canonical token
+counting is shadow-only"). The two capacity codes remain counter-level 503s for
+callers that require a canonical count.
 
 | code | status | meaning |
 |---|---|---|
 | `tokenizer_profile_mismatch` | 422 | the tokenizer artifact or profile document does not match the model's signed manifest |
 | `unknown_tokenizer_profile` | 422 | no verified profile for this model, under `TCDN_AI_GATEWAY_UNKNOWN_TOKENIZER=refuse` |
 | `tokenizer_unavailable` | 503 | the pinned tokenizer cannot be imported, or its artifact is missing |
-| `tokenizer_timeout` | 503 | the count exceeded `TCDN_AI_TOKENIZER_DEADLINE_SECONDS`; refused before any hold, `Retry-After: 1` |
-| `tokenizer_busy` | 503 | all `TCDN_AI_TOKENIZER_CONCURRENCY` counting slots are held; refused immediately (never queued), `Retry-After: 1` |
+| `tokenizer_timeout` | 503 | counter-level: the count exceeded `TCDN_AI_TOKENIZER_DEADLINE_SECONDS`; in shadow mode this is a recorded skip, not a response |
+| `tokenizer_busy` | 503 | counter-level: all `TCDN_AI_TOKENIZER_CONCURRENCY` counting slots are held (never queued), `Retry-After: 1`; in shadow mode this is a recorded skip, not a response |
 | `prompt_too_long` | 422 | the rendered prompt exceeds the profile's `max_context`; refused before any hold |
 | `job_already_dispatched` | 409 | the gateway tried to dispatch a job whose `dispatched_at` was already set |
 | `invalid_text_encoding` | 400 | the text contains an unpaired surrogate |
@@ -264,8 +277,8 @@ caller (see `LIMITATIONS.md` §"Canonical token counting is shadow-only").
 | `unknown_chat_template` | 400 | the profile names a renderer this build does not have |
 
 The admin-only `GET /api/ai/v1/admin/tokenizer-shadow` reports the aggregate
-(counts, delta distribution, `shadow_error` codes) together with the go/no-go
-bar the decision will be made against.
+(counts, delta distribution, `shadow_error` and `shadow_skipped` codes by
+reason) together with the go/no-go bar the decision will be made against.
 
 **Transient store outages are retryable.** `503 ticket_store_unavailable` (the
 ticket replay store could not be reached, so single use cannot be proven) and

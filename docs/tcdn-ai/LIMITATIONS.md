@@ -201,24 +201,28 @@ The fix is a real tokenizer at the gateway, which is the same work as row 2.8.
    no artifact directory (or a missing/mismatched file) the request proceeds and
    records `tokenizer_unavailable` / `tokenizer_profile_mismatch` as a shadow
    error.
-7. **Three refusals, all before a hold.** A prompt whose canonical count exceeds
-   the profile's `max_context` is refused with `prompt_too_long`; a saturated
-   tokenizer with `tokenizer_busy`; a count past its deadline with
-   `tokenizer_timeout`. The first two are deliberate DoS bounds rather than
-   billing changes, and all three are decided **before** any hold, job row or
-   ledger entry exists. Every other counting failure is recorded as a shadow
-   error and the request continues on the existing path.
+7. **One refusal and three skips, all before a hold.** A prompt whose canonical
+   count exceeds the profile's `max_context` is refused with `prompt_too_long`
+   when a count proves it. A saturated tokenizer (`tokenizer_busy`), a count past
+   its deadline (`tokenizer_timeout`), or any other counting failure is a shadow
+   **skip**: the request proceeds uncounted, and the reason is recorded. K3b
+   also answers the `prompt_too_long` question in the skip case: UTF-8 bytes are
+   a lower bound on tokens, so a rendered prompt at or under `max_context`
+   cannot exceed it; above that bound the request continues on the existing
+   `max_prompt_chars`/body limits rather than being refused on an unproven
+   guess. No skip leaves a hold, job row or ledger entry behind beyond the
+   ordinary placement that follows.
 8. **Counting is bounded by refusal, not by queueing (K3).** An exact count is
    CPU-unbounded on adversarial input, so counts run behind a slot counter
    (`TCDN_AI_TOKENIZER_CONCURRENCY`, default 4) and under a wall-clock deadline
-   (`TCDN_AI_TOKENIZER_DEADLINE_SECONDS`, default 5). A full gate answers 503
-   `tokenizer_busy` with `Retry-After: 1` immediately — there is no waiter
-   queue, so a slow tokenizer cannot turn into unbounded pinned requests. A
-   slot is released when the tokenizer **thread** ends, not when the awaiting
-   request times out, so a hung thread keeps its slot and further requests are
-   shed instead of being handed fresh threads. The cost of this choice is
-   explicit: counting can now fail a request that would previously have
-   succeeded uncounted, which is the trade the brief asked for.
+   (`TCDN_AI_TOKENIZER_DEADLINE_SECONDS`, default 5). A full gate refuses
+   immediately with 503 `tokenizer_busy` and `Retry-After: 1` — there is no
+   waiter queue, so a slow tokenizer cannot turn into unbounded pinned
+   requests. A slot is released when the tokenizer **thread** ends, not when the
+   awaiting request times out, so a hung thread keeps its slot. In shadow mode
+   that 503 is caught one layer up and turned into a recorded skip (item 7), so
+   the customer never sees it; the counter still returns it to any caller that
+   requires a canonical count.
 9. **Artifact loading is a trust boundary (K4).** The artifact name must be a
    bare lowercase sha256 — no separators, no extensions beyond the added
    `.json`, no symlinks — the resolved path must be a direct child of the
@@ -228,16 +232,21 @@ The fix is a real tokenizer at the gateway, which is the same work as row 2.8.
    the open descriptor before a byte reaches the parser. A hash mismatch is
    detected before parsing; a mismatched file is never handed to the tokenizer
    library.
-10. **The deploy image is proven, and the lock had to grow for it (K5).** The
-    production image (`python:3.11.9-slim`, `pip install --require-hashes -r
-    requirements.lock`) now builds, imports `tokenizers 0.23.3`, and counts
-    inside the container; with the flag off, `app.main` imports with
-    `tokenizers` made unimportable. Making that true required pinning the
-    tokenizer's dependency closure (`huggingface-hub`, `fsspec`, `filelock`,
-    `hf-xet`, `httpx2`, `httpcore2`, `tqdm`, `truststore`, `PyYAML`): the T0 pin
-    passed `check_lockfile.py` but made the image unbuildable, because pip
-    resolves declared dependencies even in hash mode. None of those packages is
-    imported by our code; they are the price of the wheel's metadata.
+10. **The deploy image is proven, and the tokenizer is isolated (K5, K5b).** The
+    production image (`python:3.11.9-slim`) builds, imports `tokenizers 0.23.3`,
+    and counts inside the container; with the flag off, `app.main` imports with
+    `tokenizers` made unimportable. K5b audited the nine-package Hub closure the
+    earlier lock carried. `tokenizers` declares `huggingface-hub` for
+    `from_pretrained`, but no source file imports it or calls any download API;
+    the artifact is loaded with `Tokenizer.from_str`. The image therefore
+    installs `tokenizers` alone from `requirements-tokenizers.lock` with
+    `--no-deps --require-hashes`, and `check_lockfile.py` gates both files (an
+    extra-lock package absent from `requirements.txt` is refused). Four of the
+    nine dropped pins (huggingface-hub 2.5.0, filelock 4.3.1, httpx2/httpcore2
+    2.16.2, PyYAML 6.0.4) were uploaded within 14 days of the audit; none is in
+    the image now. `httpx2`/`httpcore2` are the pydantic-maintained continuation
+    of httpx/httpcore (Tom Christie, BSD-3), not lookalikes; `hf-xet` is a
+    compiled Rust wheel, also absent.
 
 ## Dispatch, abandonment and the sweep (K2)
 

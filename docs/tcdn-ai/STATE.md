@@ -1,9 +1,12 @@
 # TCDN-AI — STATE (single source of truth)
 
-Last updated: **2026-11-27** (Phase B2 closure K1–K6: EOS delta root-caused,
-`ai_jobs.dispatched_at` dispatch marker, shedding tokenizer gate, artifact-load
-hardening, container-proven image and lock closure, admin error breakdown; no
-billing change. Also this date: V-12 hardening)
+Last updated: **2026-11-27** (Phase B2 closure K1–K6 plus K5b/K3b: EOS delta
+root-caused, `ai_jobs.dispatched_at` dispatch marker, shedding tokenizer gate,
+artifact-load hardening, container-proven image, isolated tokenizer lock,
+shadow skips for capacity refusals, admin error/skip breakdown; no billing
+change. Phase C2 transport plumbing: signed `nodes.transport`, server-derived
+health, scheduler transport filters, admin worker counts. Also this date:
+V-12 hardening)
 
 Previous: **2026-11-26** (audit refresh: AI code confirmed on `main`, V-12
 store posture, deprecated `TCDN_AI_ENABLED` removed)
@@ -70,16 +73,37 @@ unchanged and now explained. K2 replaced the receipt/measurement proxy for
 abandonment with `ai_jobs.dispatched_at`, set atomically before the first byte
 to a worker (gateway) or before the ticket is returned (direct mode);
 `abandon_placement` refuses a dispatched job and the TTL sweep owns it. K3 made
-the counting gate shed load (`tokenizer_busy`, 503 + `Retry-After`), released a
-slot only when the tokenizer thread ends, and let `tokenizer_busy`/
-`tokenizer_timeout` reach the client — counting can now refuse a request, always
-before a hold. K4 hardened artifact loading (bare-digest names, no symlink
-escape, no-follow non-blocking open, 64 MiB cap before parse, hash check before
-parse). K5 built the real image and counted in it, which exposed that the T0
-lock was unbuildable for missing transitive pins; nine packages are now pinned.
-K6 added the shadow-error breakdown by reason to the admin report. The suite is
-**755 passed, 5 skipped** with real Postgres+Redis (no lanes: 725/36) against a
-`b22de03` baseline of 680/4.
+the counting gate shed load (`tokenizer_busy`, 503 + `Retry-After`) and released
+a slot only when the tokenizer thread ends. K3b then changed what the *shadow
+path* does with that refusal: `tokenizer_busy` and `tokenizer_timeout` no longer
+fail a chat request. The count is skipped, `tokenizer.shadow_skipped` records
+the reason and the UTF-8 context bound that stood in for `prompt_too_long`, and
+the request proceeds. `prompt_too_long` is still refused before a hold when a
+count proves it; when the counter is unavailable, bytes ≤ `max_context` prove
+the prompt fits and the existing `max_prompt_chars`/body limits guard the rest.
+K4 hardened artifact loading (bare-digest names, no symlink escape, no-follow
+non-blocking open, 64 MiB cap before parse, hash check before parse). K5 built
+the real image and counted in it, which exposed that the T0 lock was unbuildable
+for missing transitive pins. K5b audited those nine pins: four were uploaded
+within 14 days of the audit, the closure is declared by `tokenizers` only for
+`from_pretrained` (never called here), and the image now installs `tokenizers`
+alone from `requirements-tokenizers.lock` with `--no-deps --require-hashes`.
+K6 added the shadow-error breakdown by reason; the report also counts skips by
+reason. The suite on this tree is **793 passed, 5 skipped** with real
+Postgres+Redis (no lanes: 743/38 earlier on this branch) against a `b22de03`
+baseline of 680/4.
+
+**Phase C2 — transport plumbing, no push behaviour change (2026-11-27, same
+branch).** `ai_nodes.transport` is a signed registration field (`push` default,
+`pull` accepted), added by an idempotent `ALTER`, with `node.transport_changed`
+audited when it changes. Placement applies hard filters before scoring: a pull
+node is rejected as `pull_requires_gateway` for SDK/direct placement and
+`pull_not_parked` for the gateway until a parked registry exists (so pull nodes
+are never selected today); a push node with no endpoint is `no_endpoint`.
+Push-node winners, scores and counts are pinned unchanged. Heartbeat health is
+now derived from heartbeat age, not the worker-supplied `relay_reachable`, and
+the public status payload keeps its existing keys; push/pull counts live behind
+`GET /api/ai/v1/admin/workers` (`require_admin_jwt`).
 
 **Measured 2026-10-30, the security scanners** (CI run **41013374030**, all three
 jobs green on `3b3c588`): the blocking Trivy gate reports **0** fixed CRITICAL/HIGH
