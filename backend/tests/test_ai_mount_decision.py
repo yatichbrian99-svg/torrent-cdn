@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import logging
 
-import pytest
-
 from app.ai.config import AISettings
 from app.ai.mount import decide_ai_mount
 
