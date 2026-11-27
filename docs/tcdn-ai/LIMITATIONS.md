@@ -166,11 +166,26 @@ The fix is a real tokenizer at the gateway, which is the same work as row 2.8.
    from the pinned `chat_template` string. Any other family needs its own
    renderer and its own goldens; the profile's `chat_template_id` makes that
    explicit rather than silent.
-4. **The engine counts one extra output token.** Observed in the spike and in
-   the corpus run: the engine's `eval_count` is one higher than the canonical
-   count of the delivered text (EOS). The tolerance is therefore +1 on outputs
-   and **0** on prompts; a profile with a different behaviour needs a different
-   tolerance, and that is a decision, not a default.
+4. **The engine counts one extra output token, and only at a natural stop.**
+   Root-caused in K1 by re-running the corpus with `done_reason` and an
+   ends-at-EOS check per response (52 measured requests, `repeat 3`, plus two
+   corpus cases with an 8/16-token cap to force a length stop):
+
+   | group | n | mean (canonical − engine) | distribution | mean with one EOS added |
+   | --- | --- | --- | --- | --- |
+   | `stop` | 42 | −1.000 | {−1: 42} | 0.000 |
+   | `length` | 10 | 0.000 | {0: 10} | +1.000 |
+   | `stop`, no trailing EOS in text | 42 | −1.000 | {−1: 42} | 0.000 |
+   | `length`, no trailing EOS in text | 10 | 0.000 | {0: 10} | +1.000 |
+
+   So the delta is not an off-by-one in our counting: it is the EOS the engine
+   samples and bills but does not deliver. On a length stop no EOS is emitted,
+   and the counts agree exactly. No frame or template suffix contributes:
+   every one of the 52 deltas is explained by that single token, and adding it
+   reproduces the engine's number in every group. The tolerance therefore stays
+   +1 on outputs and **0** on prompts (unchanged by K1); a profile with a
+   different behaviour needs a different tolerance, and that is a decision, not
+   a default.
 5. **Python/platform constraint.** The canonical tokenizer is the pinned
    `tokenizers==0.23.3` wheel (Apache-2.0, abi3, `manylinux_2_17_x86_64`). The
    deploy image is `python:3.11.9-slim` on amd64 and is covered; a deployment on

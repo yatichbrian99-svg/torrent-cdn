@@ -214,6 +214,23 @@ def corpus() -> list[Case]:
             512,
         ),
         Case(
+            "forced_length",
+            "length",
+            [
+                {
+                    "role": "user",
+                    "content": "Write an essay about distributed hash tables.",
+                }
+            ],
+            8,
+        ),
+        Case(
+            "forced_length_code",
+            "length",
+            [{"role": "user", "content": "Write a 200-line Python HTTP server."}],
+            16,
+        ),
+        Case(
             "max_output",
             "max_tokens_4096",
             [
@@ -264,6 +281,7 @@ async def call_ollama(
         "prompt_tokens": int(body.get("prompt_eval_count") or 0),
         "output_tokens": int(body.get("eval_count") or 0),
         "text": (body.get("message") or {}).get("content") or "",
+        "finish_reason": body.get("done_reason") or "unknown",
     }
 
 
@@ -293,6 +311,8 @@ async def call_openai(
 async def run(args: argparse.Namespace) -> dict[str, Any]:
     profile, directory = build_profile(Path(args.tokenizer), args.model)
     counter = TokenCounter(TokenizerArtifactStore(directory))
+    tokenizer = counter.artifacts.load(profile)
+    eos_id = tokenizer.token_to_id("<|im_end|>")
     cases = corpus()
     if args.limit:
         cases = cases[: args.limit]
@@ -329,6 +349,9 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 await counter.count_prompt(profile, case.messages)
             ).tokens
             canonical_output = await counter.count_text(profile, engine["text"])
+            delivered_ids = tokenizer.encode(
+                engine["text"], add_special_tokens=False
+            ).ids
             rows.append(
                 {
                     "name": case.name,
@@ -340,6 +363,13 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                     "engine_output_tokens": engine["output_tokens"],
                     "canonical_output_tokens": canonical_output,
                     "delta_output": canonical_output - engine["output_tokens"],
+                    "finish_reason": engine["finish_reason"],
+                    "ends_at_eos": bool(delivered_ids) and delivered_ids[-1] == eos_id,
+                    # The hypothesis under test: the engine bills the EOS it
+                    # emitted, which is not part of the delivered text.
+                    "delta_if_eos_counted": (
+                        canonical_output + 1 - engine["output_tokens"]
+                    ),
                 }
             )
             if index % 25 == 0:
@@ -367,6 +397,41 @@ def summarise(
     distribution: dict[str, int] = {}
     for delta in output_deltas:
         distribution[str(delta)] = distribution.get(str(delta), 0) + 1
+
+    def group(name: str, predicate) -> dict:
+        subset = [row for row in measured if predicate(row)]
+        deltas = [row["delta_output"] for row in subset]
+        dist: dict[str, int] = {}
+        for delta in deltas:
+            dist[str(delta)] = dist.get(str(delta), 0) + 1
+        return {
+            "count": len(subset),
+            "mean_delta": round(statistics.mean(deltas), 3) if deltas else None,
+            "distribution": dict(sorted(dist.items(), key=lambda i: abs(int(i[0])))),
+            "delta_if_eos_counted_mean": (
+                round(
+                    statistics.mean([row["delta_if_eos_counted"] for row in subset]), 3
+                )
+                if subset
+                else None
+            ),
+        }
+
+    by_finish = {
+        reason: group(reason, lambda row, r=reason: row["finish_reason"] == r)
+        for reason in sorted({row["finish_reason"] for row in measured})
+    }
+    eos_groups = {
+        f"{reason}/{'ends_at_eos' if flag else 'no_eos'}": group(
+            reason,
+            lambda row, r=reason, f=flag: (
+                row["finish_reason"] == r and row["ends_at_eos"] is f
+            ),
+        )
+        for reason in by_finish
+        for flag in (True, False)
+    }
+    eos_groups = {name: value for name, value in eos_groups.items() if value["count"]}
 
     categories = {row["category"] for row in measured}
     coverage = {
@@ -422,6 +487,8 @@ def summarise(
                 else None
             ),
         },
+        "output_by_finish_reason": by_finish,
+        "output_by_finish_reason_and_eos": eos_groups,
         "coverage": coverage,
         "go_bar": {
             "min_requests": GO_BAR_REQUESTS,
@@ -467,6 +534,8 @@ def main() -> None:
         "requests_measured": report["requests_measured"],
         "prompt": report["prompt"],
         "output": report["output"],
+        "output_by_finish_reason": report["output_by_finish_reason"],
+        "output_by_finish_reason_and_eos": report["output_by_finish_reason_and_eos"],
         "coverage": report["coverage"],
         "go_bar": report["go_bar"],
         "latency_seconds": report["latency_seconds"],
