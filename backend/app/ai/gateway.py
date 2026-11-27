@@ -443,33 +443,48 @@ class Gateway:
             ),
         )
 
-        # Verify our own ticket before using it: a bug or tampering in the
-        # placement path must not turn into a request sent to an unverified
-        # worker. No replay claim here — the worker owns single-use enforcement.
-        ticket = self.coordinator.tickets.verify(
-            placement.ticket,
-            expected_job_id=placement.job_id,
-            claim_replay=False,
-            now=int(self._clock()),
-        )
-        if not crypto.constant_time_eq(
-            ticket.worker_public_key, placement.worker_public_key
-        ):
-            raise ValidationError(
-                "placement ticket does not match the returned worker key",
-                code="ticket_worker_mismatch",
+        # Everything between placement and the first byte sent to the worker can
+        # still fail — most importantly a ticket-store outage, which is what
+        # verification touches. The request is answered with an error, so the
+        # hold and the job row must be cleaned up here rather than left for the
+        # 900 s sweep (R2c). No replay claim here — the worker owns single-use
+        # enforcement — but the store can still be unreachable for a keyring
+        # lookup or a future claim, and the cleanup path is the same.
+        try:
+            # Verify our own ticket before using it: a bug or tampering in the
+            # placement path must not turn into a request sent to an unverified
+            # worker.
+            ticket = self.coordinator.tickets.verify(
+                placement.ticket,
+                expected_job_id=placement.job_id,
+                claim_replay=False,
+                now=int(self._clock()),
             )
-        if ticket.confidentiality is not Confidentiality.NONE:
-            # Belt and braces: gateway mode may never carry a confidential job.
-            raise ValidationError(
-                "gateway mode is standard tier only; use the TCDN-AI SDK for "
-                "confidential jobs",
-                code="confidential_requires_sdk",
+            if not crypto.constant_time_eq(
+                ticket.worker_public_key, placement.worker_public_key
+            ):
+                raise ValidationError(
+                    "placement ticket does not match the returned worker key",
+                    code="ticket_worker_mismatch",
+                )
+            if ticket.confidentiality is not Confidentiality.NONE:
+                # Belt and braces: gateway mode may never carry a confidential
+                # job.
+                raise ValidationError(
+                    "gateway mode is standard tier only; use the TCDN-AI SDK for "
+                    "confidential jobs",
+                    code="confidential_requires_sdk",
+                )
+            if not placement.worker_endpoint:
+                raise UnavailableError(
+                    "the assigned worker published no endpoint",
+                    code="no_worker_endpoint",
+                )
+        except BaseException as exc:
+            await self.coordinator.abandon_placement(
+                placement.job_id, reason=getattr(exc, "code", type(exc).__name__)
             )
-        if not placement.worker_endpoint:
-            raise UnavailableError(
-                "the assigned worker published no endpoint", code="no_worker_endpoint"
-            )
+            raise
 
         ticket_digest = crypto.sha256_hex(canonical_json(placement.ticket))
         ephemeral = crypto.generate_x25519()

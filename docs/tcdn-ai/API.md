@@ -243,6 +243,17 @@ Stable codes: `unauthenticated`, `forbidden`, `not_found`, `invalid_request`,
 `attestation_verifier_unavailable`, `simulated_verdict_rejected`,
 `worker_not_attested`, `unsupported_currency`, `burn_disabled`.
 
+**Transient store outages are retryable.** `503 ticket_store_unavailable` (the
+ticket replay store could not be reached, so single use cannot be proven) and
+`503 rate_limit_unavailable` (the shared limiter could not be reached, so the
+request was refused rather than run with an unbounded budget) both carry
+`Retry-After` and were not judged on their merits. Retrying the same request is
+safe — no hold is left behind and no job row survives a placement that failed
+this way. `503 no_eligible_worker` is **not** retryable with the same meaning:
+it is a routing answer, not an outage. The Python SDK maps the two outage codes
+to `StoreUnavailableError` and retries them with backoff, honouring
+`Retry-After` (capped at 30 s).
+
 ## SDK
 
 ```python

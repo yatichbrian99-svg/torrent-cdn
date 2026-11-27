@@ -47,6 +47,10 @@ class FlakyRedis:
 
     async def set(self, key: str, value: str, *args, **kwargs):
         self._check()
+        # Honour SET NX like Redis: the replay claim depends on it, and a fake
+        # that always overwrites would let a replayed ticket through.
+        if kwargs.get("nx") and key in self.state:
+            return None
         # Real Redis returns bytes unless decode_responses is set; the nonce
         # store decodes explicitly, so the fake must behave the same way.
         self.state[key] = value.encode() if isinstance(value, str) else value
@@ -129,6 +133,32 @@ class TestTicketReplay:
         # the failure was never written to a per-process seen-set.
         assert coordinator.tickets.verify(document).job_id == "job-fail-closed"
 
+    def test_a_claim_that_applied_then_failed_is_still_rejected_on_retry(self):
+        """The ambiguous outcome (R2b): Redis stored the claim, then the reply
+        was lost. The first attempt correctly reports an outage; the retry must
+        find the claim already taken and be rejected as a replay — never treated
+        as a first use, which is how one ticket executes a job twice."""
+        from app.ai.errors import ReplayError
+
+        redis = FlakyRedis(failures=0)
+        coordinator = _coordinator(redis)
+        document = _issue_ticket(coordinator)
+
+        original = redis.set
+
+        async def apply_then_lose_reply(*args, **kwargs):
+            await original(*args, **kwargs)
+            raise RuntimeError("connection lost after the write was applied")
+
+        redis.set = apply_then_lose_reply  # type: ignore[method-assign]
+        with pytest.raises(UnavailableError) as excinfo:
+            coordinator.tickets.verify(document)
+        assert excinfo.value.code == "ticket_store_unavailable"
+
+        redis.set = original  # type: ignore[method-assign]
+        with pytest.raises(ReplayError):
+            coordinator.tickets.verify(document)
+
 
 class TestAttestationNonce:
     def test_a_broken_store_rejects_with_a_stable_code(self):
@@ -154,6 +184,53 @@ class TestAttestationNonce:
         # The nonce was never spent locally, so it is still usable once Redis
         # answers — the failure burnt nothing in process memory.
         coordinator.attestation.nonces.consume(nonce, "node-fail-closed")
+
+
+class TestPlacementCleanup:
+    """R2c: a failure between placement and dispatch must not hold money."""
+
+    @pytest.mark.asyncio
+    async def test_a_ticket_store_outage_at_placement_leaves_no_hold_or_job(
+        self, ai_env, ai_worker_factory, monkeypatch
+    ):
+        await ai_worker_factory()
+        from app.ai.gateway import ChatRequest, Gateway
+
+        request = ChatRequest(
+            model=ai_env.model.model_id,
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=16,
+            temperature=0.0,
+            top_p=1.0,
+            stop=[],
+            stream=False,
+            include_usage=False,
+        )
+
+        # ``verify`` is synchronous; an instance-level replacement is not bound,
+        # so this must raise directly rather than return a coroutine.
+        def store_is_down(*args, **kwargs):
+            raise UnavailableError(
+                "ticket replay store is unavailable",
+                code="ticket_store_unavailable",
+            )
+
+        monkeypatch.setattr(ai_env.coordinator.tickets, "verify", store_is_down)
+
+        with pytest.raises(UnavailableError):
+            await Gateway(ai_env.coordinator).open(ai_env.auth, request)
+
+        assert await ai_env.store.held_micro(ai_env.account_id) == 0
+        jobs = await ai_env.store.list_jobs(ai_env.account_id)
+        assert len(jobs) == 1
+        assert jobs[0].status == "failed"
+
+        # Idempotent: the cleanup cannot fail a settled job or double-release.
+        assert (
+            await ai_env.coordinator.abandon_placement(jobs[0].job_id, "again")
+            is False
+        )
+        assert await ai_env.store.held_micro(ai_env.account_id) == 0
 
 
 class TestRateLimitFailsClosed:

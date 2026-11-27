@@ -1104,6 +1104,36 @@ class Coordinator:
             written += 1
         return written
 
+    async def abandon_placement(self, job_id: str, reason: str) -> bool:
+        """Fail a job that never left the coordinator, and release its hold.
+
+        Placement creates the hold and the job before the gateway verifies the
+        ticket and the worker endpoint. If any of that fails (a ticket-store
+        outage, a mismatched worker key, a missing endpoint) the request is
+        answered with an error, so the job must not sit `placed` with a hold
+        until the 900 s sweep: the customer's available balance would be
+        reduced for a request that never ran.
+
+        Idempotent and only touches jobs that have not started: a settled or
+        already-failed job is left alone.
+        """
+        job = await self.store.get_job(job_id)
+        if job is None or job.status not in {
+            JobStatus.PLACED.value,
+            JobStatus.RUNNING.value,
+        }:
+            return False
+        await self.store.release_hold(job_id)
+        await self.store.mark_job(job_id, status=JobStatus.FAILED.value)
+        await self.store.audit(
+            "job.abandoned",
+            actor="coordinator",
+            subject=job_id,
+            detail={"reason": reason},
+        )
+        logger.warning("abandoned placement %s before dispatch (%s)", job_id, reason)
+        return True
+
     async def expire_stale_jobs(self) -> list[str]:
         """Fail jobs whose worker never reported and release their holds."""
         await self.flush_redis_failures()
