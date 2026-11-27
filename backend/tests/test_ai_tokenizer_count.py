@@ -225,9 +225,11 @@ async def test_the_deadline_is_a_503_not_a_wrong_number(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_semaphore_bounds_concurrent_counts(tmp_path):
+async def test_a_full_gate_refuses_immediately_instead_of_queueing(tmp_path):
     profile, _ = build_artifact(tmp_path)
-    counter_ = counter(tmp_path, concurrency=1)
+    counter_ = counter(tmp_path, concurrency=1, deadline_seconds=5.0)
+    inside = threading.Event()
+    unblock = threading.Event()
     state = {"now": 0, "peak": 0}
     lock = threading.Lock()
 
@@ -236,14 +238,87 @@ async def test_the_semaphore_bounds_concurrent_counts(tmp_path):
             with lock:
                 state["now"] += 1
                 state["peak"] = max(state["peak"], state["now"])
-            time.sleep(0.05)
+            inside.set()
+            unblock.wait(5)
             with lock:
                 state["now"] -= 1
             return type("Ids", (), {"ids": [0]})()
 
     counter_.artifacts.load = lambda profile, tokenizers=None: Counting()  # type: ignore[method-assign]
-    await asyncio.gather(*(counter_.count_text(profile, "hi") for _ in range(4)))
+
+    first = asyncio.create_task(counter_.count_text(profile, "hi"))
+    assert await asyncio.to_thread(inside.wait, 5), "the first count never started"
+
+    started = time.monotonic()
+    with pytest.raises(UnavailableError) as caught:
+        await counter_.count_text(profile, "hi")
+    elapsed = time.monotonic() - started
+
+    assert caught.value.code == "tokenizer_busy"
+    assert caught.value.status_code == 503
+    assert caught.value.details["retry_after"] == 1
+    # Refused, not parked: no waiting for a slot that may never free.
+    assert elapsed < 0.2
     assert state["peak"] == 1
+    assert counter_.in_flight == 1
+
+    unblock.set()
+    await first
+    assert counter_.in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_a_hung_thread_keeps_its_slot_after_the_deadline(tmp_path):
+    """The deadline sheds this request; the slot stays held until the thread ends.
+
+    Releasing the slot at timeout would let a hung tokenizer soak up new
+    threads forever: each request would time out and each timeout would free a
+    slot for the next hung thread.
+    """
+    profile, _ = build_artifact(tmp_path)
+    counter_ = counter(tmp_path, concurrency=1, deadline_seconds=0.05)
+    unblock = threading.Event()
+
+    class Hung:
+        def encode(self, text, add_special_tokens=False):
+            unblock.wait(5)
+            return type("Ids", (), {"ids": [0]})()
+
+    counter_.artifacts.load = lambda profile, tokenizers=None: Hung()  # type: ignore[method-assign]
+
+    with pytest.raises(UnavailableError) as caught:
+        await counter_.count_text(profile, "hi")
+    assert caught.value.code == "tokenizer_timeout"
+    assert caught.value.status_code == 503
+    assert caught.value.details["retry_after"] == 1
+
+    # Still hung: the next request is refused as busy, not queued behind it.
+    with pytest.raises(UnavailableError) as busy:
+        await counter_.count_text(profile, "hi")
+    assert busy.value.code == "tokenizer_busy"
+    assert counter_.in_flight == 1
+
+    unblock.set()
+    for _ in range(100):
+        if counter_.in_flight == 0:
+            break
+        await asyncio.sleep(0.01)
+    assert counter_.in_flight == 0
+
+
+def test_both_capacity_codes_carry_retry_after():
+    from types import SimpleNamespace
+
+    from app.ai.routes import ai_error_handler
+
+    for code, exc in (
+        ("tokenizer_busy", UnavailableError("busy", code="tokenizer_busy")),
+        ("tokenizer_timeout", UnavailableError("slow", code="tokenizer_timeout")),
+    ):
+        request = SimpleNamespace(method="POST", url=SimpleNamespace(path="/api/ai/v1/chat"))
+        response = asyncio.run(ai_error_handler(request, exc))
+        assert response.status_code == 503
+        assert response.headers["Retry-After"] == "1", code
 
 
 def test_shadow_settings_are_bounded():

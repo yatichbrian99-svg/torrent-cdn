@@ -843,6 +843,15 @@ class Gateway:
                 raise
             await self.coordinator.note_shadow_error(exc.code, model=request.model)
             return None
+        except UnavailableError as exc:
+            # Capacity refusals are the exception to "counting never fails a
+            # request" (K3): a saturated or hung tokenizer must shed load with
+            # a retryable 503 rather than admit unbounded work. Cheap, stable,
+            # and placed before the hold, so a refusal costs nothing.
+            if exc.code in ("tokenizer_busy", "tokenizer_timeout"):
+                raise
+            await self.coordinator.note_shadow_error(exc.code, model=request.model)
+            return None
         except Exception as exc:  # never a 500 because counting broke
             await self.coordinator.note_shadow_error(
                 getattr(exc, "code", type(exc).__name__), model=request.model

@@ -540,6 +540,10 @@ async def expire_jobs_loop(interval_seconds: int = 60) -> None:
 _RETRY_AFTER_FOR_CODE = {
     "rate_limit_unavailable": "2",
     "ticket_store_unavailable": "2",
+    # The tokenizer gate is shed, not queued (K3): one second is enough for a
+    # slot to free, and telling the client avoids a hot retry loop.
+    "tokenizer_busy": "1",
+    "tokenizer_timeout": "1",
 }
 
 

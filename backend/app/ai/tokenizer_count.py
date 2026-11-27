@@ -147,7 +147,14 @@ class TokenCounter:
         self.concurrency = max(1, concurrency)
         self.deadline_seconds = deadline_seconds
         self._import = import_tokenizers
-        self._semaphore: asyncio.Semaphore | None = None
+        # Admission is a counter, not a semaphore, because the answer to a full
+        # tokenizer is a refusal, never a queue (K3). A semaphore's ``acquire``
+        # would park the request — with its hold not yet placed, but with a
+        # connection and a task pinned — and there is no bound on how many
+        # waiters that yields. ``threading.Lock`` here is held for arithmetic
+        # only, never across an await.
+        self._active = 0
+        self._gate = threading.Lock()
 
     @classmethod
     def from_settings(cls, settings: Any) -> TokenCounter:
@@ -159,24 +166,52 @@ class TokenCounter:
 
     # ── bounded execution ──────────────────────────────────────────────────
 
-    def _bound(self) -> asyncio.Semaphore:
-        # Created lazily: a Semaphore binds to the running loop, and the
-        # coordinator is built before one necessarily exists.
-        if self._semaphore is None:
-            self._semaphore = asyncio.Semaphore(self.concurrency)
-        return self._semaphore
+    def _try_acquire(self) -> bool:
+        with self._gate:
+            if self._active >= self.concurrency:
+                return False
+            self._active += 1
+            return True
+
+    def _release(self) -> None:
+        with self._gate:
+            self._active = max(0, self._active - 1)
+
+    @property
+    def in_flight(self) -> int:
+        """Slots currently held. Exposed for tests and the admin report."""
+        with self._gate:
+            return self._active
 
     async def _bounded(self, fn: Callable[[], int]) -> int:
-        async with self._bound():
+        if not self._try_acquire():
+            # Stable refusal: 503 with Retry-After, produced before any hold is
+            # placed and without waiting for a slot that may never free.
+            raise UnavailableError(
+                "canonical token counting is at its concurrency limit",
+                code="tokenizer_busy",
+                details={"retry_after": 1, "limit": self.concurrency},
+            )
+
+        def run() -> int:
+            # The slot is released when the *thread* ends, not when the awaiting
+            # request gives up: a hung tokenizer keeps its slot, so the next
+            # request is refused instead of piling another thread onto it.
             try:
-                return await asyncio.wait_for(
-                    asyncio.to_thread(fn), timeout=self.deadline_seconds
-                )
-            except TimeoutError:
-                raise UnavailableError(
-                    "canonical token counting exceeded its deadline",
-                    code="tokenizer_timeout",
-                ) from None
+                return fn()
+            finally:
+                self._release()
+
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(run), timeout=self.deadline_seconds
+            )
+        except TimeoutError:
+            raise UnavailableError(
+                "canonical token counting exceeded its deadline",
+                code="tokenizer_timeout",
+                details={"retry_after": 1},
+            ) from None
 
     def _tokenizer(self, profile: TokenProfile) -> Any:
         # The import stays lazy even here: only a deployment that actually

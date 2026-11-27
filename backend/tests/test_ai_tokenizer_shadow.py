@@ -6,13 +6,16 @@ Three properties are pinned here, in this order of importance:
   same hold and the same ledger entries, whether or not shadow rows exist,
   overclaim path included;
 * **never fatal** — a broken counter, a missing profile or a missing artifact is
-  recorded as ``shadow_error`` and the request proceeds on the existing path;
+  recorded as ``shadow_error`` and the request proceeds on the existing path
+  (the two capacity refusals, ``tokenizer_busy`` and ``tokenizer_timeout``, are
+  the exceptions that shed the request with a 503 — see K3);
 * **one deliberate refusal** — an over-context prompt is refused before a hold
   is placed, which is the DoS bound the brief specifies, not a billing change.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 
 import pytest
@@ -244,6 +247,48 @@ class TestShadowRecords:
 
 
 class TestZeroBillingEffect:
+    @pytest.mark.asyncio
+    async def test_a_hung_tokenizer_refuses_before_any_hold(
+        self, shadow_env, tmp_path
+    ):
+        """K3: capacity refusals are the two counting errors that reach the client."""
+        import threading
+
+        from app.ai.errors import UnavailableError
+
+        unblock = threading.Event()
+
+        class Hung:
+            def encode(self, text, add_special_tokens=False):
+                unblock.wait(5)
+                return type("Ids", (), {"ids": [0]})()
+
+        shadow_env.coordinator.tokenizers = TokenCounter(
+            TokenizerArtifactStore(tmp_path), concurrency=1, deadline_seconds=0.05
+        )
+        shadow_env.coordinator.tokenizers.artifacts.load = (  # type: ignore[method-assign]
+            lambda profile, tokenizers=None: Hung()
+        )
+
+        with pytest.raises(UnavailableError) as caught:
+            await open_stream(shadow_env)
+        assert caught.value.code == "tokenizer_timeout"
+
+        # The thread is still hung, so its slot is still held: shed, don't queue.
+        with pytest.raises(UnavailableError) as busy:
+            await open_stream(shadow_env)
+        assert busy.value.code == "tokenizer_busy"
+
+        # Refused before any money moved: no job, no hold, nothing to clean up.
+        assert shadow_env.store.jobs == {}
+        assert await shadow_env.store.held_micro(shadow_env.account_id) == 0
+
+        unblock.set()
+        for _ in range(100):
+            if shadow_env.coordinator.tokenizers.in_flight == 0:
+                break
+            await asyncio.sleep(0.01)
+
     @pytest.mark.asyncio
     async def test_shadow_rows_do_not_change_settlement_hold_or_ledger(
         self, shadow_env
