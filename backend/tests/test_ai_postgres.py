@@ -23,7 +23,7 @@ import pytest_asyncio
 
 from app.ai.errors import InsufficientCredits
 from app.ai.ledger import account_credits
-from app.ai.store import AI_TABLES_DDL, PostgresStore
+from app.ai.store import AI_TABLES_DDL, NodeRecord, PostgresStore
 
 DSN = os.environ.get("TEST_POSTGRES_URL")
 pytestmark = pytest.mark.skipif(
@@ -50,6 +50,41 @@ async def store():
     settings = type("S", (), {"environment": "development"})()
     yield PostgresStore(pool, settings)
     await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_node_transport_round_trips_and_defaults_to_push(store):
+    """C2/P1: the column survives a real write/read and a re-registration."""
+    node_id = "node_transport_" + uuid.uuid4().hex[:12]
+    await store.register_node(
+        NodeRecord(
+            node_id=node_id,
+            owner_id=None,
+            identity_public_key="pub",
+            identity_key_id="key",
+            session_public_key="session",
+            transport="pull",
+        )
+    )
+    try:
+        node = await store.get_node(node_id)
+        assert node is not None and node.transport == "pull"
+
+        # A re-registration updates the same row, including transport.
+        await store.register_node(
+            NodeRecord(
+                node_id=node_id,
+                owner_id=None,
+                identity_public_key="pub",
+                identity_key_id="key",
+                session_public_key="session",
+            )
+        )
+        node = await store.get_node(node_id)
+        assert node is not None and node.transport == "push"
+    finally:
+        async with store.pool.acquire() as conn:
+            await conn.execute("DELETE FROM ai_nodes WHERE node_id = $1", node_id)
 
 
 async def _cleanup(store: PostgresStore, account_id: str, source: str) -> None:

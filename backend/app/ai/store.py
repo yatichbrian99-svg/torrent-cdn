@@ -87,6 +87,9 @@ CREATE TABLE IF NOT EXISTS ai_nodes (
     suspended BOOLEAN NOT NULL DEFAULT FALSE,
     software_version VARCHAR(32),
     endpoint TEXT,
+    -- How the coordinator reaches the node: 'push' (dial the endpoint) or
+    -- 'pull' (the node parks a request; C3). Default keeps old rows push.
+    transport VARCHAR(16) NOT NULL DEFAULT 'push',
     last_heartbeat BIGINT,
     settled_jobs INTEGER NOT NULL DEFAULT 0,
     overclaim_events INTEGER NOT NULL DEFAULT 0,
@@ -307,6 +310,9 @@ ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS settled_jobs INTEGER NOT NULL DEFA
 ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS overclaim_events INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS mismatch_events INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS review_reason TEXT;
+-- Transport is a new registration field (C2/P1). Old rows are push nodes,
+-- which is exactly what they behaved as before the column existed.
+ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS transport VARCHAR(16) NOT NULL DEFAULT 'push';
 
 -- The receipt table gained the 'gateway' kind. An older database has the
 -- two-value CHECK, so it is replaced (the constraint is named, not implicit).
@@ -401,6 +407,8 @@ class NodeRecord:
     suspended: bool = False
     software_version: str = "0.1.0"
     endpoint: str = ""
+    #: `push` or `pull`; see models.WorkerRegistrationPayload.transport.
+    transport: str = "push"
     last_heartbeat: int | None = None
     # Billing-integrity counters. ``settled_jobs`` is the denominator, so one
     # bad job on a busy node cannot trip the review threshold on its own.
@@ -1389,6 +1397,7 @@ def _row_to_node(row: Any) -> NodeRecord:
         suspended=bool(row["suspended"]),
         software_version=row["software_version"] or "0.1.0",
         endpoint=row["endpoint"] or "",
+        transport=row["transport"] or "push",
         last_heartbeat=row["last_heartbeat"],
         settled_jobs=int(row["settled_jobs"] or 0),
         overclaim_events=int(row["overclaim_events"] or 0),
@@ -1589,8 +1598,8 @@ class PostgresStore:
                     node_id, owner_id, identity_public_key, identity_key_id,
                     session_public_key, node_type, models, gpu_model, vram_gb, region,
                     price_micro_per_mtok, confidentiality, software_version, endpoint,
-                    last_heartbeat
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
+                    transport, last_heartbeat
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,
                           EXTRACT(EPOCH FROM NOW())::BIGINT)
                 ON CONFLICT (node_id) DO UPDATE SET
                     identity_public_key = EXCLUDED.identity_public_key,
@@ -1605,6 +1614,7 @@ class PostgresStore:
                     confidentiality = EXCLUDED.confidentiality,
                     software_version = EXCLUDED.software_version,
                     endpoint = EXCLUDED.endpoint,
+                    transport = EXCLUDED.transport,
                     -- Registering is proof of life: a node with no heartbeat yet
                     -- must still be schedulable for its first job.
                     last_heartbeat = EXCLUDED.last_heartbeat
@@ -1623,6 +1633,7 @@ class PostgresStore:
                 node.confidentiality,
                 node.software_version,
                 node.endpoint,
+                node.transport,
             )
         return node
 

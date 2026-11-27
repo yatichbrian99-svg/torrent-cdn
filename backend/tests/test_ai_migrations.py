@@ -298,7 +298,8 @@ async def test_a_database_from_before_billing_authority_upgrades_in_place(db):
                 DROP COLUMN IF EXISTS settled_jobs,
                 DROP COLUMN IF EXISTS overclaim_events,
                 DROP COLUMN IF EXISTS mismatch_events,
-                DROP COLUMN IF EXISTS review_reason;
+                DROP COLUMN IF EXISTS review_reason,
+                DROP COLUMN IF EXISTS transport;
             ALTER TABLE ai_receipts DROP CONSTRAINT IF EXISTS ai_receipts_kind_check;
             ALTER TABLE ai_receipts ADD CONSTRAINT ai_receipts_kind_check
                 CHECK (kind IN ('worker', 'client'));
@@ -333,14 +334,17 @@ async def test_a_database_from_before_billing_authority_upgrades_in_place(db):
             "overclaim_events",
             "mismatch_events",
             "review_reason",
+            "transport",
         } <= names
-        # The old node kept its row and gained zeroed counters.
+        # The old node kept its row and gained zeroed counters. Transport
+        # defaults to push, which is how every pre-column node behaved.
         node = await conn.fetchrow(
-            "SELECT settled_jobs, suspended, review_reason FROM ai_nodes"
+            "SELECT settled_jobs, suspended, review_reason, transport FROM ai_nodes"
         )
         assert node["settled_jobs"] == 0
         assert node["suspended"] is False
         assert node["review_reason"] is None
+        assert node["transport"] == "push"
         # …and a gateway measurement can now be recorded for it.
         await conn.execute(
             """

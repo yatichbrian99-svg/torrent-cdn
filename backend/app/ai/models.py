@@ -159,6 +159,11 @@ class WorkerRegistrationPayload(_Strict):
     confidentiality: Confidentiality = Confidentiality.NONE
     software_version: str = Field(default="0.1.0", max_length=32)
     endpoint: str = Field(default="", max_length=255)
+    #: How the coordinator reaches this node. `push` means the worker serves an
+    #: endpoint the coordinator dials (everything that works today). `pull` is
+    #: the outbound mode: the worker parks a request and the coordinator answers
+    #: it (C3). Defaulting to `push` keeps existing workers working unchanged.
+    transport: Literal["push", "pull"] = "push"
 
     @field_validator("models")
     @classmethod

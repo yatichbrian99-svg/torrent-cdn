@@ -1314,6 +1314,11 @@ class Coordinator:
                 :24
             ]
         )
+        # Read the previous registration first: the node id is derived from the
+        # identity key, so a re-registration updates the same row, and a
+        # transport change is exactly the event an operator must be able to see
+        # afterwards. The signature covers this field like every other.
+        existing = await self.store.get_node(node_id)
         node = NodeRecord(
             node_id=node_id,
             owner_id=auth.account_id,
@@ -1329,13 +1334,25 @@ class Coordinator:
             confidentiality=payload.confidentiality.value,
             software_version=payload.software_version,
             endpoint=payload.endpoint,
+            transport=payload.transport,
         )
         await self.store.register_node(node)
+        if existing is not None and existing.transport != node.transport:
+            await self.store.audit(
+                "node.transport_changed",
+                actor=auth.account_id,
+                subject=node_id,
+                detail={"from": existing.transport, "to": node.transport},
+            )
         await self.store.audit(
             "node.registered",
             actor=auth.account_id,
             subject=node_id,
-            detail={"confidentiality": node.confidentiality, "models": payload.models},
+            detail={
+                "confidentiality": node.confidentiality,
+                "models": payload.models,
+                "transport": node.transport,
+            },
         )
         return NodeRegistrationResponse(
             node_id=node_id,
