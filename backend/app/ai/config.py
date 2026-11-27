@@ -12,6 +12,7 @@ must fail closed rather than serve jobs with weaker guarantees than documented.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 from collections.abc import Mapping
@@ -28,6 +29,20 @@ Environment = Literal["development", "staging", "production"]
 #: The host-level switch. Deliberately outside the ``TCDN_AI_`` prefix so a CDN
 #: deployment with no AI configuration at all can import this module.
 FLAG_ENV = "ENABLE_TCDN_AI"
+
+
+def tokenizer_wheel_available() -> bool:
+    """Whether the pinned canonical tokenizer can be imported.
+
+    The probe lives with the rest of the deployment's capability questions and
+    deliberately does **not** import the package: deciding whether to mount the
+    AI surface must not load a 3 MB native extension on a deployment that will
+    never count a token.
+    """
+    try:
+        return importlib.util.find_spec("tokenizers") is not None
+    except (ImportError, ValueError):  # pragma: no cover - hostile sys.path
+        return False
 
 
 def ai_flag_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -140,6 +155,31 @@ class AISettings(BaseSettings):
     # gateway's estimate differ, is flagged too but keeps its own lower number).
     gateway_billing_authority: bool = True
     gateway_token_tolerance_pct: int = Field(default=25, ge=0, le=100)
+    # ── Canonical token counting (Phase B2: shadow only) ────────────────────
+    # The canonical count is the pinned tokenizer's count of the chat-rendered,
+    # profile-normalized text. It is recorded next to the billing numbers and
+    # compared; it never changes a price, a hold or a ledger entry in this
+    # phase.
+    #
+    # Where verified tokenizer artifacts live. Content-addressed by the SHA-256
+    # in the profile (<dir>/<sha256>.json); empty means the deployment has no
+    # artifact and canonical counting is unavailable, which is recorded as a
+    # shadow error rather than guessed around.
+    tokenizer_artifact_dir: str = ""
+    # Concurrent counts. A bounded semaphore, because counting runs in the
+    # shared thread pool: without a bound, AI traffic can starve every other
+    # offloaded call in the process.
+    tokenizer_concurrency: int = Field(default=4, ge=1, le=64)
+    # Wall-clock deadline for one count. The exact count is CPU-unbounded on
+    # adversarial input; a timeout is a 503, never a wrong number.
+    tokenizer_deadline_seconds: float = Field(default=5.0, gt=0, le=60)
+    # What a model with no verified profile gets. ``refuse`` is a stable 400
+    # (unknown_tokenizer_profile); ``experimental`` keeps the worker-receipt
+    # behaviour while a profile is still missing.
+    gateway_unknown_tokenizer: Literal["refuse", "experimental"] = "refuse"
+    # Shadow recording itself. Off never changes a response; on never changes a
+    # charge.
+    tokenizer_shadow_enabled: bool = True
     # ── Per-node billing-integrity review ───────────────────────────────────
     # A node whose receipts bill above the gateway's own count in more than this
     # share of its settled jobs is suspended and its pending payouts are held
@@ -237,6 +277,10 @@ class AISettings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
+
+    @property
+    def unknown_tokenizer_policy(self) -> Literal["refuse", "experimental"]:
+        return self.gateway_unknown_tokenizer
 
     @property
     def in_process_stores_allowed(self) -> bool:

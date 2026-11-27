@@ -23,11 +23,18 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from .config import AISettings, ai_flag_enabled, get_ai_settings
+from .config import (
+    AISettings,
+    ai_flag_enabled,
+    get_ai_settings,
+    tokenizer_wheel_available,
+)
 
 logger = logging.getLogger("app.ai.mount")
 
-MountReason = Literal["flag_off", "mounted", "config_refused"]
+MountReason = Literal[
+    "flag_off", "mounted", "config_refused", "tokenizer_unavailable"
+]
 
 #: Settings that can appear in a refusal. Only the *name* is ever logged: the
 #: exception text may quote a value (``environment is 'staging'``), and a value
@@ -126,6 +133,26 @@ def decide_ai_mount(
             enabled=False,
             reason="config_refused",
             settings=names,
+            log_level="error",
+            detail=detail,
+        )
+
+    # Canonical token counting is part of the billing path, so a deployment
+    # that cannot count must not serve: the wheel is pinned in requirements.lock
+    # and importing it lazily keeps it out of CDN boot, but silently counting
+    # nothing (or with a different vocabulary) would be worse than not mounting.
+    # STARTUP only, and only with the flag on: a CDN deployment never probes it.
+    if not tokenizer_wheel_available():
+        detail = (
+            "TCDN-AI is enabled but the canonical tokenizer package is not "
+            "installed, so the API stays unmounted. Install the pinned "
+            "'tokenizers' wheel for this deployment's Python version and platform"
+        )
+        logger.error("%s", detail)
+        return AIMountDecision(
+            enabled=False,
+            reason="tokenizer_unavailable",
+            settings=(),
             log_level="error",
             detail=detail,
         )
