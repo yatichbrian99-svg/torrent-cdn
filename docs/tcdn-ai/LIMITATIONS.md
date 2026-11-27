@@ -64,6 +64,17 @@ your deployment, the corresponding guarantee does not exist.
    behaviour is a deliberate reversal of the earlier fail-open choice: with
    Redis configured, placement is already refused by the replay/nonce paths
    during an outage, so a distinct 503 is more honest than a silent burst.
+   **Pull mode (C3) makes shared Redis mandatory.** A park is a Redis key plus a
+   blocking pop, so `TCDN_AI_PULL_TRANSPORT=true` without `REDIS_URL` refuses to
+   mount AI instead of pretending a per-process rendezvous would work. A pull job
+   is **at-most-once**: once claimed it is never re-offered, and a worker that dies
+   after popping cannot hand it back. It is **gateway-only** (an SDK/direct client
+   dials the worker itself), **unverified until C4** (the scheduler rejects pull
+   nodes for verification and the admin report counts them as unverified), and the
+   **frame upload and worker claim loop do not exist** — the channel currently ends
+   at the claim. Redis connection budget: the free Render Key Value plan allows 50
+   connections; parks use a dedicated pool of 40, and parking is refused above
+   that cap before a connection is taken.
 6. **Admin surface shares the backend listener.** It is protected by the existing
    admin JWT and cannot be reached with an AI key, but the prompt asked for a
    separate listener or strong separation. Network-level separation is a follow-up.

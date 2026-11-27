@@ -1316,8 +1316,8 @@ class Coordinator:
         worker put in that heartbeat. A worker cannot make itself schedulable
         or unschedulable by claiming a relay fact the coordinator never
         verified; ``Nodes.healthy`` remains in the table for operators and old
-        rows, but it is not an input here. Pull nodes will add parked recency
-        to this derivation in C3.
+        rows, but it is not an input here. Pull nodes add a separate readiness
+        bit (the current park key), checked at selection and again at claim.
         """
         healthy = (
             node.last_heartbeat is not None

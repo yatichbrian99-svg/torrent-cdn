@@ -124,13 +124,25 @@ reports zero tokens.
 is a `WorkerRegistrationPayload`; signature domain `tcdn-ai/node-register/v1`.
 The server derives `node_id` from the identity key; a client cannot choose it.
 The signed payload may carry `transport` (`push` default, or `pull`); a change
-on re-registration is audited as `node.transport_changed`. `pull` is stored but
-not dispatchable yet, and is never selected (see `WORKER_NETWORKING.md`).
+on re-registration is audited as `node.transport_changed`. Pull nodes are
+selected only through the park endpoint below, are gateway-only, and are
+excluded from verification until C4 (see `WORKER_NETWORKING.md`).
 
 `POST /nodes/heartbeat` — signed `HeartbeatPayload`, domain `tcdn-ai/heartbeat/v1`.
 No API key: the signature against the registered node key is the
 authentication. `relay_reachable` is accepted and ignored for placement; health
 is heartbeat age measured by the coordinator.
+
+`POST /nodes/{node_id}/pull` — **only mounted when
+`TCDN_AI_PULL_TRANSPORT=true`.** Requires a `worker`-scoped API key **and** a
+`SignedEnvelope` over `{node_id, park_nonce, wait_seconds, sent_at}` in domain
+`tcdn-ai/pull/v1`, verified against the node's identity key; `wait_seconds` is
+capped at 25 and `sent_at` must be fresh (30 s). Long-polls for a job: **200**
+`{job_id, sealed}` when one is claimed for this park, **204** on timeout, **503
+`pull_capacity`** with `Retry-After` when the instance has no free park slot,
+**503 `pull_store_unavailable`** with `Retry-After` when Redis cannot be
+reached. Parking holds no database connection. A nonce is single-use; replay is
+`409 pull_nonce_replayed`.
 
 `POST /nodes/{node_id}/attestation-nonce` — API key; returns a single-use nonce.
 
@@ -161,8 +173,12 @@ All require the existing admin JWT.
   raw key once.
 - `GET /admin/workers` — `{"transports": {"push": {"registered", "healthy"},
   "pull": {…}, "unknown": {…}}, "health_source": "heartbeat_age",
-  "heartbeat_timeout_seconds": 120}`. Counts only; the public status payload
-  keeps its existing keys.
+  "heartbeat_timeout_seconds": 120, "pull_unverified": <registered pull>,
+  "pull_runtime": {"parked", "active_parks", "capacity", "pool_size",
+  "dispatch": {"p50_ms", "p95_ms", "samples", "default_in_use",
+  "skipped_parks", "early_failed_handoffs", …}}}`. Counts only; the public
+  status payload keeps its existing keys. `dispatch` uses the server-measured
+  enqueue→pop latency and the flagged 250 ms default until 20 samples.
 - `GET /admin/kill-switch` — `{"paused": bool, "state": {…}}`, the money-out
   switch every coordinator instance honours.
 - `POST /admin/kill-switch` with body `{"paused": true|false, "reason": "…"}` —
@@ -251,7 +267,10 @@ Stable codes: `unauthenticated`, `forbidden`, `not_found`, `invalid_request`,
 `replayed_ticket`, `expired_ticket`, `crypto_failure`, `aead_auth_failed`,
 `bad_signature`, `invalid_receipt`, `attestation_failed`,
 `attestation_verifier_unavailable`, `simulated_verdict_rejected`,
-`worker_not_attested`, `unsupported_currency`, `burn_disabled`.
+`worker_not_attested`, `unsupported_currency`, `burn_disabled`, `pull_capacity`,
+`pull_store_unavailable`, `pull_handoff_failed`, `pull_start_timeout`,
+`pull_nonce_replayed`, `stale_pull_request`, `pull_unverified`,
+`job_failed`.
 
 Canonical token counting (Phase B2) adds these. They describe counting, not
 billing: a counting failure is recorded and the request proceeds. In shadow
@@ -271,6 +290,14 @@ callers that require a canonical count.
 | `tokenizer_busy` | 503 | counter-level: all `TCDN_AI_TOKENIZER_CONCURRENCY` counting slots are held (never queued), `Retry-After: 1`; in shadow mode this is a recorded skip, not a response |
 | `prompt_too_long` | 422 | the rendered prompt exceeds the profile's `max_context`; refused before any hold |
 | `job_already_dispatched` | 409 | the gateway tried to dispatch a job whose `dispatched_at` was already set |
+| `pull_capacity` | 503 | this instance has no free park slot; `Retry-After: 1`, refused before parking |
+| `pull_store_unavailable` | 503 | the pull Redis is unreachable; `Retry-After: 2`, no hold is taken |
+| `pull_handoff_failed` | 503 | the DB claim succeeded but the queue push failed; the job failed early and the hold was released |
+| `pull_start_timeout` | 409 | no start acknowledgement within `TCDN_AI_PULL_START_TIMEOUT_SECONDS`; the job is terminal and a late receipt is refused |
+| `pull_nonce_replayed` | 409 | the park nonce was already spent |
+| `stale_pull_request` | 400 | park `sent_at` is outside the 30 s skew window |
+| `pull_unverified` | — | scheduler rejection: pull nodes are excluded from verification until C4 |
+| `job_failed` | 409 | a receipt arrived for a job that already failed or expired |
 | `invalid_text_encoding` | 400 | the text contains an unpaired surrogate |
 | `unsupported_message_part` | 400 | tools, tool roles, named messages or non-text content parts |
 | `invalid_role_order` | 400 | assistant first, system not first, empty conversation |

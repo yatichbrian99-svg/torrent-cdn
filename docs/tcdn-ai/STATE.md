@@ -46,6 +46,24 @@ accepted HIGH plus no ZAP run against a live stack; and **7.1** `**VERIFIED**
 peer-to-peer swarm is not. **No status changes:** the cells are quoted exactly as
 `PUSH_CHECKLIST.md` has them.
 
+**Phase C3 — pull channel (2026-11-27, branch `fix/tcdn-ai-phase-a`, unpushed).**
+A Redis-backed park/claim/wake path now exists behind
+`TCDN_AI_PULL_TRANSPORT` (default **off**; off means the routes are absent).
+`POST /api/ai/v1/nodes/{id}/pull` long-polls up to 25 s, returns 204 on timeout,
+and holds no DB connection; parks are random `park_id` keys (no `SET NX`), so a
+zombie request can never receive a later job. Claim is DB-first (`dispatched_at`
+conditional update) then LPUSH; a failed push or a missing start ack within 30 s
+fails the job early, releases the hold, and refuses a late receipt `job_failed`.
+Auth is a worker-scope API key plus a signed envelope in `tcdn-ai/pull/v1` with
+a single-use nonce. Pull nodes are gateway-only and excluded from verification
+(`pull_unverified`) until C4. Redis is mandatory: pull on without `REDIS_URL`
+refuses the AI mount with an ERROR naming both settings. The free Render Key
+Value plan allows 50 connections; the dedicated park pool defaults to 40 and the
+per-instance cap is lowered to that. Verified with a live Redis lane, an opt-in
+container outage test, and two real uvicorn processes against one Postgres and
+one Redis. No frame upload, gateway consumer, worker loop, or `render.yaml`
+enablement. `ENABLE_TCDN_AI` remains unset in `render.yaml`.
+
 **Phase B2 — canonical token counting is shadow-only (2026-11-27, branch
 `fix/tcdn-ai-phase-a`, unpushed).** The gateway now counts the chat-rendered,
 profile-normalized prompt and the delivered text with the pinned
