@@ -38,6 +38,14 @@ def _decide(settings: AISettings, *, workers: str = "1"):
     )
 
 
+def test_the_documented_transport_switch_is_read(monkeypatch):
+    monkeypatch.setenv("TCDN_AI_PULL_TRANSPORT", "true")
+    assert AISettings().pull_transport_enabled is True
+    monkeypatch.setenv("TCDN_AI_PULL_TRANSPORT_ENABLED", "false")
+    # Both spellings are accepted; the short documented one wins.
+    assert AISettings().pull_transport_enabled is True
+
+
 def test_budget_property_multiplies_the_pool_by_the_worker_count():
     settings = _mountable(AISettings())
     assert settings.pull_redis_budget(1) == 40

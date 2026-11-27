@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -63,6 +63,9 @@ class AISettings(BaseSettings):
         env_file=".env",
         extra="ignore",
         case_sensitive=False,
+        # The documented pull switch uses a short alias; the field name stays
+        # valid for constructors and tests.
+        populate_by_name=True,
     )
 
     environment: Environment = "development"
@@ -185,7 +188,16 @@ class AISettings(BaseSettings):
     # Requires a shared Redis: the park key, per-park queue and nonce replay
     # cache are cross-instance state, and per-process state would let two
     # coordinators park the same node twice.
-    pull_transport_enabled: bool = False
+    #: ``TCDN_AI_PULL_TRANSPORT`` is the documented switch; the generated
+    #: ``..._TRANSPORT_ENABLED`` name stays accepted so neither spelling breaks
+    #: a deployment (the C3 docs used the short one, which pydantic would have
+    #: ignored without this alias).
+    pull_transport_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "TCDN_AI_PULL_TRANSPORT", "TCDN_AI_PULL_TRANSPORT_ENABLED"
+        ),
+    )
     #: Dedicated connection pool for blocking parks. A parked worker holds one
     #: connection for the whole long-poll, so this pool is separate from the
     #: client every ticket/nonce/rate-limit path uses.
