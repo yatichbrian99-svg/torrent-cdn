@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
+import re
+import stat
 import logging
 import threading
 from collections.abc import Callable
@@ -48,6 +51,15 @@ def _import_tokenizers() -> Any:
     return tokenizers
 
 
+#: The strongest name an artifact may have: lowercase sha256 and nothing else.
+_DIGEST_NAME = re.compile(r"[0-9a-f]{64}")
+
+#: Refuse before parsing. The pinned Qwen2.5 tokenizer is about 7 MiB; 64 MiB
+#: leaves room for a larger vocabulary while still bounding what one profile
+#: can make the coordinator read and parse.
+MAX_TOKENIZER_BYTES = 64 * 1024 * 1024
+
+
 class TokenizerArtifactStore:
     """Resolves a profile's tokenizer *file* by digest, and verifies it.
 
@@ -69,7 +81,94 @@ class TokenizerArtifactStore:
                 "artifact is available",
                 code="tokenizer_unavailable",
             )
-        return self.directory / f"{tokenizer_sha256}.json"
+        # The name is a digest and nothing else (K4): no separator, no dot
+        # segment, no uppercase spelling, no extension games. This is checked
+        # here as well as at profile verification, because ``path_for`` is the
+        # one place that turns a profile field into a filesystem path.
+        if not _DIGEST_NAME.fullmatch(tokenizer_sha256):
+            raise ValidationError(
+                "the tokenizer artifact name is not a sha256 digest",
+                code="tokenizer_profile_mismatch",
+            )
+        candidate = self.directory / f"{tokenizer_sha256}.json"
+        # Belt and braces for a directory that is itself reached through a
+        # symlink: the file must resolve to a direct child of the *resolved*
+        # artifact directory, so a link planted in there cannot point elsewhere.
+        try:
+            # strict=False: building a path must not depend on the file being
+            # there — a missing artifact is the open's problem, not this one.
+            root = self.directory.resolve(strict=False)
+            resolved = candidate.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise UnavailableError(
+                "the tokenizer artifact directory is not readable",
+                code="tokenizer_unavailable",
+            ) from exc
+        if resolved.parent != root:
+            # A link planted in the artifact directory is tampering, not a
+            # malformed profile: same 503 as a link caught by O_NOFOLLOW.
+            raise UnavailableError(
+                "the tokenizer artifact path escapes the artifact directory",
+                code="tokenizer_unavailable",
+            )
+        return candidate
+
+    def _read_capped(self, path: Path) -> bytes:
+        """Read a regular file, without following links, with a size ceiling.
+
+        ``O_NOFOLLOW`` closes the window where a name is checked and then
+        swapped for a symlink before the open; ``fstat`` on the open descriptor
+        checks the real size, so the ceiling applies to what is actually read
+        rather than to a stat of a name that could be replaced.
+        """
+        # O_NONBLOCK matters: opening a FIFO for reading blocks until a writer
+        # appears, so a planted name could hang the coordinator before any size
+        # check ran. It has no effect on a regular file, which is the only kind
+        # this method accepts.
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            raise UnavailableError(
+                "the tokenizer artifact for this model is missing",
+                code="tokenizer_unavailable",
+            ) from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise UnavailableError(
+                    "the tokenizer artifact is not a regular file",
+                    code="tokenizer_unavailable",
+                )
+            if info.st_size > MAX_TOKENIZER_BYTES:
+                raise UnavailableError(
+                    "the tokenizer artifact is larger than the configured cap",
+                    code="tokenizer_unavailable",
+                    details={"limit_bytes": MAX_TOKENIZER_BYTES},
+                )
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                # The descriptor is already open, so the size can only have
+                # grown since fstat; the ceiling is enforced on the bytes too.
+                if total > MAX_TOKENIZER_BYTES:
+                    raise UnavailableError(
+                        "the tokenizer artifact is larger than the configured cap",
+                        code="tokenizer_unavailable",
+                        details={"limit_bytes": MAX_TOKENIZER_BYTES},
+                    )
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
 
     def load(self, profile: TokenProfile, tokenizers: Any | None = None) -> Any:
         """Load (and cache) the tokenizer for ``profile``, verifying its digest."""
@@ -78,13 +177,7 @@ class TokenizerArtifactStore:
             if cached is not None:
                 return cached
             path = self.path_for(profile.tokenizer_sha256)
-            try:
-                body = path.read_bytes()
-            except OSError as exc:
-                raise UnavailableError(
-                    "the tokenizer artifact for this model is missing",
-                    code="tokenizer_unavailable",
-                ) from exc
+            body = self._read_capped(path)
             digest = hashlib.sha256(body).hexdigest()
             if digest != profile.tokenizer_sha256:
                 raise ValidationError(

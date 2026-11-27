@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import threading
 import time
 
@@ -199,6 +200,122 @@ async def test_a_missing_wheel_is_unavailable_not_a_crash(tmp_path):
         await TokenCounter(
             TokenizerArtifactStore(tmp_path), import_tokenizers=refuse
         ).count_text(profile, "hi")
+    assert caught.value.code == "tokenizer_unavailable"
+
+
+# ── artifact loading (K4) ──────────────────────────────────────────────────
+
+
+def _profile_with(sha: str) -> TokenProfile:
+    return TokenProfile(
+        model_id="synthetic-0.5b",
+        manifest_hash=MANIFEST,
+        tokenizer_id="synthetic-wordlevel",
+        tokenizer_sha256=sha,
+        chat_template_id="qwen2.5-chatml",
+        chat_template_sha256="d" * 64,
+        max_context=4096,
+    )
+
+
+class RecordingTokenizers:
+    """Stands in for the module: records whether anything was ever parsed."""
+
+    def __init__(self) -> None:
+        self.parsed: list[str] = []
+
+    class Tokenizer:
+        def __init__(self, record: list[str]) -> None:
+            self._record = record
+
+        @classmethod
+        def from_str(cls, text, *args, **kwargs):  # pragma: no cover - helper
+            raise AssertionError("from_str must not be reached")
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the tokenizer module was touched ({name})")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../../etc/passwd",
+        "..",
+        "a" * 63,
+        "a" * 65,
+        "A" * 64,  # uppercase hex is not the digest we wrote
+        "a" * 64 + "/../b",
+        "a" * 64 + ".json",
+    ],
+)
+def test_only_a_bare_sha256_digest_can_name_an_artifact(tmp_path, name):
+    store = TokenizerArtifactStore(tmp_path)
+    with pytest.raises(ValidationError) as caught:
+        store.load(_profile_with(name), tokenizers=RecordingTokenizers())
+    assert caught.value.code == "tokenizer_profile_mismatch"
+
+
+def test_a_symlinked_artifact_is_refused_and_never_parsed(tmp_path):
+    real = tmp_path / "outside.json"
+    real.write_text('{"version": 1}', encoding="utf-8")
+    sha = hashlib.sha256(real.read_bytes()).hexdigest()
+    (tmp_path / f"{sha}.json").symlink_to(real)
+
+    store = TokenizerArtifactStore(tmp_path)
+    with pytest.raises(UnavailableError) as caught:
+        store.load(_profile_with(sha), tokenizers=RecordingTokenizers())
+    assert caught.value.code == "tokenizer_unavailable"
+    assert store._loaded == {}
+
+
+def test_a_symlink_escape_out_of_the_directory_is_refused(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    target = outside / "tokenizer.json"
+    target.write_text('{"version": 1}', encoding="utf-8")
+    sha = hashlib.sha256(target.read_bytes()).hexdigest()
+    (artifact_dir / f"{sha}.json").symlink_to(target)
+
+    store = TokenizerArtifactStore(artifact_dir)
+    with pytest.raises(UnavailableError):
+        store.load(_profile_with(sha), tokenizers=RecordingTokenizers())
+    assert store._loaded == {}
+
+
+def test_the_size_cap_is_enforced_before_parsing(tmp_path, monkeypatch):
+    from app.ai import tokenizer_count as module
+
+    monkeypatch.setattr(module, "MAX_TOKENIZER_BYTES", 64)
+    blob = "{\"version\": 1, \"pad\": \"" + "x" * 200 + "\"}"
+    sha = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    (tmp_path / f"{sha}.json").write_text(blob, encoding="utf-8")
+
+    store = TokenizerArtifactStore(tmp_path)
+    with pytest.raises(UnavailableError) as caught:
+        store.load(_profile_with(sha), tokenizers=RecordingTokenizers())
+    assert caught.value.code == "tokenizer_unavailable"
+    assert caught.value.details["limit_bytes"] == 64
+    assert store._loaded == {}
+
+
+def test_a_hash_mismatch_is_never_parsed(tmp_path):
+    # The file exists under the right name but its bytes hash to something else.
+    (tmp_path / f"{'b' * 64}.json").write_text('{"version": 1, "swapped": true}', encoding="utf-8")
+    store = TokenizerArtifactStore(tmp_path)
+    with pytest.raises(ValidationError) as caught:
+        store.load(_profile_with("b" * 64), tokenizers=RecordingTokenizers())
+    assert caught.value.code == "tokenizer_profile_mismatch"
+    assert store._loaded == {}
+
+
+def test_a_fifo_is_not_a_tokenizer(tmp_path):
+    fifo = tmp_path / f"{'c' * 64}.json"
+    os.mkfifo(fifo)
+    store = TokenizerArtifactStore(tmp_path)
+    with pytest.raises(UnavailableError) as caught:
+        store.load(_profile_with("c" * 64), tokenizers=RecordingTokenizers())
     assert caught.value.code == "tokenizer_unavailable"
 
 
