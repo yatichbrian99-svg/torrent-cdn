@@ -1512,7 +1512,13 @@ class Coordinator:
             return False
         if job.dispatched_at is not None:
             return False
-        park = await self.pull.current_park(node_id)
+        try:
+            park = await self.pull.current_park(node_id, raise_on_error=True)
+        except UnavailableError:
+            # The store died before the DB claim, so nothing was dispatched.
+            # Fail the job now rather than leaving its hold to the 900 s sweep.
+            await self.fail_pull_job(job_id, "pull_store_unavailable")
+            raise
         if park is None:
             # The park expired or was replaced between selection and claim.
             # Re-read once, then give up: never dispatch into a dead queue.
@@ -1554,8 +1560,6 @@ class Coordinator:
         """
         job = await self.store.get_job(job_id)
         if job is None or job.status != JobStatus.PLACED.value:
-            return False
-        if job.dispatched_at is None:
             return False
         await self.store.release_hold(job_id)
         await self.store.mark_job(job_id, status=JobStatus.FAILED.value)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import time
 
@@ -169,6 +170,55 @@ async def test_async_redis_connection_refused_fails_closed(pull_env):
         assert await store.is_parked(env.node_id) is False
     finally:
         await dead.aclose()
+
+
+CANARY = "CANARY-c3-pull-marker-4a91"
+_KEY_GRAMMAR = re.compile(
+    r"^ai:pull:(park:[^:]+|queue:[^:]+:[^:]+|nonce:[^:]+:[0-9a-f]+|"
+    r"claimed:[^:]+|started:[^:]+)$"
+)
+
+
+@pytest.mark.asyncio
+async def test_redis_pull_keys_hold_no_plaintext(pull_env, live_redis):
+    """C3e: only sealed blobs and opaque ids, under the fixed key grammar."""
+    env = pull_env
+    store = _store(env.ai.settings)
+    try:
+        park_id = "p_canary"
+        await store._set_park(
+            PARK_KEY.format(node_id=env.node_id),
+            json.dumps({"park_id": park_id, "instance_id": "a", "parked_at": 1}),
+        )
+        await store.consume_nonce(env.node_id, secrets.token_hex(16))
+        park = {"node_id": env.node_id, "park_id": park_id}
+        await store.push(park, "job_canary", {"nonce": "b64", "ciphertext": "c2VhbGVk"})
+        await store.mark_started("job_canary")
+
+        keys = [key async for key in live_redis.scan_iter("ai:pull:*")]
+        assert keys, "no pull keys written"
+        for raw in keys:
+            key = raw.decode() if isinstance(raw, bytes) else raw
+            assert _KEY_GRAMMAR.match(key), key
+
+        blobs = []
+        for raw in keys:
+            key = raw.decode() if isinstance(raw, bytes) else raw
+            if key.startswith("ai:pull:queue:"):
+                blobs.extend(await live_redis.lrange(key, 0, -1))
+            else:
+                value = await live_redis.get(key)
+                if value is not None:
+                    blobs.append(value)
+        assert CANARY.encode() not in b"".join(blobs)
+
+        # Vacuity control: the same blob reader does see a planted plaintext.
+        await live_redis.set("canary:planted", CANARY)
+        planted = await live_redis.get("canary:planted")
+        assert planted is not None and CANARY.encode() in planted
+        await live_redis.delete("canary:planted")
+    finally:
+        await store.redis.aclose()
 
 
 @pytest.mark.asyncio

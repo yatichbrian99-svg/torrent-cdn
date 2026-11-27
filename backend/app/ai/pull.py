@@ -185,10 +185,18 @@ class PullStore:
             ) from exc
         return bool(stored)
 
-    async def current_park(self, node_id: str) -> dict[str, Any] | None:
+    async def current_park(
+        self, node_id: str, *, raise_on_error: bool = False
+    ) -> dict[str, Any] | None:
         try:
             raw = await self.redis.get(PARK_KEY.format(node_id=node_id))
-        except Exception:
+        except Exception as exc:
+            if raise_on_error:
+                raise UnavailableError(
+                    "the pull park store is unavailable",
+                    code="pull_store_unavailable",
+                    details={"retry_after": 2},
+                ) from exc
             return None
         if raw is None:
             return None
@@ -234,7 +242,16 @@ class PullStore:
         queue_key = QUEUE_KEY.format(node_id=node_id, park_id=park_id)
         await self._set_park(park_key, value)
         try:
-            item = await self.redis.blpop(queue_key, timeout=wait_seconds)
+            try:
+                item = await self.redis.blpop(queue_key, timeout=wait_seconds)
+            except Exception as exc:
+                # A blocking pop can fail after the park key was written. That
+                # is a store outage, not a timeout: answer 503, never 204.
+                raise UnavailableError(
+                    "the pull park store is unavailable",
+                    code="pull_store_unavailable",
+                    details={"retry_after": 2},
+                ) from exc
             if item is None:
                 return None
             _key, raw = item
