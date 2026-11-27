@@ -514,13 +514,22 @@ async def expire_jobs_loop(interval_seconds: int = 60) -> None:
         await asyncio.sleep(interval_seconds)
 
 
+#: Store outages are transient and retryable: tell clients how long to wait so
+#: an SDK backs off instead of hammering a coordinator whose Redis is down.
+#: The value is deliberately short — Redis reconnects are automatic.
+_RETRY_AFTER_FOR_CODE = {
+    "rate_limit_unavailable": "2",
+    "ticket_store_unavailable": "2",
+}
+
+
 async def ai_error_handler(request: Request, exc: AIError) -> JSONResponse:
     # Codes and messages only: request bodies may contain prompts and are never
     # logged (no-retention invariant). Without this line a rejected receipt is
     # a bare 400 in the access log with no way to tell why.
     logger.info("ai error %s %s %s", request.method, request.url.path, exc.code)
     headers = {}
-    retry_after = exc.details.get("retry_after")
+    retry_after = exc.details.get("retry_after") or _RETRY_AFTER_FOR_CODE.get(exc.code)
     if retry_after:
         headers["Retry-After"] = str(retry_after)
     return JSONResponse(
