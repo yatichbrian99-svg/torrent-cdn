@@ -222,11 +222,11 @@ class TestPosture:
         )
 
 
-class TestStatusReportsPosture:
+class TestPostureIsAdminOnly:
     @pytest.mark.asyncio
-    async def test_build_status_publishes_the_posture(self, monkeypatch):
-        from app.ai.service import StorePosture
-
+    async def test_public_status_does_not_publish_the_posture(self, monkeypatch):
+        # C4: the public payload keeps exactly what it exposed before V-12. Which
+        # controls are per process is fleet information, not liveness.
         coordinator = _coordinator(_dev_settings())
 
         async def ok() -> dict:
@@ -236,25 +236,30 @@ class TestStatusReportsPosture:
         monkeypatch.setattr(status_mod, "redis_probe", ok)
 
         payload = await status_mod.build_status(coordinator, now=1_700_000_000)
+        assert "ephemeral_state" not in payload
+        assert "redis_failures" not in payload
+
+    @pytest.mark.asyncio
+    async def test_the_admin_posture_reports_labels_and_counts(self, monkeypatch):
+        from app.ai.redis_cache import reset_redis_failure_state
+        from app.ai.service import StorePosture
+
+        reset_redis_failure_state()
+        coordinator = _coordinator(_dev_settings())
         assert isinstance(coordinator.store_posture, StorePosture)
+
+        payload = status_mod.admin_posture(coordinator)
         posture = payload["ephemeral_state"]
         assert posture["shared"] is False
         assert posture["replay_cache"] == "in-process"
         assert posture["nonce_store"] == "in-process"
-        # Counts only: no keys, no operation inputs.
-        assert isinstance(payload["redis_failures"], dict)
+        # Counts only: no keys, no operation inputs, no hosts.
+        assert payload["redis_failures"] == {}
 
     @pytest.mark.asyncio
-    async def test_shared_posture_is_visible(self, monkeypatch):
+    async def test_shared_posture_is_visible_to_the_admin_route(self, monkeypatch):
         coordinator = _coordinator(_dev_settings(), redis_client=object())
-
-        async def ok() -> dict:
-            return {"status": "ok", "latency_ms": 0}
-
-        monkeypatch.setattr(status_mod, "database_probe", ok)
-        monkeypatch.setattr(status_mod, "redis_probe", ok)
-
-        payload = await status_mod.build_status(coordinator, now=1_700_000_000)
+        payload = status_mod.admin_posture(coordinator)
         assert payload["ephemeral_state"]["shared"] is True
 
 

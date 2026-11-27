@@ -58,6 +58,8 @@ ADMIN_CALLS: list[tuple[str, str, dict | None]] = [
         {"account_id": "11111111-1111-4111-8111-111111111111", "scopes": "inference"},
     ),
     ("GET", "/api/ai/v1/admin/kill-switch", None),
+    # Ephemeral-store posture (C4): admin-only, authenticated like the rest.
+    ("GET", "/api/ai/v1/admin/stores", None),
     (
         "POST",
         "/api/ai/v1/admin/kill-switch",

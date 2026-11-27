@@ -132,16 +132,25 @@ async def build_status(
         "statement": "Gateway mode: the coordinator sees prompts in transit and stores none.",
         "database": await database_probe(),
         "redis": await redis_probe(),
-        # Where replay caches, nonces, rate limits and the verification counter
-        # actually live. A deployment that lost Redis keeps serving, and this is
-        # how an operator sees that instead of inferring it from duplicate quota
-        # (audit V-12).
-        "ephemeral_state": coordinator.store_posture.as_dict(),
-        "redis_failures": redis_failure_counts(),
         "workers": workers,
         **({"workers_error": workers_error} if workers_error else {}),
         "server_time": now_ts,
     }
 
 
-__all__ = ["build_commit", "build_status", "worker_summary"]
+def admin_posture(coordinator: Coordinator) -> dict[str, Any]:
+    """Where ephemeral state actually lives, and Redis failure counts (V-12).
+
+    Operator detail, not public status: it names which controls are per-process
+    and how often the shared store has failed, which is useful to an attacker
+    mapping the deployment and useless to a client. Served only from
+    ``GET /api/ai/v1/admin/stores`` behind ``require_admin_jwt``. Counts and
+    fixed state labels only — no keys, hosts or connection strings.
+    """
+    return {
+        "ephemeral_state": coordinator.store_posture.as_dict(),
+        "redis_failures": redis_failure_counts(),
+    }
+
+
+__all__ = ["admin_posture", "build_commit", "build_status", "worker_summary"]

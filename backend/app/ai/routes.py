@@ -50,7 +50,7 @@ from .models import (
 )
 from .ratelimit import TokenBucketLimiter
 from .service import AuthContext, Coordinator
-from .status import build_status
+from .status import admin_posture, build_status
 from .store import PostgresStore
 
 logger = logging.getLogger(__name__)
@@ -424,6 +424,20 @@ async def set_kill_switch(
         paused=body.paused, reason=body.reason, actor=str(admin_uid)
     )
     return {"paused": state["paused"], "state": state}
+
+
+@admin_router.get("/stores")
+async def read_store_posture(
+    admin_uid: Annotated[object, Depends(require_admin_jwt)],
+    coordinator: Annotated[Coordinator, Depends(get_coordinator)],
+) -> dict:
+    """Where ephemeral state lives and how often Redis has failed (audit V-12).
+
+    Admin-only: the public status page says whether dependencies answer, not
+    which security controls are running per process.
+    """
+    del admin_uid  # authentication is the point of this dependency
+    return admin_posture(coordinator)
 
 
 @admin_router.get("/payments-live")
