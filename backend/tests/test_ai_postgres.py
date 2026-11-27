@@ -678,3 +678,58 @@ async def test_shadow_tokenizer_rows_round_trip_and_aggregate(store):
                 "DELETE FROM ai_accounts WHERE account_id = $1", uuid.UUID(account)
             )
             await conn.execute("DELETE FROM users WHERE id = $1", uuid.UUID(account))
+
+
+@pytest.mark.asyncio
+async def test_mark_dispatched_is_single_use_on_postgres(store):
+    """K2 on the real store: one atomic statement, one winner, one timestamp."""
+    import time
+
+    from app.ai.ledger import Split
+    from app.ai.store import JobRecord
+
+    account = str(uuid.uuid4())
+    job_id = uuid.uuid4().hex
+    async with store.pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users (id, email, password_hash) VALUES ($1,$2,'x')",
+            uuid.UUID(account),
+            f"{account}@dispatch.test",
+        )
+        await conn.execute(
+            "INSERT INTO ai_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING",
+            uuid.UUID(account),
+        )
+    job = JobRecord(
+        job_id=job_id,
+        account_id=account,
+        node_id="node_dispatch",
+        model="dispatch-test-model",
+        manifest_hash="a" * 64,
+        status="placed",
+        tier="standard",
+        confidentiality="none",
+        max_tokens=16,
+        max_price_micro=1,
+        prompt_tokens_estimate=5,
+        hold_micro=1,
+        ticket_hash="b" * 64,
+        price_effective_from=0,
+        split=Split(),
+    )
+    try:
+        await store.create_job(job)
+        stamp = int(time.time())
+        assert await store.mark_dispatched(job_id, stamp) is True
+        # A second dispatch is refused, and the first timestamp is untouched.
+        assert await store.mark_dispatched(job_id, stamp + 60) is False
+        row = await store.get_job(job_id)
+        assert row.dispatched_at == stamp
+        assert row.status == "placed"
+    finally:
+        async with store.pool.acquire() as conn:
+            await conn.execute("DELETE FROM ai_jobs WHERE job_id = $1", job_id)
+            await conn.execute(
+                "DELETE FROM ai_accounts WHERE account_id = $1", uuid.UUID(account)
+            )
+            await conn.execute("DELETE FROM users WHERE id = $1", uuid.UUID(account))

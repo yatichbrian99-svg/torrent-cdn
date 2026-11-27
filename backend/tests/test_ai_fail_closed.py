@@ -236,42 +236,27 @@ class TestAbandonIsPreDispatchOnly:
     """Ruling 4: the cleanup path must not be able to undo delivered work."""
 
     @pytest.mark.asyncio
-    async def test_a_job_with_a_gateway_measurement_is_not_abandoned(
-        self, ai_env, ai_worker_factory
-    ):
-        import hashlib
-
-        from app.ai.clock import now_unix
-        from app.ai.models import GatewayMeasurement, PlacementRequest
+    async def test_a_dispatched_job_is_not_abandoned(self, ai_env, ai_worker_factory):
+        from app.ai.models import PlacementRequest
 
         await ai_worker_factory()
         placement = await ai_env.coordinator.place(
             ai_env.auth,
             PlacementRequest(model=ai_env.model.model_id, max_tokens=64),
         )
-        job = await ai_env.store.get_job(placement.job_id)
-        await ai_env.coordinator.submit_gateway_measurement(
-            job.job_id,
-            GatewayMeasurement(
-                job_id=job.job_id,
-                prompt_tokens=10,
-                completion_tokens=20,
-                token_frames=20,
-                output_sha256=hashlib.sha256(b"delivered").hexdigest(),
-                measured_at=int(now_unix()),
-            ),
-        )
+        assert await ai_env.coordinator.mark_dispatched(placement.job_id) is True
+        # Single-use: a second dispatch of the same job cannot succeed.
+        assert await ai_env.coordinator.mark_dispatched(placement.job_id) is False
 
-        assert await ai_env.coordinator.abandon_placement(job.job_id, "late") is False
-        row = await ai_env.store.get_job(job.job_id)
+        assert await ai_env.coordinator.abandon_placement(placement.job_id, "late") is False
+        row = await ai_env.store.get_job(placement.job_id)
         assert row.status == "placed"
-        # The hold is untouched: a measured job is awaiting settlement, not lost.
+        assert row.dispatched_at is not None
+        # The hold stays: a job that may be running is not free work.
         assert await ai_env.store.held_micro(ai_env.account_id) > 0
 
     @pytest.mark.asyncio
-    async def test_a_settled_job_with_a_receipt_is_not_abandoned(
-        self, ai_env, ai_worker_factory
-    ):
+    async def test_a_settled_job_is_not_abandoned(self, ai_env, ai_worker_factory):
         import hashlib
 
         from app.ai.models import PlacementRequest, SignedEnvelope
@@ -283,6 +268,7 @@ class TestAbandonIsPreDispatchOnly:
             PlacementRequest(model=ai_env.model.model_id, max_tokens=64),
         )
         job = await ai_env.store.get_job(placement.job_id)
+        await ai_env.coordinator.mark_dispatched(job.job_id)
         payload = {
             "job_id": job.job_id,
             "node_id": job.node_id,
@@ -308,6 +294,52 @@ class TestAbandonIsPreDispatchOnly:
         assert await ai_env.coordinator.abandon_placement(job.job_id, "late") is False
         row = await ai_env.store.get_job(job.job_id)
         assert row.status == settled.status.value == "settled"
+
+    @pytest.mark.asyncio
+    async def test_a_crash_after_dispatch_is_left_to_the_sweep(
+        self, ai_env, ai_worker_factory
+    ):
+        """Dispatched and then silence: the sweep expires it, nobody abandons it."""
+        from app.ai.models import PlacementRequest
+        from app.ai.service import JOB_TTL_SECONDS
+
+        await ai_worker_factory()
+        placement = await ai_env.coordinator.place(
+            ai_env.auth,
+            PlacementRequest(model=ai_env.model.model_id, max_tokens=64),
+        )
+        await ai_env.coordinator.mark_dispatched(placement.job_id)
+
+        assert await ai_env.coordinator.abandon_placement(placement.job_id, "late") is False
+
+        # The worker never reports; time moves past the TTL.
+        stored_now = int(ai_env.store._clock())
+        ai_env.store._clock = lambda: stored_now + JOB_TTL_SECONDS + 1
+        expired = await ai_env.coordinator.expire_stale_jobs()
+
+        assert placement.job_id in expired
+        row = await ai_env.store.get_job(placement.job_id)
+        assert row.status == "expired"
+        assert await ai_env.store.held_micro(ai_env.account_id) == 0
+
+    @pytest.mark.asyncio
+    async def test_the_direct_route_marks_the_job_dispatched_before_returning(
+        self, ai_env, ai_worker_factory
+    ):
+        from app.ai.models import PlacementRequest
+        from app.ai.routes import create_placement
+
+        await ai_worker_factory()
+        placed = await create_placement(
+            PlacementRequest(model=ai_env.model.model_id, max_tokens=64),
+            ai_env.auth,
+            ai_env.coordinator,
+            None,
+        )
+
+        row = await ai_env.store.get_job(placed.job_id)
+        assert row.dispatched_at is not None
+        assert await ai_env.coordinator.abandon_placement(placed.job_id, "late") is False
 
     def test_the_only_call_site_is_before_dispatch(self):
         """Structural proof, not a promise: the call is above every send.
@@ -340,6 +372,16 @@ class TestAbandonIsPreDispatchOnly:
         assert abandon_lines, "the pre-dispatch cleanup disappeared"
         assert dispatch_lines, "the dispatch point moved; re-derive the ordering"
         assert max(abandon_lines) < min(dispatch_lines)
+
+        # The dispatch marker is set in the same function, also above the send.
+        marker_lines = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and getattr(node.func, "attr", "") == "mark_dispatched"
+        ]
+        assert len(marker_lines) == 1
+        assert marker_lines[0] < min(dispatch_lines)
 
         package = Path(inspect.getfile(Gateway)).parent
         call_sites = {}

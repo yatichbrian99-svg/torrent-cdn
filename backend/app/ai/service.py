@@ -1192,6 +1192,17 @@ class Coordinator:
             written += 1
         return written
 
+    async def mark_dispatched(self, job_id: str) -> bool:
+        """Record that the job left the coordinator. Exactly once.
+
+        Called at the two points that actually dispatch: the gateway just before
+        the first encrypted byte goes to a worker, and the direct route just
+        before the ticket is returned to the SDK client. After this returns
+        True the job may never be abandoned — a crash this side of settlement
+        is the sweep's business, because the worker may already be running it.
+        """
+        return await self.store.mark_dispatched(job_id, int(self.clock()))
+
     async def abandon_placement(self, job_id: str, reason: str) -> bool:
         """Fail a job that never left the coordinator, and release its hold.
 
@@ -1202,20 +1213,17 @@ class Coordinator:
         until the 900 s sweep: the customer's available balance would be
         reduced for a request that never ran.
 
-        Idempotent, and **only** reachable before dispatch. A job that has a
-        receipt or a gateway measurement has proved it reached a worker: it is
-        settled (or awaiting review), and abandoning it would release a hold
-        against work that was really done and then let the late settlement
-        charge a job marked failed. So both signals are checked, not trusted to
-        the caller's position in the code, and ``running`` is refused because a
-        job that has started is exactly the one this method must not touch.
+        Idempotent, and **only** reachable before dispatch. ``dispatched_at`` is
+        the authority (K2), not the caller's position in the code: it is set
+        atomically before the first byte leaves the coordinator, so a job that
+        the worker may already be running can never have its hold released and
+        be marked failed here. Such a job is left for the TTL sweep, which
+        expires it and frees the hold once the worker has provably not reported.
         """
         job = await self.store.get_job(job_id)
         if job is None or job.status != JobStatus.PLACED.value:
             return False
-        if job.receipt is not None or await self.store.get_receipt(job_id) is not None:
-            return False
-        if await self.store.get_gateway_measurement(job_id) is not None:
+        if job.dispatched_at is not None:
             return False
         await self.store.release_hold(job_id)
         await self.store.mark_job(job_id, status=JobStatus.FAILED.value)

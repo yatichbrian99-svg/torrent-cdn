@@ -49,7 +49,7 @@ from tcdn_ai_sdk.protocol import (
 from . import crypto
 from .clock import now_unix
 from .config import AISettings
-from .errors import UnavailableError, ValidationError
+from .errors import ConflictError, UnavailableError, ValidationError
 from .models import (
     Confidentiality,
     GatewayMeasurement,
@@ -552,6 +552,14 @@ class Gateway:
             "prompt_visibility": "gateway",
             "coordinator_key_id": placement.coordinator_key_id,
         }
+        # The dispatch marker goes on before any byte can reach the worker
+        # (K2): once set, abandon_placement refuses, so a failure after this
+        # point is the sweep's job, not the retry cleanup's.
+        if not await self.coordinator.mark_dispatched(placement.job_id):
+            raise ConflictError(
+                "this job was already dispatched", code="job_already_dispatched"
+            )
+
         tally = TokenTally()
         events = self._counted(
             self._decrypt_frames(

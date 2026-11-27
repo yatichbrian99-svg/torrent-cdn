@@ -227,7 +227,12 @@ async def create_placement(
     # reused key with a different body.
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> TicketResponse:
-    return await coordinator.place(auth, request, idempotency_key=idempotency_key)
+    placed = await coordinator.place(auth, request, idempotency_key=idempotency_key)
+    # Direct mode: returning the ticket to the client IS the dispatch — the
+    # client will connect to the worker itself — so the marker is set before the
+    # response leaves, and a timeout after this point is never "abandoned".
+    await coordinator.mark_dispatched(placed.job_id)
+    return placed
 
 
 # ── receipts / acks ─────────────────────────────────────────────────────────

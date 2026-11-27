@@ -210,6 +210,30 @@ async def test_shadow_tokenizer_columns_are_additive_and_idempotent(db):
 
 @requires_db
 @pytest.mark.asyncio
+async def test_dispatched_at_is_additive_idempotent_and_nullable(db):
+    """K2: the dispatch marker upgrades in place and defaults to NULL."""
+    async with db.acquire() as conn:
+        await conn.execute(AI_TABLES_DDL)
+        await conn.execute("ALTER TABLE ai_jobs DROP COLUMN IF EXISTS dispatched_at")
+
+        for _ in range(2):
+            await conn.execute(AI_TABLES_DDL)
+
+        row = await conn.fetchrow(
+            """
+            SELECT data_type, is_nullable FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'ai_jobs'
+              AND column_name = 'dispatched_at'
+            """
+        )
+        assert row is not None, "dispatched_at was not added by the DDL block"
+        assert row["data_type"] == "timestamp with time zone"
+        assert row["is_nullable"] == "YES"
+
+
+@requires_db
+@pytest.mark.asyncio
 async def test_missing_column_is_not_reconciled(db):
     """Pins the limitation: a dropped column is NOT restored by the DDL block.
 

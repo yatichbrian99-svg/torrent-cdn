@@ -138,6 +138,10 @@ ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_output_tokens INTEGER;
 ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_delta_prompt INTEGER;
 ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_delta_output INTEGER;
 CREATE INDEX IF NOT EXISTS idx_ai_jobs_tokenizer ON ai_jobs(tokenizer_id, profile_hash);
+-- K2: the authoritative record that a job left the coordinator. NULL means the
+-- job never reached a worker and may be abandoned; set once, atomically, before
+-- the first byte is sent (gateway) or before the ticket is returned (direct).
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMP WITH TIME ZONE;
 
 CREATE TABLE IF NOT EXISTS ai_holds (
     job_id VARCHAR(64) PRIMARY KEY,
@@ -449,6 +453,9 @@ class JobRecord:
     created_at: int = 0
     settled_at: int | None = None
     dispute_reason: str | None = None
+    #: Epoch seconds at first dispatch; ``None`` until the job leaves the
+    #: coordinator. Abandonment is refused once this is set.
+    dispatched_at: int | None = None
     receipt: dict[str, Any] | None = None
     ack: dict[str, Any] | None = None
 
@@ -610,6 +617,8 @@ class Store(Protocol):
     ) -> JobRecord: ...
 
     async def mark_job(self, job_id: str, **fields: Any) -> None: ...
+
+    async def mark_dispatched(self, job_id: str, at: int) -> bool: ...
 
     async def record_shadow_prompt(
         self,
@@ -1072,6 +1081,16 @@ class MemoryStore:
                 raise ValidationError(f"unknown job field: {key}")
             setattr(job, key, value)
 
+    async def mark_dispatched(self, job_id: str, at: int) -> bool:
+        """Set the dispatch marker once. Returns False if it was already set."""
+        job = self.jobs.get(job_id)
+        if job is None:
+            return False
+        if job.dispatched_at is not None:
+            return False
+        job.dispatched_at = at
+        return True
+
     async def record_shadow_prompt(
         self,
         job_id: str,
@@ -1438,6 +1457,11 @@ def _row_to_job(row: Any) -> JobRecord:
         # Same conversion as created_at, and for the same reason: the dataclass
         # says epoch seconds, so a raw timestamptz here leaks a datetime into
         # every consumer (the console rendered it as an invalid date).
+        dispatched_at=(
+            int(row["dispatched_at"].timestamp())
+            if row["dispatched_at"] is not None
+            else None
+        ),
         settled_at=(
             int(row["settled_at"].timestamp())
             if row["settled_at"] is not None
@@ -2193,6 +2217,25 @@ class PostgresStore:
                 fields.get("node_id"),
                 fields.get("ticket_hash"),
             )
+
+    async def mark_dispatched(self, job_id: str, at: int) -> bool:
+        """Set the dispatch marker once, atomically, in one statement.
+
+        The ``WHERE dispatched_at IS NULL`` is the single-use guarantee: two
+        concurrent gateway requests both trying to dispatch the same job cannot
+        both succeed, and no read-then-write window exists between replicas.
+        """
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE ai_jobs SET dispatched_at = to_timestamp($2), updated_at = NOW()
+                WHERE job_id = $1 AND dispatched_at IS NULL
+                RETURNING job_id
+                """,
+                job_id,
+                float(at),
+            )
+        return row is not None
 
     async def record_shadow_prompt(
         self,
