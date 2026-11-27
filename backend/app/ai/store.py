@@ -19,6 +19,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -1142,7 +1143,12 @@ class MemoryStore:
             for entry in self.audit_log
             if entry["event"] == "tokenizer.shadow_error"
         ]
-        return _shadow_report(rows, errors)
+        skipped = [
+            entry
+            for entry in self.audit_log
+            if entry["event"] == "tokenizer.shadow_skipped"
+        ]
+        return _shadow_report(rows, errors, skipped)
 
     async def flag_job_for_review(self, job_id: str, reason: str) -> None:
         """Mark a *billed* job for human review without changing its status.
@@ -2301,9 +2307,13 @@ class PostgresStore:
             errors = await conn.fetch(
                 "SELECT detail FROM ai_audit_log WHERE event = 'tokenizer.shadow_error'"
             )
+            skipped = await conn.fetch(
+                "SELECT detail FROM ai_audit_log WHERE event = 'tokenizer.shadow_skipped'"
+            )
         return _shadow_report(
             [dict(row) for row in rows],
             [{"detail": json.loads(row["detail"] or "{}")} for row in errors],
+            [{"detail": json.loads(row["detail"] or "{}")} for row in skipped],
         )
 
     async def flag_job_for_review(self, job_id: str, reason: str) -> None:
@@ -2720,7 +2730,9 @@ OUTPUT_TOLERANCE_TOKENS = 1
 
 
 def _shadow_report(
-    rows: list[dict[str, Any]], errors: list[dict[str, Any]]
+    rows: list[dict[str, Any]],
+    errors: list[dict[str, Any]],
+    skipped: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Aggregate shadow rows into the distribution an operator reviews.
 
@@ -2777,6 +2789,11 @@ def _shadow_report(
         code = str((error.get("detail") or {}).get("code") or "unknown")
         error_codes[code] = error_codes.get(code, 0) + 1
 
+    skipped_codes: dict[str, int] = {}
+    for entry in skipped:
+        code = str((entry.get("detail") or {}).get("code") or "unknown")
+        skipped_codes[code] = skipped_codes.get(code, 0) + 1
+
     return {
         "jobs": len({row.get("job_id") for row in rows}),
         "jobs_with_prompt": len(prompt_tokens),
@@ -2825,6 +2842,20 @@ def _shadow_report(
             }
             for reason, count in sorted(
                 error_codes.items(), key=lambda item: (-item[1], item[0])
+            )
+        ],
+        # K3b: capacity refusals no longer fail the request, so they are not
+        # errors. They are counted separately, by reason, so "fewer shadow rows"
+        # can be explained from the report alone.
+        "shadow_skipped": len(skipped),
+        "shadow_skipped_by_reason": [
+            {
+                "reason": reason,
+                "count": count,
+                "share": round(count / len(skipped), 4),
+            }
+            for reason, count in sorted(
+                skipped_codes.items(), key=lambda item: (-item[1], item[0])
             )
         ],
     }

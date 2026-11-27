@@ -319,6 +319,25 @@ class Coordinator:
         except Exception:  # pragma: no cover - the store itself is down
             logger.exception("tokenizer shadow error could not be recorded")
 
+    async def note_shadow_skipped(self, code: str, *, model: str, bound: str) -> None:
+        """Record a shadow count that was skipped, and which bound replaced it.
+
+        K3b: a saturated or hung tokenizer no longer sheds the request in
+        shadow mode, so "no shadow row" needs a visible reason. ``bound`` says
+        whether the UTF-8 lower bound proved the prompt fits the context
+        window, or whether the request continued on the existing
+        max_prompt_chars/body limits because the count was unavailable.
+        """
+        try:
+            await self.store.audit(
+                "tokenizer.shadow_skipped",
+                actor="coordinator",
+                subject=model,
+                detail={"code": code, "bound": bound},
+            )
+        except Exception:  # pragma: no cover - the store itself is down
+            logger.exception("tokenizer shadow skip could not be recorded")
+
     async def shadow_tokenizer_report(self) -> dict[str, Any]:
         """Aggregates for the admin surface, with the go/no-go bar attached."""
         report = await self.store.shadow_tokenizer_report()

@@ -47,6 +47,7 @@ from tcdn_ai_sdk.protocol import (
 )
 
 from . import crypto
+from .chat_templates import render_chat
 from .clock import now_unix
 from .config import AISettings
 from .errors import ConflictError, UnavailableError, ValidationError
@@ -817,7 +818,9 @@ class Gateway:
     #
     # Every method here is written so that it cannot fail a request: the only
     # exception that escapes is ``prompt_too_long``, which is the pre-hold
-    # input guard the brief asks for, not a billing change.
+    # input guard the brief asks for, not a billing change. Capacity refusals
+    # (``tokenizer_busy`` / ``tokenizer_timeout``) are a *skip* in shadow mode
+    # (K3b): the request proceeds uncounted, and the skip is recorded.
 
     async def _measure_prompt(self, request: ChatRequest) -> ShadowPrompt | None:
         if not self.settings.tokenizer_shadow_enabled:
@@ -844,12 +847,38 @@ class Gateway:
             await self.coordinator.note_shadow_error(exc.code, model=request.model)
             return None
         except UnavailableError as exc:
-            # Capacity refusals are the exception to "counting never fails a
-            # request" (K3): a saturated or hung tokenizer must shed load with
-            # a retryable 503 rather than admit unbounded work. Cheap, stable,
-            # and placed before the hold, so a refusal costs nothing.
+            if profile is None:  # pragma: no cover - count_prompt needs a profile
+                await self.coordinator.note_shadow_error(exc.code, model=request.model)
+                return None
             if exc.code in ("tokenizer_busy", "tokenizer_timeout"):
-                raise
+                # K3b: in shadow mode a saturated or hung tokenizer must not
+                # cost the customer a request. Skip this measurement and say
+                # so; the shadow count is optional, the completion is not.
+                #
+                # The skip still has to answer the question `prompt_too_long`
+                # would have answered. UTF-8 bytes are a lower bound on the
+                # token count (every token encodes at least one byte), so a
+                # rendered prompt at or under the context window cannot be
+                # too long — no count needed. Above that bound the count is
+                # unknown, and the existing max_prompt_chars/body limits are
+                # the guard that already ran, so the request proceeds rather
+                # than being refused on an unproven guess.
+                rendered = render_chat(
+                    profile.chat_template_id,
+                    request.messages,
+                    add_generation_prompt=True,
+                )
+                byte_length = len(rendered.encode("utf-8"))
+                await self.coordinator.note_shadow_skipped(
+                    exc.code,
+                    model=request.model,
+                    bound=(
+                        "bytes_within_context"
+                        if byte_length <= profile.max_context
+                        else "bytes_over_context_char_limit"
+                    ),
+                )
+                return None
             await self.coordinator.note_shadow_error(exc.code, model=request.model)
             return None
         except Exception as exc:  # never a 500 because counting broke
@@ -888,6 +917,15 @@ class Gateway:
             await self.coordinator.store.record_shadow_output(
                 stream.job_id, output_tokens=tokens, delta_output=tokens - billed_tokens
             )
+        except UnavailableError as exc:
+            if exc.code in ("tokenizer_busy", "tokenizer_timeout"):
+                # K3b, output side: the completion has already been delivered
+                # and billed; losing the shadow count must not change that.
+                await self.coordinator.note_shadow_skipped(
+                    exc.code, model=stream.model, bound="output"
+                )
+                return
+            await self.coordinator.note_shadow_error(exc.code, model=stream.model)
         except Exception as exc:
             await self.coordinator.note_shadow_error(
                 getattr(exc, "code", type(exc).__name__), model=stream.model

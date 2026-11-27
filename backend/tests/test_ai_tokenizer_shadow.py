@@ -6,9 +6,10 @@ Three properties are pinned here, in this order of importance:
   same hold and the same ledger entries, whether or not shadow rows exist,
   overclaim path included;
 * **never fatal** — a broken counter, a missing profile or a missing artifact is
-  recorded as ``shadow_error`` and the request proceeds on the existing path
-  (the two capacity refusals, ``tokenizer_busy`` and ``tokenizer_timeout``, are
-  the exceptions that shed the request with a 503 — see K3);
+  recorded as ``shadow_error`` and the request proceeds on the existing path;
+  a saturated or hung tokenizer is recorded as ``shadow_skipped`` and the
+  request also proceeds (K3b — the shadow count is optional, the completion is
+  not);
 * **one deliberate refusal** — an over-context prompt is refused before a hold
   is placed, which is the DoS bound the brief specifies, not a billing change.
 """
@@ -248,13 +249,11 @@ class TestShadowRecords:
 
 class TestZeroBillingEffect:
     @pytest.mark.asyncio
-    async def test_a_hung_tokenizer_refuses_before_any_hold(
+    async def test_a_hung_tokenizer_skips_the_shadow_count(
         self, shadow_env, tmp_path
     ):
-        """K3: capacity refusals are the two counting errors that reach the client."""
+        """K3b: shadow mode never turns a counting refusal into a customer error."""
         import threading
-
-        from app.ai.errors import UnavailableError
 
         unblock = threading.Event()
 
@@ -270,24 +269,74 @@ class TestZeroBillingEffect:
             lambda profile, tokenizers=None: Hung()
         )
 
-        with pytest.raises(UnavailableError) as caught:
-            await open_stream(shadow_env)
-        assert caught.value.code == "tokenizer_timeout"
+        # The deadline passes, the count is skipped, the request completes.
+        stream = await open_stream(shadow_env)
+        assert stream.shadow_prompt is None
+        assert shadow_env.store.shadow == {}
 
-        # The thread is still hung, so its slot is still held: shed, don't queue.
-        with pytest.raises(UnavailableError) as busy:
-            await open_stream(shadow_env)
-        assert busy.value.code == "tokenizer_busy"
+        # The thread is still hung, so the next request is refused as busy —
+        # and that too is a skip, not a 503. The tokenizer still never queues.
+        stream = await open_stream(shadow_env)
+        assert stream.shadow_prompt is None
 
-        # Refused before any money moved: no job, no hold, nothing to clean up.
-        assert shadow_env.store.jobs == {}
-        assert await shadow_env.store.held_micro(shadow_env.account_id) == 0
+        skips = [
+            entry["detail"]
+            for entry in shadow_env.store.audit_log
+            if entry["event"] == "tokenizer.shadow_skipped"
+        ]
+        assert [(skip["code"], skip["bound"]) for skip in skips] == [
+            ("tokenizer_timeout", "bytes_within_context"),
+            ("tokenizer_busy", "bytes_within_context"),
+        ]
+
+        # Two ordinary placements: a job row, the hold it always has, and the
+        # dispatch marker set. Nothing is half-placed because counting failed.
+        assert len(shadow_env.store.jobs) == 2
+        assert all(
+            job.dispatched_at is not None for job in shadow_env.store.jobs.values()
+        )
+        assert await shadow_env.store.held_micro(shadow_env.account_id) > 0
 
         unblock.set()
         for _ in range(100):
             if shadow_env.coordinator.tokenizers.in_flight == 0:
                 break
             await asyncio.sleep(0.01)
+
+    @pytest.mark.asyncio
+    async def test_a_busy_counter_with_prompt_bytes_over_context_defers_to_limits(
+        self, shadow_env, tmp_path
+    ):
+        """The UTF-8 bound only proves the safe direction.
+
+        ``hi there`` renders to more bytes than a 2-token context, which proves
+        nothing about the token count. With the counter unavailable the request
+        proceeds on the max_prompt_chars/body limits that already ran, and the
+        skip says which bound was used.
+        """
+        from app.ai.errors import UnavailableError
+
+        profile = build_artifact(
+            tmp_path, max_context=2, model_id=shadow_env.model.model_id
+        )
+        shadow_env.coordinator.tokenizer_profiles.register(profile)
+
+        async def busy(*args, **kwargs):
+            raise UnavailableError("busy", code="tokenizer_busy")
+
+        shadow_env.coordinator.tokenizers.count_prompt = busy  # type: ignore[method-assign]
+
+        stream = await open_stream(shadow_env)
+        assert stream.shadow_prompt is None
+        assert len(shadow_env.store.jobs) == 1
+        skips = [
+            entry["detail"]
+            for entry in shadow_env.store.audit_log
+            if entry["event"] == "tokenizer.shadow_skipped"
+        ]
+        assert skips == [
+            {"code": "tokenizer_busy", "bound": "bytes_over_context_char_limit"}
+        ]
 
     @pytest.mark.asyncio
     async def test_shadow_rows_do_not_change_settlement_hold_or_ledger(
@@ -438,3 +487,50 @@ def test_the_report_breaks_shadow_errors_down_by_reason():
     empty = _shadow_report([], [])
     assert empty["shadow_errors"] == 0
     assert empty["shadow_error_by_reason"] == []
+
+
+@pytest.mark.asyncio
+async def test_an_output_count_capacity_refusal_is_also_a_skip(shadow_env):
+    """The completion is already delivered; losing its shadow count is not fatal."""
+    from types import SimpleNamespace
+
+    from app.ai.errors import UnavailableError
+    from app.ai.gateway import ShadowPrompt
+
+    async def busy(*args, **kwargs):
+        raise UnavailableError("busy", code="tokenizer_busy")
+
+    shadow_env.coordinator.tokenizers.count_text = busy  # type: ignore[method-assign]
+    stream = SimpleNamespace(
+        shadow_prompt=ShadowPrompt(profile=shadow_env.profile, tokens=1, delta=0),
+        job_id="job_output_skip",
+        model=shadow_env.model.model_id,
+    )
+    await Gateway(shadow_env.coordinator)._record_shadow_output(stream, "hi", 1)
+
+    skips = [
+        entry["detail"]
+        for entry in shadow_env.store.audit_log
+        if entry["event"] == "tokenizer.shadow_skipped"
+    ]
+    assert skips == [{"code": "tokenizer_busy", "bound": "output"}]
+
+
+def test_the_report_counts_skipped_counts_by_reason():
+    """K3b: skips are their own total, never mixed into shadow errors."""
+    from app.ai.store import _shadow_report
+
+    skipped = [
+        {"detail": {"code": "tokenizer_timeout"}},
+        {"detail": {"code": "tokenizer_busy"}},
+        {"detail": {"code": "tokenizer_busy"}},
+    ]
+    report = _shadow_report([], [], skipped)
+
+    assert report["shadow_errors"] == 0
+    assert report["shadow_error_by_reason"] == []
+    assert report["shadow_skipped"] == 3
+    assert report["shadow_skipped_by_reason"] == [
+        {"reason": "tokenizer_busy", "count": 2, "share": 0.6667},
+        {"reason": "tokenizer_timeout", "count": 1, "share": 0.3333},
+    ]
