@@ -107,6 +107,39 @@ class TestProductionGate:
         assert "TCDN_AI_ALLOW_IN_PROCESS_STORES" in str(excinfo.value)
 
 
+class TestTheGateIsScopedToTheFeature:
+    """The V-12 rule binds only when TCDN-AI is actually switched on.
+
+    A CDN deployment that never mounts ``/api/ai/v1`` must not be refused a boot
+    because an AI-only requirement is unmet. The rule still refuses a
+    flag-on production deployment with no shared store — the case it exists
+    for.
+    """
+
+    def test_flag_off_production_does_not_require_redis(self, monkeypatch):
+        monkeypatch.delenv("ENABLE_TCDN_AI", raising=False)
+        monkeypatch.delenv("REDIS_URL", raising=False)
+        settings = _prod_settings()
+        # No boot refusal, and the property still reports the honest default.
+        assert settings.is_production is True
+        assert settings.in_process_stores_allowed is False
+
+    def test_flag_on_production_still_requires_redis(self, monkeypatch):
+        monkeypatch.setenv("ENABLE_TCDN_AI", "true")
+        monkeypatch.delenv("REDIS_URL", raising=False)
+        with pytest.raises(ValueError, match="REDIS_URL"):
+            _prod_settings()
+
+    def test_flag_reader_agrees_with_the_mount_rule(self, monkeypatch):
+        from app.ai.config import ai_flag_enabled
+
+        monkeypatch.setenv("ENABLE_TCDN_AI", "yes")
+        assert ai_flag_enabled() is True
+        assert AISettings(environment="development").is_ai_enabled_for_host(
+            "production"
+        ) is False  # AI env is still development: production stays unmounted
+
+
 class TestPosture:
     def test_development_without_redis_stays_in_process_and_says_so(self, caplog):
         with caplog.at_level(logging.WARNING, logger="app.ai.service"):

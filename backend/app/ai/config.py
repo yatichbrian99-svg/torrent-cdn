@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
 from functools import lru_cache
 from typing import Literal
 
@@ -23,6 +24,22 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 logger = logging.getLogger(__name__)
 
 Environment = Literal["development", "staging", "production"]
+
+#: The host-level switch. Deliberately outside the ``TCDN_AI_`` prefix so a CDN
+#: deployment with no AI configuration at all can import this module.
+FLAG_ENV = "ENABLE_TCDN_AI"
+
+
+def ai_flag_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Whether the TCDN-AI surface is switched on for this deployment.
+
+    One reader for one variable, because the answer is needed from three places
+    that must agree: ``is_ai_enabled_for_host`` (mount), the production
+    validator (which rules only bind when the feature is on), and the mount
+    decision in ``app/ai/mount.py``.
+    """
+    source = os.environ if env is None else env
+    return source.get(FLAG_ENV, "").strip().lower() in {"1", "true", "yes"}
 
 
 class AISettings(BaseSettings):
@@ -298,8 +315,12 @@ class AISettings(BaseSettings):
                     )
             if not self.api_key_pepper:
                 problems.append("TCDN_AI_API_KEY_PEPPER must be set in production")
+            # Audit V-12. Only binding when the feature is on: a CDN deployment
+            # that does not mount TCDN-AI must not be refused a boot — or log
+            # anything above debug — because an AI-only requirement is unmet.
             if (
-                not self.in_process_stores_allowed
+                ai_flag_enabled()
+                and not self.in_process_stores_allowed
                 and not os.environ.get("REDIS_URL", "").strip()
             ):
                 problems.append(
@@ -342,9 +363,7 @@ class AISettings(BaseSettings):
         production deployment and keeps AI routes off rather than silently falling
         back to development defaults.
         """
-        raw = os.environ.get("ENABLE_TCDN_AI", "").strip().lower()
-        flag_on = raw in {"1", "true", "yes"}
-        if not flag_on:
+        if not ai_flag_enabled():
             return False
         if host_env == "production":
             if self.environment != "production":
