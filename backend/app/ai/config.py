@@ -222,6 +222,19 @@ class AISettings(BaseSettings):
     pull_strike_backoff_max_seconds: float = Field(default=300.0, gt=0, le=86400)
     pull_strike_suspend_threshold: int = Field(default=5, ge=1, le=100)
     pull_strike_decay_seconds: int = Field(default=3600, ge=60, le=7 * 86_400)
+    # ── Pull frame stream (C4/F1) ──────────────────────────────────────────
+    # Frames are the same sealed frames the push path streams. The per-frame
+    # cap is the protocol's own (MAX_FRAME_BYTES, 8 MiB); the total is bounded
+    # here because the push path has no total cap and a stream is shared state.
+    pull_frame_stream_maxlen: int = Field(default=8192, ge=16, le=1_000_000)
+    pull_frame_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    #: An upload no consumer has touched for this long is aborted (503).
+    pull_frame_backpressure_seconds: float = Field(default=5.0, gt=0, le=120)
+    pull_upload_max_bytes: int = Field(default=4 * 1024 * 1024, ge=1024)
+    #: How long the handoff record (node + claim id) survives. It must outlive
+    #: the longest generation, because the frame upload and receipt both prove
+    #: possession of the claim, not just the start-ack.
+    pull_claim_ttl_seconds: int = Field(default=900, ge=60, le=3600)
     # Verified profile documents injected at deploy (JSON object or array). Each
     # is checked exactly like a fetched one; a bad entry is logged at ERROR and
     # never registered, so it can only make counting unavailable, never wrong.

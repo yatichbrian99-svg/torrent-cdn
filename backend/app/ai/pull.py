@@ -614,7 +614,7 @@ class PullStore:
                         "claim_id": claim_id,
                     }
                 ),
-                ex=self.settings.pull_queue_ttl_seconds,
+                ex=self.settings.pull_claim_ttl_seconds,
             )
         except (AttributeError, NotImplementedError, TypeError):
             # Small test doubles: the park dict was read from the current key a
@@ -630,7 +630,7 @@ class PullStore:
                         "claim_id": claim_id,
                     }
                 ),
-                ex=self.settings.pull_queue_ttl_seconds,
+                ex=self.settings.pull_claim_ttl_seconds,
             )
         except Exception as exc:
             raise UnavailableError(

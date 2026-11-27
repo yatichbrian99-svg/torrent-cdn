@@ -77,6 +77,7 @@ from .models import (
 )
 from .payments import PaymentEvent, PaymentProvider, get_payment_provider
 from .pricing import MICRO_PER_MTOK, ModelPrice, PriceTable, ceil_div, micro_to_credits
+from .pull_frames import PullFrameStream
 from .receipts import (
     RECEIPT_DOMAIN,
     JobContext,
@@ -259,6 +260,14 @@ class Coordinator:
         # Kept for the shared daily-cap counter (and for anything else that needs
         # cross-instance state); None in dev/test without Redis.
         self._redis = redis_client
+        # The frame stream shares the coordinator's normal client (it is not a
+        # blocking pop); without Redis there is no pull transport at all.
+        frames_redis = redis_client or getattr(pull_store, "redis", None)
+        self.pull_frames = (
+            PullFrameStream(frames_redis, settings)
+            if frames_redis is not None
+            else None
+        )
         self.store_posture = self._record_store_posture(
             redis_client, shared_nonces=shared_nonces
         )
@@ -1645,6 +1654,83 @@ class Coordinator:
             "claim_id": payload.claim_id,
             "already_started": already_started,
         }
+
+    async def authorize_pull_upload(
+        self,
+        auth: AuthContext,
+        job_id: str,
+        *,
+        node_id: str,
+        claim_id: str,
+        sent_at: int,
+        signature: str,
+    ) -> JobRecord:
+        """Header-based claim proof for a streaming frame upload (F1).
+
+        The body is the frame stream, so the proof travels in headers and signs
+        the same ``{node_id, job_id, claim_id, sent_at}`` document as the
+        start-ack. The job must be dispatched and already started by this node.
+        """
+        self.require_scope(auth, "worker")
+        now = int(self.clock())
+        if abs(now - int(sent_at)) > self.settings.pull_clock_skew_seconds:
+            raise ValidationError(
+                "pull upload proof is outside the allowed clock skew",
+                code="stale_pull_request",
+            )
+        node = await self.store.get_node(node_id)
+        if node is None:
+            raise NotFoundError("unknown node")
+        if not node.owner_id or node.owner_id != auth.account_id:
+            raise AuthorizationError("node belongs to a different account")
+        payload = {
+            "node_id": node_id,
+            "job_id": job_id,
+            "claim_id": claim_id,
+            "sent_at": int(sent_at),
+        }
+        if not crypto.verify(
+            PULL_START_DOMAIN, payload, signature, node.identity_public_key
+        ):
+            raise AuthorizationError(
+                "upload proof signature verification failed", code="bad_signature"
+            )
+        if self.pull is None or self.pull_frames is None:
+            raise UnavailableError(
+                "pull transport is not configured on this coordinator",
+                code="pull_store_unavailable",
+                details={"retry_after": 2},
+            )
+        job = await self.store.get_job(job_id)
+        if job is None:
+            raise NotFoundError("unknown job")
+        if job.node_id != node_id:
+            raise AuthorizationError(
+                "this job was not assigned to that node", code="claim_node_mismatch"
+            )
+        if job.status in {
+            JobStatus.FAILED.value,
+            JobStatus.EXPIRED.value,
+            JobStatus.SETTLED.value,
+        }:
+            raise ReceiptError("job is no longer uploadable", code="job_failed")
+        claim = await self.pull.claim_record(job_id)
+        if claim is None:
+            raise ConflictError("the pull claim has expired", code="pull_claim_expired")
+        if (
+            str(claim.get("node_id") or "") != node_id
+            or str(claim.get("claim_id") or "") != claim_id
+        ):
+            raise AuthorizationError(
+                "claim proof does not match this handoff", code="bad_claim_proof"
+            )
+        if not await self.pull.started(job_id):
+            # F1: an upload before the start-ack is indistinguishable from an
+            # upload for a handoff the node never received.
+            raise ConflictError(
+                "pull job has not been started", code="pull_not_started"
+            )
+        return job
 
     async def fail_pull_from_node(
         self, auth: AuthContext, job_id: str, envelope: SignedEnvelope

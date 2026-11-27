@@ -15,12 +15,22 @@ auth), then delegates to ``Coordinator``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, Response
+
+from tcdn_ai_sdk.protocol import (
+    FINAL_FRAME,
+    MAX_FRAME_BYTES,
+    ProtocolError,
+    decode_frames,
+    encode_frame,
+)
 
 from ..database import get_db_pool, get_redis
 from ..routes.admin import require_admin_jwt
@@ -30,6 +40,7 @@ from .config import AISettings, get_ai_settings
 from .errors import (
     AIError,
     AuthenticationError,
+    ConflictError,
     LimitExceeded,
     PayloadTooLarge,
     UnavailableError,
@@ -369,6 +380,139 @@ async def pull_start(
 ) -> dict:
     """Signed start-ack: only the node holding this claim can acknowledge it."""
     return await coordinator.ack_pull_started(auth, job_id, envelope)
+
+
+@pull_router.post("/jobs/{job_id}/pull-frames")
+async def upload_pull_frames(
+    job_id: str,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(authenticate)],
+    coordinator: Annotated[Coordinator, Depends(get_coordinator)],
+    x_tcdn_node_id: Annotated[str | None, Header(alias="X-TCDN-Node-Id")] = None,
+    x_tcdn_claim_id: Annotated[str | None, Header(alias="X-TCDN-Claim-Id")] = None,
+    x_tcdn_sent_at: Annotated[str | None, Header(alias="X-TCDN-Sent-At")] = None,
+    x_tcdn_signature: Annotated[str | None, Header(alias="X-TCDN-Signature")] = None,
+):
+    """Stream sealed worker frames into the job's Redis stream (F1).
+
+    The proof is the same signed claim document as the start-ack, carried in
+    headers because the body is the frame stream. Frames are parsed as they
+    arrive, capped per frame and in total, and appended one at a time so a
+    consumer can start before the upload ends. An upload no consumer reads is
+    aborted rather than left to fill Redis.
+    """
+    if not (x_tcdn_node_id and x_tcdn_claim_id and x_tcdn_sent_at and x_tcdn_signature):
+        raise AuthenticationError(
+            "the upload requires node, claim, sent_at and signature headers",
+            code="missing_pull_proof",
+        )
+    try:
+        sent_at = int(x_tcdn_sent_at)
+    except ValueError as exc:
+        raise ValidationError(
+            "sent_at is not an integer", code="bad_pull_proof"
+        ) from exc
+    await coordinator.authorize_pull_upload(
+        auth,
+        job_id,
+        node_id=x_tcdn_node_id,
+        claim_id=x_tcdn_claim_id,
+        sent_at=sent_at,
+        signature=x_tcdn_signature,
+    )
+    frames = coordinator.pull_frames
+    assert frames is not None  # authorize guaranteed it
+    settings = coordinator.settings
+    if await frames.exists(job_id) and (
+        await frames.length(job_id) < settings.pull_frame_stream_maxlen
+    ):
+        # A stream that exists but is already at its cap is backpressure below,
+        # not a replay: no successful upload can end at the cap and a failed one
+        # deletes its stream.
+        raise ConflictError(
+            "frames were already uploaded for this job", code="pull_upload_replayed"
+        )
+
+    started = time.monotonic()
+    buffer = b""
+    total = 0
+    appended = 0
+    saw_final = False
+
+    async def _check_backpressure() -> None:
+        if await frames.length(job_id) >= settings.pull_frame_stream_maxlen:
+            raise UnavailableError(
+                "the frame stream is full",
+                code="pull_backpressure",
+                details={"retry_after": 2},
+            )
+        age = await frames.consumer_age(job_id)
+        limit = settings.pull_frame_backpressure_seconds
+        if age is None:
+            if time.monotonic() - started > limit:
+                raise UnavailableError(
+                    "no consumer has read this frame stream",
+                    code="pull_backpressure",
+                    details={"retry_after": 2},
+                )
+        elif age > limit:
+            raise UnavailableError(
+                "the frame stream consumer has stalled",
+                code="pull_backpressure",
+                details={"retry_after": 2},
+            )
+
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > settings.pull_upload_max_bytes:
+                raise PayloadTooLarge(
+                    "the upload exceeds this deployment's decoded-output cap",
+                    code="pull_upload_too_large",
+                )
+            buffer += chunk
+            try:
+                decoded, buffer = decode_frames(buffer)
+            except ProtocolError as exc:
+                raise ValidationError(
+                    "malformed frame in the upload", code="bad_frame"
+                ) from exc
+            for frame in decoded:
+                if len(frame.body) > MAX_FRAME_BYTES:
+                    raise PayloadTooLarge(
+                        "a frame exceeds the protocol frame cap", code="bad_frame"
+                    )
+                if frame.kind == FINAL_FRAME:
+                    try:
+                        document = json.loads(frame.body.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError) as exc:
+                        raise ValidationError(
+                            "the final frame is not a receipt", code="bad_frame"
+                        ) from exc
+                    if not isinstance(document, dict) or not document.get("sig"):
+                        raise ValidationError(
+                            "the final frame is not a signed receipt",
+                            code="bad_frame",
+                        )
+                    saw_final = True
+                await _check_backpressure()
+                await frames.append(job_id, encode_frame(frame.kind, frame.body))
+                appended += 1
+        if buffer:
+            raise ValidationError(
+                "the upload ended inside a frame", code="truncated_frame"
+            )
+        if not saw_final:
+            raise ValidationError(
+                "the upload ended without a final receipt frame", code="missing_final"
+            )
+    except BaseException:
+        # A refused upload leaves no half-stream behind; a retry starts clean.
+        await frames.delete(job_id)
+        raise
+    return {"job_id": job_id, "frames": appended, "final": True}
 
 
 @pull_router.post("/jobs/{job_id}/pull-fail")
