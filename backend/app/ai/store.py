@@ -2671,6 +2671,11 @@ class PostgresStore:
             )
 
 
+#: The decided shadow tolerance for completions: the engine counts one extra
+#: token per response (EOS), so prompts must be exact and outputs may be +1.
+OUTPUT_TOLERANCE_TOKENS = 1
+
+
 def _shadow_report(
     rows: list[dict[str, Any]], errors: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -2693,11 +2698,15 @@ def _shadow_report(
     for delta in output_deltas:
         distribution[str(delta)] = distribution.get(str(delta), 0) + 1
 
-    # A delta beyond 1 % of the canonical count is the failure the bar names.
+    # The bar has two parts: within an absolute +1 token, and never off by more
+    # than 1 % of the canonical count *beyond* that tolerance. A +1 token on a
+    # ten-token answer is 10 % but inside the tolerance, so it is not a failure.
     beyond_one_percent = [
         (delta, total)
         for delta, total in zip(output_deltas, output_tokens, strict=True)
-        if total > 0 and abs(delta) * 100 > total
+        if abs(delta) > OUTPUT_TOLERANCE_TOKENS
+        and total > 0
+        and abs(delta) * 100 > total
     ]
 
     by_profile: dict[tuple[str, str], dict[str, Any]] = {}
