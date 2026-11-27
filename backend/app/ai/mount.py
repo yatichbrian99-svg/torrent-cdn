@@ -55,6 +55,20 @@ class AIMountDecision:
     detail: str = ""
 
 
+def _web_concurrency(source: Mapping[str, str]) -> int:
+    """The worker count gunicorn will actually start (Dockerfile default 1).
+
+    An unparsable value falls back to 1 rather than refusing boot: gunicorn
+    itself would refuse the same value, and guessing high here would take the
+    whole AI surface down for a typo in an unrelated variable.
+    """
+    raw = str(source.get("WEB_CONCURRENCY", "1")).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
 def _settings_named_in(message: str) -> tuple[str, ...]:
     seen: list[str] = []
     for name in _SETTING_PATTERN.findall(message):
@@ -173,6 +187,32 @@ def decide_ai_mount(
             log_level="error",
             detail=detail,
         )
+
+    # Park connections are per process. ``pull_park_pool_size`` workers-times
+    # over, plus the shared client's reserve, must fit the instance cap; the
+    # first traffic refused when it does not is tickets and nonces, so the
+    # deployment is refused at mount instead (C4/G2).
+    if settings.pull_transport_enabled:
+        workers = _web_concurrency(source)
+        problem = settings.pull_redis_budget_problem(workers)
+        if problem is not None:
+            detail = (
+                "TCDN-AI pull transport does not fit this deployment's Redis "
+                f"connection budget, so the API stays unmounted. {problem}"
+            )
+            logger.error("%s", detail)
+            return AIMountDecision(
+                enabled=False,
+                reason="config_refused",
+                settings=(
+                    "TCDN_AI_PULL_PARK_POOL_SIZE",
+                    "TCDN_AI_REDIS_RESERVED_SHARED",
+                    "TCDN_AI_REDIS_MAX_CONNECTIONS",
+                    "WEB_CONCURRENCY",
+                ),
+                log_level="error",
+                detail=detail,
+            )
 
     if settings.is_production and settings.in_process_stores_allowed:
         detail = (

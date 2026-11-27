@@ -74,7 +74,15 @@ your deployment, the corresponding guarantee does not exist.
    **frame upload and worker claim loop do not exist** — the channel currently ends
    at the claim. Redis connection budget: the free Render Key Value plan allows 50
    connections; parks use a dedicated pool of 40, and parking is refused above
-   that cap before a connection is taken.
+   that cap before a connection is taken. **The budget is per process.** The
+   Dockerfile starts `gunicorn --workers $WEB_CONCURRENCY`, and each worker builds
+   its own park pool, so the fleet's park usage is
+   `TCDN_AI_PULL_PARK_POOL_SIZE * WEB_CONCURRENCY` plus
+   `TCDN_AI_REDIS_RESERVED_SHARED` (default 10) for tickets, nonces and rate
+   limits. When that sum exceeds `TCDN_AI_REDIS_MAX_CONNECTIONS` (default 50) the
+   mount decision refuses the AI surface at boot with an ERROR naming all four
+   settings, rather than mounting a deployment whose shared client would be the
+   first thing starved.
 6. **Admin surface shares the backend listener.** It is protected by the existing
    admin JWT and cannot be reached with an AI key, but the prompt asked for a
    separate listener or strong separation. Network-level separation is a follow-up.

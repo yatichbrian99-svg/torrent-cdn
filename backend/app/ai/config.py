@@ -203,6 +203,15 @@ class AISettings(BaseSettings):
     pull_queue_ttl_seconds: int = Field(default=60, ge=5, le=300)
     pull_nonce_ttl_seconds: int = Field(default=120, ge=30, le=600)
     pull_clock_skew_seconds: int = Field(default=30, ge=0, le=300)
+    # ── Redis connection budget (C4/G2) ────────────────────────────────────
+    # The park pool is per process, and the Dockerfile starts one worker per
+    # WEB_CONCURRENCY. The mount decision multiplies the pool by that count and
+    # refuses a deployment whose parks, plus the connections the shared client
+    # needs, would exceed the instance's cap: the first casualty of exhaustion
+    # is ticket/nonce/rate-limit traffic, not parking. The Render Key Value
+    # free plan allows 50 connections (docs/tcdn-ai/LIMITATIONS.md).
+    redis_max_connections: int = Field(default=50, ge=1)
+    redis_reserved_shared: int = Field(default=10, ge=0)
     # Verified profile documents injected at deploy (JSON object or array). Each
     # is checked exactly like a fetched one; a bad entry is logged at ERROR and
     # never registered, so it can only make counting unavailable, never wrong.
@@ -442,6 +451,23 @@ class AISettings(BaseSettings):
             if not self.has_secret_source:
                 return False
         return True
+
+    def pull_redis_budget(self, web_concurrency: int) -> int:
+        """Park connections the whole fleet would hold with every worker full."""
+        return self.pull_park_pool_size * max(1, web_concurrency)
+
+    def pull_redis_budget_problem(self, web_concurrency: int) -> str | None:
+        """Why the fleet's park budget does not fit, or None when it does."""
+        used = self.pull_redis_budget(web_concurrency) + self.redis_reserved_shared
+        if used <= self.redis_max_connections:
+            return None
+        return (
+            "TCDN_AI_PULL_PARK_POOL_SIZE * WEB_CONCURRENCY + "
+            "TCDN_AI_REDIS_RESERVED_SHARED exceeds TCDN_AI_REDIS_MAX_CONNECTIONS "
+            f"({used} > {self.redis_max_connections}). Lower "
+            "TCDN_AI_PULL_PARK_POOL_SIZE or raise "
+            "TCDN_AI_REDIS_MAX_CONNECTIONS"
+        )
 
     def verification_sampling_secret(self) -> bytes:
         """Key material for the redundant-execution sample (never leaves the coordinator)."""
