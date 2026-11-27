@@ -2813,7 +2813,20 @@ def _shadow_report(
             by_profile.values(), key=lambda item: item["tokenizer_id"]
         ),
         "shadow_errors": len(errors),
+        # K6: the same counts, in the shape an operator reads — reason, count
+        # and share of all shadow errors, biggest first. ``shadow_error_codes``
+        # stays for the exact-map consumers (tests, dashboards).
         "shadow_error_codes": error_codes,
+        "shadow_error_by_reason": [
+            {
+                "reason": reason,
+                "count": count,
+                "share": round(count / len(errors), 4),
+            }
+            for reason, count in sorted(
+                error_codes.items(), key=lambda item: (-item[1], item[0])
+            )
+        ],
     }
 
 

@@ -412,3 +412,29 @@ def test_the_report_aggregates_deltas_and_errors():
     assert report["output"]["distribution"] == {"-5": 1, "1": 1}
     assert report["shadow_error_codes"] == {"tokenizer_timeout": 1}
     assert report["by_profile"][0]["prompt_exact"] == 1
+
+
+def test_the_report_breaks_shadow_errors_down_by_reason():
+    """K6: a count an operator can act on, not just a total."""
+    from app.ai.store import _shadow_report
+
+    errors = [
+        {"detail": {"code": "tokenizer_timeout"}},
+        {"detail": {"code": "tokenizer_timeout"}},
+        {"detail": {"code": "tokenizer_unavailable"}},
+        {"detail": {}},
+    ]
+    report = _shadow_report([], errors)
+
+    assert report["shadow_errors"] == 4
+    assert report["shadow_error_by_reason"] == [
+        {"reason": "tokenizer_timeout", "count": 2, "share": 0.5},
+        {"reason": "tokenizer_unavailable", "count": 1, "share": 0.25},
+        {"reason": "unknown", "count": 1, "share": 0.25},
+    ]
+    assert sum(item["share"] for item in report["shadow_error_by_reason"]) == 1.0
+
+    # No errors is an empty breakdown, not a missing key and not a zero row.
+    empty = _shadow_report([], [])
+    assert empty["shadow_errors"] == 0
+    assert empty["shadow_error_by_reason"] == []
