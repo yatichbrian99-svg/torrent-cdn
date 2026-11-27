@@ -138,6 +138,39 @@ async def build_status(
     }
 
 
+async def admin_worker_health(
+    coordinator: Coordinator, *, now: int | None = None
+) -> dict[str, Any]:
+    """Push/pull health counts for the admin surface (C2/P4).
+
+    Deliberately not part of ``build_status``: the public status page keeps its
+    existing keys, and transport is fleet-shape detail. Health is the same
+    server-derived rule placement uses — heartbeat age within the timeout and
+    not suspended — grouped by the transport stored on the node.
+    """
+    now_ts = int(now if now is not None else time.time())
+    nodes = await coordinator.store.list_nodes()
+    counts: dict[str, dict[str, int]] = {
+        "push": {"registered": 0, "healthy": 0},
+        "pull": {"registered": 0, "healthy": 0},
+        "unknown": {"registered": 0, "healthy": 0},
+    }
+    for node in nodes:
+        transport = node.transport if node.transport in {"push", "pull"} else "unknown"
+        bucket = counts[transport]
+        bucket["registered"] += 1
+        if node.last_heartbeat is None:
+            continue
+        age = max(0, now_ts - int(node.last_heartbeat))
+        if age <= HEARTBEAT_TIMEOUT_SECONDS and not node.suspended:
+            bucket["healthy"] += 1
+    return {
+        "transports": counts,
+        "health_source": "heartbeat_age",
+        "heartbeat_timeout_seconds": HEARTBEAT_TIMEOUT_SECONDS,
+    }
+
+
 def admin_posture(coordinator: Coordinator) -> dict[str, Any]:
     """Where ephemeral state actually lives, and Redis failure counts (V-12).
 
@@ -153,4 +186,10 @@ def admin_posture(coordinator: Coordinator) -> dict[str, Any]:
     }
 
 
-__all__ = ["admin_posture", "build_commit", "build_status", "worker_summary"]
+__all__ = [
+    "admin_posture",
+    "admin_worker_health",
+    "build_commit",
+    "build_status",
+    "worker_summary",
+]

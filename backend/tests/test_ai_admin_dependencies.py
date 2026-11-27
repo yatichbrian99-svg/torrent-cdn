@@ -62,6 +62,8 @@ ADMIN_CALLS: list[tuple[str, str, dict | None]] = [
     ("GET", "/api/ai/v1/admin/stores", None),
     # Canonical-count shadow aggregates (B2): read-only, admin-only.
     ("GET", "/api/ai/v1/admin/tokenizer-shadow", None),
+    # Push/pull worker health (C2/P4): admin-only, public status keeps its keys.
+    ("GET", "/api/ai/v1/admin/workers", None),
     (
         "POST",
         "/api/ai/v1/admin/kill-switch",

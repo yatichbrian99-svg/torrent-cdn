@@ -50,7 +50,7 @@ from .models import (
 )
 from .ratelimit import TokenBucketLimiter
 from .service import AuthContext, Coordinator
-from .status import admin_posture, build_status
+from .status import admin_posture, admin_worker_health, build_status
 from .store import PostgresStore
 
 logger = logging.getLogger(__name__)
@@ -443,6 +443,16 @@ async def read_store_posture(
     """
     del admin_uid  # authentication is the point of this dependency
     return admin_posture(coordinator)
+
+
+@admin_router.get("/workers")
+async def worker_health(
+    admin_uid: Annotated[object, Depends(require_admin_jwt)],
+    coordinator: Annotated[Coordinator, Depends(get_coordinator)],
+) -> dict:
+    """Push/pull health counts. Admin-only: the public status keeps its keys."""
+    del admin_uid  # authentication is the point of this dependency
+    return await admin_worker_health(coordinator)
 
 
 @admin_router.get("/tokenizer-shadow")

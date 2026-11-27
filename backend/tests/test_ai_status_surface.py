@@ -55,12 +55,28 @@ class TestPublicStatus:
 
         assert response.status_code == 200, response.text
         payload = response.json()
-        # What it exposed before V-12 stays.
+        # What it exposed before V-12 stays, and C2/P4 adds nothing here.
         for key in ("service", "database", "redis", "workers", "server_time"):
             assert key in payload
+        assert set(payload["workers"]) == {
+            "registered",
+            "healthy",
+            "heartbeat_timeout_seconds",
+            "newest_heartbeat_age_seconds",
+            "oldest_heartbeat_age_seconds",
+            "models_served",
+        }
         # What V-12 added to the public surface is gone.
         assert "ephemeral_state" not in payload
         assert "redis_failures" not in payload
+
+    async def test_transport_counts_are_not_on_the_public_surface(
+        self, ai_env, probes_monkeypatched
+    ):
+        async with _client(ai_env.coordinator) as client:
+            response = await client.get("/api/ai/v1/status")
+        assert "pull" not in json.dumps(response.json())
+
 
 
 class TestAdminPosture:
@@ -90,6 +106,38 @@ class TestAdminPosture:
         assert "tcdn_ai_" not in text
         assert "tcdn-ai:" not in text
         assert "." not in text  # no hostnames/IPs, not even in a detail string
+
+    async def test_the_admin_worker_route_counts_push_and_pull(
+        self, ai_env, ai_worker_factory
+    ):
+        from app.ai.clock import now_unix
+        from app.ai.store import NodeRecord
+        from app.routes.admin import require_admin_jwt
+
+        await ai_worker_factory()  # a healthy push node
+        ai_env.store.nodes["node_pull"] = NodeRecord(
+            node_id="node_pull",
+            owner_id=None,
+            identity_public_key="pub",
+            identity_key_id="key",
+            session_public_key="session",
+            transport="pull",
+            last_heartbeat=int(now_unix()),
+        )
+
+        app.dependency_overrides[require_admin_jwt] = lambda: uuid4()
+        try:
+            async with _client(ai_env.coordinator) as client:
+                response = await client.get("/api/ai/v1/admin/workers")
+        finally:
+            app.dependency_overrides.pop(require_admin_jwt, None)
+
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["transports"]["push"] == {"registered": 1, "healthy": 1}
+        assert payload["transports"]["pull"] == {"registered": 1, "healthy": 1}
+        assert payload["transports"]["unknown"] == {"registered": 0, "healthy": 0}
+        assert payload["health_source"] == "heartbeat_age"
 
     async def test_the_admin_route_refuses_without_an_admin_session(self, ai_env):
         async with _client(ai_env.coordinator) as client:
