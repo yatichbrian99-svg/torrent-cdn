@@ -143,6 +143,57 @@ can bill up to the tolerance above it, and an engine whose own tokenisation
 differs from the estimate is flagged as an under-claim rather than corrected.
 The fix is a real tokenizer at the gateway, which is the same work as row 2.8.
 
+## Canonical token counting is shadow-only (Phase B2)
+
+1. **It is measured, never billed.** `tokenizer_count` computes the pinned
+   reference tokenizer's count of the chat-rendered, profile-normalized text and
+   writes it to `ai_jobs.shadow_prompt_tokens` / `shadow_output_tokens`, with
+   the delta against the number the hold and settlement used. No price, hold,
+   ledger entry or review decision reads those columns. Enforcement is a later
+   phase, decided from the aggregate.
+2. **The bar has not been met.** The agreed bar is ≥2000 requests, outputs up to
+   `max_tokens` 4096 included, multi-turn, system prompts, non-English,
+   whitespace-heavy and code; ≥99 % of requests within an absolute +1 token, and
+   none off by more than 1 % of tokens beyond that tolerance. The local run is
+   **76 measured requests** against `qwen2.5:0.5b` (16 corpus cases, repeated
+   five times, the 4096-token case once): prompt counts exact 76/76, output
+   delta 0 (6) or −1 (70), none past the tolerance, all six coverage categories
+   present. That is a smoke test, not a go/no-go: 76 < 2000, and
+   `scripts/tokenizer_shadow_corpus.py` prints
+   `INSUFFICIENT SAMPLE — do not read this as go/no-go`.
+3. **One model family.** The only chat-template renderer is Qwen2.5 ChatML
+   (`qwen2.5-chatml`), checked byte-for-byte against golden vectors generated
+   from the pinned `chat_template` string. Any other family needs its own
+   renderer and its own goldens; the profile's `chat_template_id` makes that
+   explicit rather than silent.
+4. **The engine counts one extra output token.** Observed in the spike and in
+   the corpus run: the engine's `eval_count` is one higher than the canonical
+   count of the delivered text (EOS). The tolerance is therefore +1 on outputs
+   and **0** on prompts; a profile with a different behaviour needs a different
+   tolerance, and that is a decision, not a default.
+5. **Python/platform constraint.** The canonical tokenizer is the pinned
+   `tokenizers==0.23.3` wheel (Apache-2.0, abi3, `manylinux_2_17_x86_64`). The
+   deploy image is `python:3.11.9-slim` on amd64 and is covered; a deployment on
+   a different platform or a Python that cannot use that wheel is covered only
+   if the index has a matching wheel. With the flag on and the import
+   unavailable, `decide_ai_mount` refuses to mount AI with an ERROR — it never
+   serves an uncounted billing path.
+6. **A tokenizer artifact must be present.** Counting loads
+   `<TCDN_AI_TOKENIZER_ARTIFACT_DIR>/<sha256>.json` and verifies the digest on
+   load. The real Qwen `tokenizer.json` is ~7 MB and is **not** committed; with
+   no artifact directory (or a missing/mismatched file) the request proceeds and
+   records `tokenizer_unavailable` / `tokenizer_profile_mismatch` as a shadow
+   error.
+7. **The one refusal is an input guard.** A prompt whose canonical count exceeds
+   the profile's `max_context` is refused with `prompt_too_long` **before** any
+   hold is placed. That is the DoS bound, not a billing change; every other
+   counting failure is recorded and the request continues on the existing path.
+8. **Counting is bounded, and the bound can be hit.** An exact count is
+   CPU-unbounded on adversarial input, so counts run under a bounded semaphore
+   (`TCDN_AI_TOKENIZER_CONCURRENCY`, default 4) and a wall-clock deadline
+   (`TCDN_AI_TOKENIZER_DEADLINE_SECONDS`, default 5). A count past the deadline
+   is `tokenizer_timeout` — recorded, never a wrong number and never a 500.
+
 ## Result verification is probabilistic — read this before trusting a result
 
 Verification of inferenced output is **probabilistic, not a proof**. What the

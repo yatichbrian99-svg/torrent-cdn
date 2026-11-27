@@ -1,7 +1,8 @@
 # TCDN-AI — STATE (single source of truth)
 
-Last updated: **2026-11-27** (V-12 hardening: flag-scoped production rule, tested
-mount decision, admin-only store posture, fail-closed runtime Redis loss)
+Last updated: **2026-11-27** (Phase B2 shadow tokenizer counting: verified
+profiles, exact bounded counter, additive `ai_jobs` shadow columns, admin
+aggregate; no billing change. Also this date: V-12 hardening)
 
 Previous: **2026-11-26** (audit refresh: AI code confirmed on `main`, V-12
 store posture, deprecated `TCDN_AI_ENABLED` removed)
@@ -32,6 +33,32 @@ still absent)` (7.1), `**VERIFIED (limit found)**` (10.2).
 The parser had dropped **2.4b**, the only P1 row with a non-numeric id. No row
 status changes: the same file parsed correctly gives 56, and the old figure is
 withdrawn.
+
+**Launch-relevant qualifiers (2026-11-27).** Two of those seven rows are
+launch-relevant rather than hygiene, and are flagged here so a launch review
+cannot miss them: **5.5** `**VERIFIED (one HIGH accepted on evidence)**` — an
+accepted HIGH plus no ZAP run against a live stack; and **7.1** `**VERIFIED**
+(real swarm still absent)` — the origin fallback is shipped and tested, a real
+peer-to-peer swarm is not. **No status changes:** the cells are quoted exactly as
+`PUSH_CHECKLIST.md` has them.
+
+**Phase B2 — canonical token counting is shadow-only (2026-11-27, branch
+`fix/tcdn-ai-phase-a`, unpushed).** The gateway now counts the chat-rendered,
+profile-normalized prompt and the delivered text with the pinned
+`tokenizers==0.23.3` reference tokenizer, stores both on `ai_jobs`
+(`tokenizer_id`, `profile_hash`, `shadow_prompt_tokens`, `shadow_output_tokens`
+and their deltas), and reports the distribution on the admin-only
+`GET /api/ai/v1/admin/tokenizer-shadow`. **It changes no money:** a settlement
+test runs the same overclaiming job with and without shadow rows and asserts
+identical status, hold, billed tokens, split, ledger entries and review flag. A
+profile is a manifest artifact: fetched through the existing SSRF-safe path at
+registration, verified against the manifest hash, refused with
+`tokenizer_profile_mismatch`; a model without one is refused with
+`unknown_tokenizer_profile` unless `TCDN_AI_GATEWAY_UNKNOWN_TOKENIZER=experimental`.
+The go/no-go bar is ≥2000 requests, prompts exact, outputs within +1 token, none
+beyond 1 % past that tolerance; the local 76-request corpus (prompt 76/76 exact,
+output delta 0 or −1) is **not** a go/no-go, and the runner says so. Enforcement
+remains a later phase. `ENABLE_TCDN_AI` is still unset in `render.yaml`.
 
 **Measured 2026-10-30, the security scanners** (CI run **41013374030**, all three
 jobs green on `3b3c588`): the blocking Trivy gate reports **0** fixed CRITICAL/HIGH

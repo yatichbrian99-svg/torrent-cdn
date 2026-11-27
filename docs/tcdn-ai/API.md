@@ -243,6 +243,26 @@ Stable codes: `unauthenticated`, `forbidden`, `not_found`, `invalid_request`,
 `attestation_verifier_unavailable`, `simulated_verdict_rejected`,
 `worker_not_attested`, `unsupported_currency`, `burn_disabled`.
 
+Canonical token counting (Phase B2) adds these. They describe counting, not
+billing: in this phase a counting failure is recorded and the request proceeds
+(see `LIMITATIONS.md` §"Canonical token counting is shadow-only").
+
+| code | status | meaning |
+|---|---|---|
+| `tokenizer_profile_mismatch` | 422 | the tokenizer artifact or profile document does not match the model's signed manifest |
+| `unknown_tokenizer_profile` | 422 | no verified profile for this model, under `TCDN_AI_GATEWAY_UNKNOWN_TOKENIZER=refuse` |
+| `tokenizer_unavailable` | 503 | the pinned tokenizer cannot be imported, or its artifact is missing |
+| `tokenizer_timeout` | 503 | the count exceeded `TCDN_AI_TOKENIZER_DEADLINE_SECONDS` |
+| `prompt_too_long` | 422 | the rendered prompt exceeds the profile's `max_context`; refused before any hold |
+| `invalid_text_encoding` | 400 | the text contains an unpaired surrogate |
+| `unsupported_message_part` | 400 | tools, tool roles, named messages or non-text content parts |
+| `invalid_role_order` | 400 | assistant first, system not first, empty conversation |
+| `unknown_chat_template` | 400 | the profile names a renderer this build does not have |
+
+The admin-only `GET /api/ai/v1/admin/tokenizer-shadow` reports the aggregate
+(counts, delta distribution, `shadow_error` codes) together with the go/no-go
+bar the decision will be made against.
+
 **Transient store outages are retryable.** `503 ticket_store_unavailable` (the
 ticket replay store could not be reached, so single use cannot be proven) and
 `503 rate_limit_unavailable` (the shared limiter could not be reached, so the
