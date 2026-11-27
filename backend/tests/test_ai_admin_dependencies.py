@@ -60,6 +60,8 @@ ADMIN_CALLS: list[tuple[str, str, dict | None]] = [
     ("GET", "/api/ai/v1/admin/kill-switch", None),
     # Ephemeral-store posture (C4): admin-only, authenticated like the rest.
     ("GET", "/api/ai/v1/admin/stores", None),
+    # Canonical-count shadow aggregates (B2): read-only, admin-only.
+    ("GET", "/api/ai/v1/admin/tokenizer-shadow", None),
     (
         "POST",
         "/api/ai/v1/admin/kill-switch",
