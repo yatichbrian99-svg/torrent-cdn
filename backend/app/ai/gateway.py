@@ -463,6 +463,10 @@ class Gateway:
                 confidential=False,
                 prompt_tokens_estimate=prompt_estimate,
             ),
+            # The gateway can dispatch a pull job through the parked-request
+            # path (C3); a direct/SDK placement cannot, so the scheduler must
+            # know which one this is.
+            via_gateway=True,
         )
 
         # Everything between placement and the first byte sent to the worker can

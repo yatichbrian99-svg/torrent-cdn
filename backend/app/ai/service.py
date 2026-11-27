@@ -547,6 +547,7 @@ class Coordinator:
         request: PlacementRequest,
         *,
         idempotency_key: str | None = None,
+        via_gateway: bool = False,
     ) -> TicketResponse:
         """Place a job, replaying the original ticket for a repeated key.
 
@@ -556,7 +557,7 @@ class Coordinator:
         every caller (SDK, gateway, HTTP) gets the same guarantee.
         """
         if idempotency_key is None:
-            return await self._place(auth, request)
+            return await self._place(auth, request, via_gateway=via_gateway)
         if not 1 <= len(idempotency_key) <= 128:
             raise ValidationError(
                 "Idempotency-Key must be 1-128 characters",
@@ -583,7 +584,7 @@ class Coordinator:
                 )
             return TicketResponse.model_validate(existing["response"])
         try:
-            response = await self._place(auth, request)
+            response = await self._place(auth, request, via_gateway=via_gateway)
         except BaseException:
             # A failed attempt must not burn the key: the client's retry is a new
             # attempt at the same request, not a replay of a response.
@@ -600,7 +601,11 @@ class Coordinator:
         return response
 
     async def _place(
-        self, auth: AuthContext, request: PlacementRequest
+        self,
+        auth: AuthContext,
+        request: PlacementRequest,
+        *,
+        via_gateway: bool = False,
     ) -> TicketResponse:
         self.require_scope(auth, "inference")
         # Concurrency cap (row 2.6): a key may hold at most
@@ -683,6 +688,7 @@ class Coordinator:
                 self.settings.allow_simulated_attestation
                 and not self.settings.is_production
             ),
+            via_gateway=via_gateway,
         )
         selection = select_worker(candidates, requirements, now=now)
         worker = selection.worker
@@ -1307,6 +1313,8 @@ class Coordinator:
             confidentiality=Confidentiality(node.confidentiality),
             attestation_expires_at=node.attestation_expires_at,
             attestation_verdict=node.attestation_verdict,
+            endpoint=node.endpoint,
+            transport=node.transport,
         )
 
     # ── node registry ──────────────────────────────────────────────────────

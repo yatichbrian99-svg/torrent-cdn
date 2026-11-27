@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import random
 import socket
 import time
 
@@ -74,6 +75,8 @@ def _candidate(**overrides) -> WorkerCandidate:
         "latency_ms_p95": 100,
         "healthy": True,
         "confidentiality": Confidentiality.NONE,
+        # Push nodes need a dialable endpoint (C2/P3 hard filter).
+        "endpoint": "http://127.0.0.1:9",
     }
     base.update(overrides)
     return WorkerCandidate(**base)
@@ -100,6 +103,107 @@ class TestScheduler:
                           Requirements(model="llama-3.1-8b-instruct", max_price_micro=1), now=1_000)
         with pytest.raises(NoEligibleWorker):
             select_worker([_candidate(suspended=True)], Requirements(model="llama-3.1-8b-instruct"), now=1_000)
+
+    def test_transport_hard_filters(self):
+        """C2/P3: pull needs the gateway and a parked request; push needs an endpoint."""
+        # A pull node is never selected for an SDK/direct placement, even if
+        # everything else about it is ideal.
+        with pytest.raises(NoEligibleWorker) as direct:
+            select_worker(
+                [_candidate(transport="pull", parked=True)],
+                Requirements(model="llama-3.1-8b-instruct"),
+                now=1_000,
+            )
+        assert direct.value.details["rejected"] == {"pull_requires_gateway": 1}
+
+        # With the gateway, a pull node still needs a live parked request. No
+        # node is parked until C3, so pull nodes are never selected today.
+        with pytest.raises(NoEligibleWorker) as unparked:
+            select_worker(
+                [_candidate(transport="pull", parked=False)],
+                Requirements(model="llama-3.1-8b-instruct", via_gateway=True),
+                now=1_000,
+            )
+        assert unparked.value.details["rejected"] == {"pull_not_parked": 1}
+
+        # A push node with no endpoint would only fail after a hold existed.
+        with pytest.raises(NoEligibleWorker) as endpoint:
+            select_worker(
+                [_candidate(endpoint="")],
+                Requirements(model="llama-3.1-8b-instruct", via_gateway=True),
+                now=1_000,
+            )
+        assert endpoint.value.details["rejected"] == {"no_endpoint": 1}
+
+    def test_a_parked_pull_node_is_selectable_through_the_gateway(self):
+        """The filter is a gate, not a permanent ban on pull nodes."""
+        selection = select_worker(
+            [_candidate(transport="pull", parked=True)],
+            Requirements(model="llama-3.1-8b-instruct", via_gateway=True),
+            now=1_000,
+            rng=random.Random(0),
+        )
+        assert selection.worker.node_id == "node_a"
+
+    def test_push_nodes_score_and_select_exactly_as_before(self):
+        """C2/P3 changes no push placement: same winners, scores and counts.
+
+        The expected values were recorded from the scheduler before the
+        transport filter existed; the filter only rejects, and push candidates
+        pass it, so every number here is unchanged.
+        """
+        scenarios = [
+            (
+                [_candidate()],
+                Requirements(model="llama-3.1-8b-instruct"),
+                ("node_a", 0.8769442185152505, 1, {}),
+            ),
+            (
+                [
+                    _candidate(
+                        node_id="a",
+                        reputation=90,
+                        price_micro_per_mtok=2_000_000,
+                        latency_ms_p95=50,
+                        load=0.2,
+                    ),
+                    _candidate(
+                        node_id="b",
+                        reputation=70,
+                        price_micro_per_mtok=500_000,
+                        latency_ms_p95=300,
+                        load=0.5,
+                    ),
+                    _candidate(
+                        node_id="c",
+                        reputation=90,
+                        price_micro_per_mtok=2_000_000,
+                        latency_ms_p95=50,
+                        load=0.2,
+                    ),
+                ],
+                Requirements(model="llama-3.1-8b-instruct"),
+                ("a", 0.9216942185152505, 3, {}),
+            ),
+            (
+                [
+                    _candidate(node_id="a", region="eu-west"),
+                    _candidate(node_id="b", region="us"),
+                ],
+                Requirements(model="llama-3.1-8b-instruct", region="eu-west"),
+                ("a", 1.0269442185152504, 2, {"region_mismatch": 1}),
+            ),
+        ]
+        for candidates, requirements, expected in scenarios:
+            selection = select_worker(
+                candidates, requirements, now=1_000, rng=random.Random(0)
+            )
+            assert (
+                selection.worker.node_id,
+                selection.score,
+                selection.considered,
+                selection.rejected,
+            ) == expected
 
     def test_confidential_never_downgrades(self):
         with pytest.raises(NoEligibleWorker) as excinfo:

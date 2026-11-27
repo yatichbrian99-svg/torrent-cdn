@@ -34,6 +34,16 @@ class WorkerCandidate:
     confidentiality: Confidentiality = Confidentiality.NONE
     attestation_expires_at: int | None = None
     attestation_verdict: str | None = None
+    #: The worker's published HTTPS endpoint; empty means a push node the
+    #: coordinator cannot dial, which is a hard rejection rather than a job that
+    #: fails after the hold exists.
+    endpoint: str = ""
+    #: `push` (coordinator dials ``endpoint``) or `pull` (the node parks a
+    #: request; C3). C2 records it and filters on it, but no node is parked yet.
+    transport: str = "push"
+    #: True only while a pull node has a live parked request. Never true until
+    #: C3, which is why pull nodes are rejected as `pull_not_parked` today.
+    parked: bool = False
 
     @property
     def attested(self) -> bool:
@@ -57,6 +67,10 @@ class Requirements:
     #: simulated attestation itself is off there), so a simulated verdict can
     #: never route a real confidential job.
     allow_simulated_attestation: bool = False
+    #: True for the gateway's own placement, which can dispatch a pull job
+    #: through the parked-request path. False for SDK/direct placements: the
+    #: client dials the worker itself, which cannot work for a pull node.
+    via_gateway: bool = False
 
 
 @dataclass
@@ -74,6 +88,20 @@ def _reject_reason(node: WorkerCandidate, req: Requirements, now: int) -> str | 
         return "unhealthy"
     if node.node_type is NodeType.SEEDER:
         return "not_a_compute_node"
+    # Transport is a hard filter, before scoring. A pull node only makes sense
+    # for a placement the coordinator itself dispatches (the gateway), and only
+    # while it is parked; a push node must have an endpoint to dial. Rejecting
+    # these here means the gateway's `no_worker_endpoint` is a defence in depth
+    # rather than the first place a missing endpoint is noticed.
+    if node.transport == "pull":
+        if not req.via_gateway:
+            return "pull_requires_gateway"
+        if not node.parked:
+            return "pull_not_parked"
+    elif node.transport != "push":
+        return "unknown_transport"
+    elif not node.endpoint:
+        return "no_endpoint"
     if req.model not in node.models:
         return "model_not_loaded"
     if req.vram_gb is not None and node.vram_gb < req.vram_gb:
