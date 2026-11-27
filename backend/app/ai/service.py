@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import uuid
 from collections import deque
 from dataclasses import dataclass, replace
@@ -64,6 +65,7 @@ from .models import (
     NodeType,
     PlacementRequest,
     PullRequestPayload,
+    PullStartPayload,
     ReceiptPayload,
     SettlementResponse,
     SignedEnvelope,
@@ -105,6 +107,7 @@ HEARTBEAT_DOMAIN = "tcdn-ai/heartbeat/v1"
 HEARTBEAT_TIMEOUT_SECONDS = 120
 ATTESTATION_EVIDENCE_DOMAIN = "tcdn-ai/attestation-evidence/v1"
 PULL_DOMAIN = "tcdn-ai/pull/v1"
+PULL_START_DOMAIN = "tcdn-ai/pull-start/v1"
 
 JOB_TTL_SECONDS = 900
 
@@ -1533,8 +1536,11 @@ class Coordinator:
             return False
         if not await self.store.mark_dispatched(job_id, int(self.clock())):
             return False
+        # The proof the worker presents in its start-ack and frame upload. It is
+        # random per handoff, so a stale id from an earlier job is useless.
+        claim_id = secrets.token_hex(16)
         try:
-            pushed = await self.pull.push(park, job_id, sealed)
+            pushed = await self.pull.push(park, job_id, sealed, claim_id)
         except Exception:
             await self.fail_pull_job(job_id, "pull_handoff_failed")
             raise
@@ -1548,11 +1554,117 @@ class Coordinator:
         task.add_done_callback(self._pull_watch_tasks.discard)
         return True
 
-    async def mark_pull_started(self, job_id: str) -> None:
-        """The parked worker popped the job; record start and latency."""
+    async def mark_pull_started(self, job_id: str, claim_id: str) -> bool:
+        """Record start for a handoff the caller proved it owns (G3)."""
         if self.pull is None:
-            return
-        await self.pull.mark_started(job_id)
+            return False
+        return await self.pull.mark_started(job_id, claim_id=claim_id) is not None
+
+    async def _verified_pull_claim(
+        self, auth: AuthContext, envelope: SignedEnvelope, job_id: str
+    ) -> tuple[PullStartPayload, Any]:
+        """Verify worker key, node signature over the claim, and the claim id.
+
+        Order: scope, payload shape, node/owner, signature, then the claim
+        record. A leaked API key alone never reaches the claim; a signature from
+        another node is refused on the key id; only the node that received this
+        exact handoff can present its random ``claim_id``.
+        """
+        self.require_scope(auth, "worker")
+        payload = parse_signed_payload(PullStartPayload, envelope)
+        if payload.job_id != job_id:
+            raise ValidationError(
+                "pull proof does not match the path job", code="job_mismatch"
+            )
+        node = await self.store.get_node(payload.node_id)
+        if node is None:
+            raise NotFoundError("unknown node")
+        if not node.owner_id or node.owner_id != auth.account_id:
+            raise AuthorizationError("node belongs to a different account")
+        self._verify_self_signed(envelope, PULL_START_DOMAIN, node.identity_public_key)
+        if self.pull is None:
+            raise UnavailableError(
+                "pull transport is not configured on this coordinator",
+                code="pull_store_unavailable",
+                details={"retry_after": 2},
+            )
+        job = await self.store.get_job(job_id)
+        if job is None:
+            raise NotFoundError("unknown job")
+        if job.node_id != payload.node_id:
+            raise AuthorizationError(
+                "this job was not assigned to that node", code="claim_node_mismatch"
+            )
+        claim = await self.pull.claim_record(job_id)
+        if claim is None:
+            # An early failure forgets the claim, so a proof presented after it
+            # must read as "this job is over", not "try again with a new id".
+            if job.status in {
+                JobStatus.FAILED.value,
+                JobStatus.EXPIRED.value,
+                JobStatus.SETTLED.value,
+            }:
+                raise ReceiptError("job is no longer startable", code="job_failed")
+            raise ConflictError("the pull claim has expired", code="pull_claim_expired")
+        if (
+            str(claim.get("node_id") or "") != payload.node_id
+            or str(claim.get("claim_id") or "") != payload.claim_id
+        ):
+            raise AuthorizationError(
+                "claim proof does not match this handoff", code="bad_claim_proof"
+            )
+        return payload, job
+
+    async def ack_pull_started(
+        self, auth: AuthContext, job_id: str, envelope: SignedEnvelope
+    ) -> dict[str, Any]:
+        """The worker has the job and is about to execute it (G3).
+
+        Idempotent for the same proof (a retried ack is a no-op), refused for a
+        terminal job: an ack after an early failure cannot resurrect it.
+        """
+        payload, job = await self._verified_pull_claim(auth, envelope, job_id)
+        if job.status in {
+            JobStatus.FAILED.value,
+            JobStatus.EXPIRED.value,
+            JobStatus.SETTLED.value,
+        }:
+            raise ReceiptError("job is no longer startable", code="job_failed")
+        already_started = await self.pull.started(job_id)
+        accepted = await self.mark_pull_started(job_id, payload.claim_id)
+        if not accepted:
+            raise ConflictError(
+                "the pull claim changed before the start could be recorded",
+                code="pull_claim_expired",
+            )
+        return {
+            "job_id": job_id,
+            "acknowledged_at": int(self.clock()),
+            "claim_id": payload.claim_id,
+            "already_started": already_started,
+        }
+
+    async def fail_pull_from_node(
+        self, auth: AuthContext, job_id: str, envelope: SignedEnvelope
+    ) -> dict[str, Any]:
+        """The node that owns the claim reports it cannot run the job.
+
+        Same proof as the start-ack, so one operator cannot fail another's job.
+        """
+        _payload, job = await self._verified_pull_claim(auth, envelope, job_id)
+        if job.status in {
+            JobStatus.FAILED.value,
+            JobStatus.EXPIRED.value,
+            JobStatus.SETTLED.value,
+        }:
+            raise ReceiptError("job is no longer fail-able", code="job_failed")
+        failed = await self.fail_pull_job(job_id, "pull_worker_failed")
+        if not failed:
+            raise ConflictError(
+                "the job could not be failed from its current state",
+                code="job_not_failable",
+            )
+        return {"job_id": job_id, "failed": True}
 
     async def _watch_pull_start(self, job_id: str) -> None:
         await asyncio.sleep(self.settings.pull_start_timeout_seconds)

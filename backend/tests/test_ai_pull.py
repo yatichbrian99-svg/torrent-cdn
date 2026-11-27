@@ -403,7 +403,11 @@ def test_pull_routes_are_mounted_only_when_the_flag_is_on(ai_env):
     on_settings = ai_env.settings.model_copy(update={"pull_transport_enabled": True})
     on = FastAPI()
     assert ai_routes.include_pull_routes(on, on_settings) is True
-    assert pull_path in on.openapi()["paths"]
+    paths = on.openapi()["paths"]
+    assert pull_path in paths
+    # G3: the proof routes are part of the pull surface, not the main API.
+    assert "/api/ai/v1/jobs/{job_id}/pull-start" in paths
+    assert "/api/ai/v1/jobs/{job_id}/pull-fail" in paths
 
 
 def test_mount_refuses_pull_without_shared_redis():

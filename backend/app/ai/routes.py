@@ -348,8 +348,39 @@ async def park_node(
         pull.release_park()
     if item is None:
         return Response(status_code=204)
-    await coordinator.mark_pull_started(item["job_id"])
-    return JSONResponse({"job_id": item["job_id"], "sealed": item.get("sealed")})
+    # The worker must acknowledge the handoff with its own signature (G3); the
+    # park response only carries the random claim id it will sign.
+    return JSONResponse(
+        {
+            "job_id": item["job_id"],
+            "claim_id": item.get("claim_id"),
+            "sealed": item.get("sealed"),
+        }
+    )
+
+
+@pull_router.post("/jobs/{job_id}/pull-start")
+async def pull_start(
+    job_id: str,
+    envelope: SignedEnvelope,
+    auth: Annotated[AuthContext, Depends(authenticate)],
+    coordinator: Annotated[Coordinator, Depends(get_coordinator)],
+    _limit: Annotated[None, Depends(enforce_body_size)],
+) -> dict:
+    """Signed start-ack: only the node holding this claim can acknowledge it."""
+    return await coordinator.ack_pull_started(auth, job_id, envelope)
+
+
+@pull_router.post("/jobs/{job_id}/pull-fail")
+async def pull_fail(
+    job_id: str,
+    envelope: SignedEnvelope,
+    auth: Annotated[AuthContext, Depends(authenticate)],
+    coordinator: Annotated[Coordinator, Depends(get_coordinator)],
+    _limit: Annotated[None, Depends(enforce_body_size)],
+) -> dict:
+    """Signed early failure: only the claimed node can release its own hold."""
+    return await coordinator.fail_pull_from_node(auth, job_id, envelope)
 
 
 def include_pull_routes(app, settings: AISettings) -> bool:

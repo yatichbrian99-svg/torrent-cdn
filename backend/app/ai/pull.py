@@ -492,7 +492,11 @@ class PullStore:
         )
 
     async def push(
-        self, park: dict[str, Any], job_id: str, sealed: dict[str, Any]
+        self,
+        park: dict[str, Any],
+        job_id: str,
+        sealed: dict[str, Any],
+        claim_id: str | None = None,
     ) -> bool:
         """Enqueue on the queue of the park the claim read, if it still exists.
 
@@ -500,6 +504,7 @@ class PullStore:
         gone or replaced). The caller fails the job early: enqueueing into a
         queue nobody will read would strand the hold until the sweep.
         """
+        claim_id = claim_id or secrets.token_hex(16)
         node_id = str(park["node_id"])
         park_id = str(park["park_id"])
         park_key = PARK_KEY.format(node_id=node_id)
@@ -507,6 +512,7 @@ class PullStore:
         enqueued_at = self._clock()
         payload = {
             "job_id": job_id,
+            "claim_id": claim_id,
             "enqueued_at": enqueued_at,
             "sealed": sealed,
         }
@@ -524,7 +530,13 @@ class PullStore:
                 return False
             await self.redis.set(
                 CLAIM_KEY.format(job_id=job_id),
-                json.dumps({"enqueued_at": enqueued_at, "node_id": node_id}),
+                json.dumps(
+                    {
+                        "enqueued_at": enqueued_at,
+                        "node_id": node_id,
+                        "claim_id": claim_id,
+                    }
+                ),
                 ex=self.settings.pull_queue_ttl_seconds,
             )
         except (AttributeError, NotImplementedError, TypeError):
@@ -534,7 +546,13 @@ class PullStore:
             await self.redis.expire(queue_key, self.settings.pull_queue_ttl_seconds)
             await self.redis.set(
                 CLAIM_KEY.format(job_id=job_id),
-                json.dumps({"enqueued_at": enqueued_at, "node_id": node_id}),
+                json.dumps(
+                    {
+                        "enqueued_at": enqueued_at,
+                        "node_id": node_id,
+                        "claim_id": claim_id,
+                    }
+                ),
                 ex=self.settings.pull_queue_ttl_seconds,
             )
         except Exception as exc:
@@ -545,30 +563,49 @@ class PullStore:
             ) from exc
         return True
 
-    async def mark_started(self, job_id: str) -> str | None:
-        """The worker popped the job: record start and the measured dispatch."""
+    async def claim_record(self, job_id: str) -> dict[str, Any] | None:
+        """The coordinator's record of this handoff (node, claim id, enqueue)."""
         try:
             raw = await self.redis.get(CLAIM_KEY.format(job_id=job_id))
         except Exception:
-            raw = None
-        node_id: str | None = None
-        enqueued_at: float | None = None
-        if raw is not None:
-            try:
-                claim = json.loads(raw)
-                enqueued_at = float(claim.get("enqueued_at"))
-                node_id = str(claim.get("node_id") or "") or None
-            except (TypeError, ValueError):
-                pass
+            return None
+        if raw is None:
+            return None
         try:
+            record = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return record if isinstance(record, dict) else None
+
+    async def mark_started(
+        self, job_id: str, *, claim_id: str | None = None
+    ) -> str | None:
+        """Record start and the measured dispatch for a proven claim.
+
+        ``claim_id`` is the node's proof that it owns this handoff. A missing or
+        mismatched id returns None and writes nothing: a bare API key cannot
+        acknowledge work it did not receive.
+        """
+        claim = await self.claim_record(job_id)
+        if claim is None:
+            return None
+        if claim_id is not None and claim.get("claim_id") != claim_id:
+            return None
+        try:
+            enqueued_at: float | None = float(claim.get("enqueued_at"))
+        except (TypeError, ValueError):
+            enqueued_at = None
+        node_id = str(claim.get("node_id") or "") or None
+        try:
+            already = bool(await self.redis.exists(START_KEY.format(job_id=job_id)))
             await self.redis.set(
                 START_KEY.format(job_id=job_id),
                 b"1",
                 ex=self.settings.pull_queue_ttl_seconds,
             )
         except Exception:
-            pass
-        if enqueued_at is not None and node_id is not None:
+            return node_id
+        if not already and enqueued_at is not None and node_id is not None:
             self.metrics.record_dispatch(
                 node_id, (self._clock() - enqueued_at) * 1000.0
             )

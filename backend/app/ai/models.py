@@ -203,6 +203,21 @@ class PullRequestPayload(_Strict):
     sent_at: int
 
 
+class PullStartPayload(_Strict):
+    """Signed proof for a pull handoff (Phase C4, G3).
+
+    ``claim_id`` is the coordinator's random id for this specific handoff; both
+    the start-ack and the later frame upload prove possession of it with the
+    node's identity key, so a bare API key cannot act for a node and a node
+    cannot act on another node's claim. Domain ``tcdn-ai/pull-start/v1``.
+    """
+
+    node_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    job_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    claim_id: str = Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+    sent_at: int
+
+
 class SignedEnvelope(_Strict):
     """Self-signed request body (registration, heartbeat, receipts).
 

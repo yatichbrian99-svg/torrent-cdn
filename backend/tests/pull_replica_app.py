@@ -77,8 +77,13 @@ async def _park(body: dict) -> Response:
     item = await coordinator.pull.open_park(node.node_id, payload.wait_seconds)
     if item is None:
         return Response(status_code=204)
-    await coordinator.mark_pull_started(item["job_id"])
-    return JSONResponse({"job_id": item["job_id"], "sealed": item.get("sealed")})
+    return JSONResponse(
+        {
+            "job_id": item["job_id"],
+            "claim_id": item.get("claim_id"),
+            "sealed": item.get("sealed"),
+        }
+    )
 
 
 @app.post("/place")
