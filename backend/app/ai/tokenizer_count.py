@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import re
 import stat
-import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -126,9 +126,7 @@ class TokenizerArtifactStore:
         # check ran. It has no effect on a regular file, which is the only kind
         # this method accepts.
         flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         )
         try:
             fd = os.open(path, flags)

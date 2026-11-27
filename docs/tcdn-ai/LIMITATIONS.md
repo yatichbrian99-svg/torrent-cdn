@@ -154,12 +154,14 @@ The fix is a real tokenizer at the gateway, which is the same work as row 2.8.
 2. **The bar has not been met.** The agreed bar is ≥2000 requests, outputs up to
    `max_tokens` 4096 included, multi-turn, system prompts, non-English,
    whitespace-heavy and code; ≥99 % of requests within an absolute +1 token, and
-   none off by more than 1 % of tokens beyond that tolerance. The local run is
+   none off by more than 1 % of tokens beyond that tolerance. The local runs are
    **76 measured requests** against `qwen2.5:0.5b` (16 corpus cases, repeated
    five times, the 4096-token case once): prompt counts exact 76/76, output
    delta 0 (6) or −1 (70), none past the tolerance, all six coverage categories
-   present. That is a smoke test, not a go/no-go: 76 < 2000, and
-   `scripts/tokenizer_shadow_corpus.py` prints
+   present; and the K1 re-run, **52 measured requests** (18 cases, `repeat 3`,
+   two of them length-capped), prompt exact 52/52, output 0 (10) or −1 (42),
+   none past the tolerance. Both are smoke tests, not a go/no-go: 76 and 52 are
+   far below 2000, and `scripts/tokenizer_shadow_corpus.py` prints
    `INSUFFICIENT SAMPLE — do not read this as go/no-go`.
 3. **One model family.** The only chat-template renderer is Qwen2.5 ChatML
    (`qwen2.5-chatml`), checked byte-for-byte against golden vectors generated
@@ -199,15 +201,58 @@ The fix is a real tokenizer at the gateway, which is the same work as row 2.8.
    no artifact directory (or a missing/mismatched file) the request proceeds and
    records `tokenizer_unavailable` / `tokenizer_profile_mismatch` as a shadow
    error.
-7. **The one refusal is an input guard.** A prompt whose canonical count exceeds
-   the profile's `max_context` is refused with `prompt_too_long` **before** any
-   hold is placed. That is the DoS bound, not a billing change; every other
-   counting failure is recorded and the request continues on the existing path.
-8. **Counting is bounded, and the bound can be hit.** An exact count is
-   CPU-unbounded on adversarial input, so counts run under a bounded semaphore
-   (`TCDN_AI_TOKENIZER_CONCURRENCY`, default 4) and a wall-clock deadline
-   (`TCDN_AI_TOKENIZER_DEADLINE_SECONDS`, default 5). A count past the deadline
-   is `tokenizer_timeout` — recorded, never a wrong number and never a 500.
+7. **Three refusals, all before a hold.** A prompt whose canonical count exceeds
+   the profile's `max_context` is refused with `prompt_too_long`; a saturated
+   tokenizer with `tokenizer_busy`; a count past its deadline with
+   `tokenizer_timeout`. The first two are deliberate DoS bounds rather than
+   billing changes, and all three are decided **before** any hold, job row or
+   ledger entry exists. Every other counting failure is recorded as a shadow
+   error and the request continues on the existing path.
+8. **Counting is bounded by refusal, not by queueing (K3).** An exact count is
+   CPU-unbounded on adversarial input, so counts run behind a slot counter
+   (`TCDN_AI_TOKENIZER_CONCURRENCY`, default 4) and under a wall-clock deadline
+   (`TCDN_AI_TOKENIZER_DEADLINE_SECONDS`, default 5). A full gate answers 503
+   `tokenizer_busy` with `Retry-After: 1` immediately — there is no waiter
+   queue, so a slow tokenizer cannot turn into unbounded pinned requests. A
+   slot is released when the tokenizer **thread** ends, not when the awaiting
+   request times out, so a hung thread keeps its slot and further requests are
+   shed instead of being handed fresh threads. The cost of this choice is
+   explicit: counting can now fail a request that would previously have
+   succeeded uncounted, which is the trade the brief asked for.
+9. **Artifact loading is a trust boundary (K4).** The artifact name must be a
+   bare lowercase sha256 — no separators, no extensions beyond the added
+   `.json`, no symlinks — the resolved path must be a direct child of the
+   resolved artifact directory, the open does not follow links and is
+   non-blocking (a planted FIFO previously hung the coordinator before any
+   check), the file must be a regular file, and a 64 MiB ceiling is enforced on
+   the open descriptor before a byte reaches the parser. A hash mismatch is
+   detected before parsing; a mismatched file is never handed to the tokenizer
+   library.
+10. **The deploy image is proven, and the lock had to grow for it (K5).** The
+    production image (`python:3.11.9-slim`, `pip install --require-hashes -r
+    requirements.lock`) now builds, imports `tokenizers 0.23.3`, and counts
+    inside the container; with the flag off, `app.main` imports with
+    `tokenizers` made unimportable. Making that true required pinning the
+    tokenizer's dependency closure (`huggingface-hub`, `fsspec`, `filelock`,
+    `hf-xet`, `httpx2`, `httpcore2`, `tqdm`, `truststore`, `PyYAML`): the T0 pin
+    passed `check_lockfile.py` but made the image unbuildable, because pip
+    resolves declared dependencies even in hash mode. None of those packages is
+    imported by our code; they are the price of the wheel's metadata.
+
+## Dispatch, abandonment and the sweep (K2)
+
+`ai_jobs.dispatched_at` is the authoritative record that a job left the
+coordinator. It is set in a single atomic statement (`UPDATE … WHERE
+dispatched_at IS NULL RETURNING job_id`) at exactly two points: in the gateway
+immediately before the first encrypted byte can reach a worker, and in the
+direct placement route immediately before the ticket is returned to the SDK
+client. `abandon_placement` refuses any job with it set, so a failure between
+dispatch and settlement can no longer release a hold for work a worker may
+already be running; the TTL sweep expires those jobs and frees the hold when no
+receipt has arrived. A failure *between placement and dispatch* (a ticket that
+does not verify, an encryption error) still abandons and releases the hold.
+The previous proxy — "has a receipt or a gateway measurement" — is gone: it
+missed exactly the pre-receipt window it was meant to cover and could be raced.
 
 ## Result verification is probabilistic — read this before trusting a result
 

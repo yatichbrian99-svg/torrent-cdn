@@ -1,8 +1,9 @@
 # TCDN-AI — STATE (single source of truth)
 
-Last updated: **2026-11-27** (Phase B2 shadow tokenizer counting: verified
-profiles, exact bounded counter, additive `ai_jobs` shadow columns, admin
-aggregate; no billing change. Also this date: V-12 hardening)
+Last updated: **2026-11-27** (Phase B2 closure K1–K6: EOS delta root-caused,
+`ai_jobs.dispatched_at` dispatch marker, shedding tokenizer gate, artifact-load
+hardening, container-proven image and lock closure, admin error breakdown; no
+billing change. Also this date: V-12 hardening)
 
 Previous: **2026-11-26** (audit refresh: AI code confirmed on `main`, V-12
 store posture, deprecated `TCDN_AI_ENABLED` removed)
@@ -57,8 +58,28 @@ registration, verified against the manifest hash, refused with
 `unknown_tokenizer_profile` unless `TCDN_AI_GATEWAY_UNKNOWN_TOKENIZER=experimental`.
 The go/no-go bar is ≥2000 requests, prompts exact, outputs within +1 token, none
 beyond 1 % past that tolerance; the local 76-request corpus (prompt 76/76 exact,
-output delta 0 or −1) is **not** a go/no-go, and the runner says so. Enforcement
-remains a later phase. `ENABLE_TCDN_AI` is still unset in `render.yaml`.
+output delta 0 or −1) and the K1 52-request re-run are **not** a go/no-go, and
+the runner says so. Enforcement remains a later phase. `ENABLE_TCDN_AI` is
+still unset in `render.yaml`.
+
+**Phase B2 closure (K1–K6, 2026-11-27, same branch).** K1 root-caused the −1:
+re-running the corpus with `done_reason` and an ends-at-EOS check gives delta
+exactly −1 for all 42 natural stops and exactly 0 for all 10 length stops, and
+adding one EOS reproduces the engine's count in every group — the tolerance is
+unchanged and now explained. K2 replaced the receipt/measurement proxy for
+abandonment with `ai_jobs.dispatched_at`, set atomically before the first byte
+to a worker (gateway) or before the ticket is returned (direct mode);
+`abandon_placement` refuses a dispatched job and the TTL sweep owns it. K3 made
+the counting gate shed load (`tokenizer_busy`, 503 + `Retry-After`), released a
+slot only when the tokenizer thread ends, and let `tokenizer_busy`/
+`tokenizer_timeout` reach the client — counting can now refuse a request, always
+before a hold. K4 hardened artifact loading (bare-digest names, no symlink
+escape, no-follow non-blocking open, 64 MiB cap before parse, hash check before
+parse). K5 built the real image and counted in it, which exposed that the T0
+lock was unbuildable for missing transitive pins; nine packages are now pinned.
+K6 added the shadow-error breakdown by reason to the admin report. The suite is
+**755 passed, 5 skipped** with real Postgres+Redis (no lanes: 725/36) against a
+`b22de03` baseline of 680/4.
 
 **Measured 2026-10-30, the security scanners** (CI run **41013374030**, all three
 jobs green on `3b3c588`): the blocking Trivy gate reports **0** fixed CRITICAL/HIGH

@@ -244,16 +244,20 @@ Stable codes: `unauthenticated`, `forbidden`, `not_found`, `invalid_request`,
 `worker_not_attested`, `unsupported_currency`, `burn_disabled`.
 
 Canonical token counting (Phase B2) adds these. They describe counting, not
-billing: in this phase a counting failure is recorded and the request proceeds
-(see `LIMITATIONS.md` §"Canonical token counting is shadow-only").
+billing: a counting failure is recorded and the request proceeds, **except**
+the three refusals below (`prompt_too_long`, `tokenizer_busy`,
+`tokenizer_timeout`), which are decided before any hold and returned to the
+caller (see `LIMITATIONS.md` §"Canonical token counting is shadow-only").
 
 | code | status | meaning |
 |---|---|---|
 | `tokenizer_profile_mismatch` | 422 | the tokenizer artifact or profile document does not match the model's signed manifest |
 | `unknown_tokenizer_profile` | 422 | no verified profile for this model, under `TCDN_AI_GATEWAY_UNKNOWN_TOKENIZER=refuse` |
 | `tokenizer_unavailable` | 503 | the pinned tokenizer cannot be imported, or its artifact is missing |
-| `tokenizer_timeout` | 503 | the count exceeded `TCDN_AI_TOKENIZER_DEADLINE_SECONDS` |
+| `tokenizer_timeout` | 503 | the count exceeded `TCDN_AI_TOKENIZER_DEADLINE_SECONDS`; refused before any hold, `Retry-After: 1` |
+| `tokenizer_busy` | 503 | all `TCDN_AI_TOKENIZER_CONCURRENCY` counting slots are held; refused immediately (never queued), `Retry-After: 1` |
 | `prompt_too_long` | 422 | the rendered prompt exceeds the profile's `max_context`; refused before any hold |
+| `job_already_dispatched` | 409 | the gateway tried to dispatch a job whose `dispatched_at` was already set |
 | `invalid_text_encoding` | 400 | the text contains an unpaired surrogate |
 | `unsupported_message_part` | 400 | tools, tool roles, named messages or non-text content parts |
 | `invalid_role_order` | 400 | assistant first, system not first, empty conversation |
