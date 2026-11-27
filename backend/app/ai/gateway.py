@@ -501,7 +501,11 @@ class Gateway:
                     "confidential jobs",
                     code="confidential_requires_sdk",
                 )
-            if not placement.worker_endpoint:
+            # A pull node publishes no endpoint by design: the coordinator
+            # reaches it through Redis (C4/F2), so only a push node needs one.
+            node = await self.coordinator.store.get_node(ticket.node_id)
+            pull_routed = node is not None and node.transport == "pull"
+            if not pull_routed and not placement.worker_endpoint:
                 raise UnavailableError(
                     "the assigned worker published no endpoint",
                     code="no_worker_endpoint",
@@ -559,22 +563,46 @@ class Gateway:
         }
         # The dispatch marker goes on before any byte can reach the worker
         # (K2): once set, abandon_placement refuses, so a failure after this
-        # point is the sweep's job, not the retry cleanup's.
-        if not await self.coordinator.mark_dispatched(placement.job_id):
+        # point is the sweep's job, not the retry cleanup's. A pull handoff sets
+        # it inside ``claim_pull_job``, before the sealed payload is enqueued.
+        if pull_routed:
+            try:
+                claimed = await self.coordinator.claim_pull_job(
+                    ticket.node_id, placement.job_id, worker_payload
+                )
+            except BaseException as exc:
+                await self.coordinator.abandon_placement(
+                    placement.job_id,
+                    reason=getattr(exc, "code", type(exc).__name__),
+                )
+                raise
+            if not claimed:
+                await self.coordinator.abandon_placement(
+                    placement.job_id, reason="pull_claim_missed"
+                )
+                raise UnavailableError(
+                    "the parked worker could not be handed this job",
+                    code="pull_handoff_failed",
+                    details={"retry_after": 2},
+                )
+        elif not await self.coordinator.mark_dispatched(placement.job_id):
             raise ConflictError(
                 "this job was already dispatched", code="job_already_dispatched"
             )
 
         tally = TokenTally()
-        events = self._counted(
-            self._decrypt_frames(
-                placement.worker_endpoint,
-                worker_payload,
-                job_id=placement.job_id,
-                w2c=w2c,
-            ),
-            tally,
-        )
+        if pull_routed:
+            events = self._counted(self._pull_events(placement.job_id, w2c), tally)
+        else:
+            events = self._counted(
+                self._decrypt_frames(
+                    placement.worker_endpoint,
+                    worker_payload,
+                    job_id=placement.job_id,
+                    w2c=w2c,
+                ),
+                tally,
+            )
         pending = await self._collect_verification(
             placement.job_id, request, request_plaintext
         )
@@ -594,9 +622,14 @@ class Gateway:
         events: AsyncGenerator[tuple[str, Any], None], tally: TokenTally
     ) -> AsyncGenerator[tuple[str, Any], None]:
         """Pass frames through while counting the tokens the gateway delivered."""
-        async for kind, value in events:
-            tally.add(kind)
-            yield kind, value
+        try:
+            async for kind, value in events:
+                tally.add(kind)
+                yield kind, value
+        finally:
+            # Closing the wrapper (client disconnect) must close the transport
+            # underneath: for a pull job that is what deletes the Redis stream.
+            await events.aclose()
 
     # ── redundant execution (checklist 6.1) ────────────────────────────────
 
@@ -734,6 +767,71 @@ class Gateway:
                 elif frame.kind == FINAL_FRAME:
                     # The receipt carries no prompt or output content.
                     yield ("final", json.loads(frame.body.decode("utf-8")))
+
+    async def _pull_events(
+        self, job_id: str, w2c: bytes
+    ) -> AsyncGenerator[tuple[str, Any], None]:
+        """Consume the upload stream a listener-less worker wrote (F2).
+
+        The same frames the push path decrypts, read from Redis with a blocking
+        XREAD. An idle stream is the pull spelling of the push path's truncated
+        stream: ``worker_stream_incomplete``. If not one frame ever arrived the
+        hold is released immediately, because no worker ever started producing
+        output; if some arrived, the job stays dispatched for the sweep exactly
+        as a truncated push does.
+
+        Exiting for any reason — the final frame, the idle deadline, or the
+        client closing the stream — deletes the Redis stream. The job itself is
+        never re-offered: its dispatch marker is already set.
+        """
+        frames = self.coordinator.pull_frames
+        if frames is None:
+            raise UnavailableError(
+                "pull frame transport is not configured",
+                code="pull_store_unavailable",
+            )
+        idle = float(self.settings.pull_gateway_idle_timeout_seconds)
+        block_ms = max(50, min(1000, int(idle * 1000)))
+        last_id = "0-0"
+        buffer = b""
+        sequence = 0
+        received = False
+        last_progress = time.monotonic()
+        try:
+            while True:
+                entries = await frames.read(job_id, last_id, block_ms=block_ms)
+                now = time.monotonic()
+                if entries:
+                    received = True
+                    last_progress = now
+                    for entry_id, raw in entries:
+                        last_id = entry_id
+                        buffer += raw
+                        decoded, buffer = decode_frames(buffer)
+                        for frame in decoded:
+                            if frame.kind == TOKEN_FRAME:
+                                plaintext = crypto.aead_decrypt(
+                                    w2c,
+                                    frame.body,
+                                    stream_aad(job_id, sequence),
+                                )
+                                sequence += 1
+                                yield ("token", plaintext.decode("utf-8"))
+                            elif frame.kind == FINAL_FRAME:
+                                yield (
+                                    "final",
+                                    json.loads(frame.body.decode("utf-8")),
+                                )
+                                return
+                elif now - last_progress >= idle:
+                    if not received:
+                        await self.coordinator.fail_pull_job(job_id, "pull_no_frames")
+                    raise UnavailableError(
+                        "worker frame stream went idle",
+                        code="worker_stream_incomplete",
+                    )
+        finally:
+            await frames.delete(job_id)
 
     # ── completion helpers ─────────────────────────────────────────────────
 

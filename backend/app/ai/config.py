@@ -235,6 +235,9 @@ class AISettings(BaseSettings):
     #: the longest generation, because the frame upload and receipt both prove
     #: possession of the claim, not just the start-ack.
     pull_claim_ttl_seconds: int = Field(default=900, ge=60, le=3600)
+    #: How long the gateway waits for the next frame before declaring the
+    #: stream incomplete (same stable code as a truncated push stream).
+    pull_gateway_idle_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     # Verified profile documents injected at deploy (JSON object or array). Each
     # is checked exactly like a fetched one; a bad entry is logged at ERROR and
     # never registered, so it can only make counting unavailable, never wrong.
