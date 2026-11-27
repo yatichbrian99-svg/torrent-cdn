@@ -149,8 +149,10 @@ async def test_non_text_message_parts_are_refused_without_tokenizing(tmp_path):
     with pytest.raises(BadRequest) as caught:
         await counter_.count_prompt(
             profile,
-            [{"role": "user", "content": "hi"},
-             {"role": "user", "content": "there", "tool_calls": []}],
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "user", "content": "there", "tool_calls": []},
+            ],
         )
     assert caught.value.code == "unsupported_message_part"
 
@@ -168,7 +170,9 @@ async def test_a_swapped_artifact_is_refused(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_missing_artifact_or_directory_is_unavailable(tmp_path, tmp_path_factory):
+async def test_a_missing_artifact_or_directory_is_unavailable(
+    tmp_path, tmp_path_factory
+):
     profile, sha = build_artifact(tmp_path)
     empty = tmp_path_factory.mktemp("empty")
     with pytest.raises(UnavailableError) as caught:
@@ -250,7 +254,9 @@ def test_shadow_settings_are_bounded():
     assert settings.tokenizer_deadline_seconds == 5.0
     assert settings.gateway_unknown_tokenizer == "refuse"
     assert settings.tokenizer_shadow_enabled is True
-    with pytest.raises(Exception):
+    from pydantic import ValidationError as PydanticValidationError
+
+    with pytest.raises(PydanticValidationError):
         AISettings(api_key_pepper="dev", tokenizer_concurrency=0)
 
 

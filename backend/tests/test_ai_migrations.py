@@ -333,7 +333,9 @@ async def test_a_database_from_before_billing_authority_upgrades_in_place(db):
         # Re-running the whole block (as every startup does) stays idempotent.
         await conn.execute(AI_TABLES_DDL)
         assert (
-            await conn.fetchval("SELECT count(*) FROM ai_nodes WHERE node_id = 'node_old'")
+            await conn.fetchval(
+                "SELECT count(*) FROM ai_nodes WHERE node_id = 'node_old'"
+            )
             == 1
         )
 
@@ -440,9 +442,7 @@ async def test_the_ai_schema_is_only_migrated_when_the_flag_is_on(monkeypatch):
 
     flag_off = await statements_with(False)
     assert flag_off, "no CDN migration ran at all — this proves nothing"
-    assert AI_TABLES_DDL not in flag_off, (
-        "the AI schema ran with ENABLE_TCDN_AI off"
-    )
+    assert AI_TABLES_DDL not in flag_off, "the AI schema ran with ENABLE_TCDN_AI off"
 
     flag_on = await statements_with(True)
     assert AI_TABLES_DDL in flag_on, (

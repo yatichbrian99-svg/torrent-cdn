@@ -32,9 +32,7 @@ from .config import (
 
 logger = logging.getLogger("app.ai.mount")
 
-MountReason = Literal[
-    "flag_off", "mounted", "config_refused", "tokenizer_unavailable"
-]
+MountReason = Literal["flag_off", "mounted", "config_refused", "tokenizer_unavailable"]
 
 #: Settings that can appear in a refusal. Only the *name* is ever logged: the
 #: exception text may quote a value (``environment is 'staging'``), and a value

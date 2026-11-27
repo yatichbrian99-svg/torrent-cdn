@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 def _import_tokenizers() -> Any:
     try:
-        import tokenizers  # noqa: PLC0415 - deliberately lazy and AI-path-only
+        import tokenizers
     except Exception as exc:
         raise UnavailableError(
             "the canonical tokenizer is not installed on this coordinator",
@@ -210,7 +210,9 @@ class TokenCounter:
         worker) is what makes the shadow count comparable to the engine's.
         """
         rendered = render_chat(
-            profile.chat_template_id, messages, add_generation_prompt=add_generation_prompt
+            profile.chat_template_id,
+            messages,
+            add_generation_prompt=add_generation_prompt,
         )
         tokens = await self.count_text(profile, rendered)
         if enforce_context and tokens > profile.max_context:
@@ -219,7 +221,9 @@ class TokenCounter:
                 code="prompt_too_long",
                 details={"limit": profile.max_context, "count": tokens},
             )
-        return PromptMeasurement(tokens=tokens, chat_template_id=profile.chat_template_id)
+        return PromptMeasurement(
+            tokens=tokens, chat_template_id=profile.chat_template_id
+        )
 
 
 __all__ = [

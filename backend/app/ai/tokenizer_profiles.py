@@ -26,7 +26,6 @@ hashes and ids.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
@@ -167,7 +166,10 @@ def verify_profile_document(
     if not 1 <= max_context <= 10**7:
         raise _mismatch("max_context is out of range")
 
-    if tokenizer_sha256 is not None and tokenizer_sha256 != document["tokenizer_sha256"]:
+    if (
+        tokenizer_sha256 is not None
+        and tokenizer_sha256 != document["tokenizer_sha256"]
+    ):
         raise _mismatch("the tokenizer artifact does not match the profile hash")
 
     return TokenProfile(
@@ -200,9 +202,7 @@ async def fetch_profile_document(
     target = validate_url(
         origin_url.rstrip("/") + "/", allowed_hosts=tuple(allowed_hosts)
     )
-    url = (
-        f"{origin_url.rstrip('/')}/{quote(model_id, safe='')}/tokenizer_profile.json"
-    )
+    url = f"{origin_url.rstrip('/')}/{quote(model_id, safe='')}/tokenizer_profile.json"
     owned = client is None
     if client is None:
         client = httpx.AsyncClient(

@@ -189,9 +189,7 @@ def check_message_shape(messages: Any) -> list[dict[str, str]]:
     return normalized
 
 
-def render_qwen_chatml(
-    messages: Any, *, add_generation_prompt: bool = True
-) -> str:
+def render_qwen_chatml(messages: Any, *, add_generation_prompt: bool = True) -> str:
     """Render Qwen2.5 ChatML exactly as the reference template does.
 
     Two paths, one difference: when the first message is a system message the
@@ -203,11 +201,7 @@ def render_qwen_chatml(
     normalized = check_message_shape(messages)
     parts: list[str] = []
     if normalized[0]["role"] == "system":
-        parts.append(
-            "<|im_start|>system\n"
-            + normalized[0]["content"]
-            + "<|im_end|>\n"
-        )
+        parts.append("<|im_start|>system\n" + normalized[0]["content"] + "<|im_end|>\n")
         remaining = normalized[1:]
     else:
         parts.append(

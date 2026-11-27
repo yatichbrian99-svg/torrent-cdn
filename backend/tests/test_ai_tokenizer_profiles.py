@@ -180,7 +180,9 @@ def test_profile_hash_is_domain_separated():
 
 
 class _FakeResponse:
-    def __init__(self, content: bytes, status_code: int = 200, host: str = "models.example"):
+    def __init__(
+        self, content: bytes, status_code: int = 200, host: str = "models.example"
+    ):
         self.content = content
         self.status_code = status_code
         self.url = types.SimpleNamespace(host=host)

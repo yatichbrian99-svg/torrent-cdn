@@ -36,7 +36,9 @@ def test_the_pinned_template_digest_is_the_reference_digest():
 
 
 @pytest.mark.parametrize(
-    "case", [c for c in DATA["cases"] if c["expect_error"] is None], ids=lambda c: c["name"]
+    "case",
+    [c for c in DATA["cases"] if c["expect_error"] is None],
+    ids=lambda c: c["name"],
 )
 def test_rendering_matches_the_reference_byte_for_byte(case):
     assert render_chat(TEMPLATE_ID, case["messages"]) == case["rendered"]
@@ -44,7 +46,9 @@ def test_rendering_matches_the_reference_byte_for_byte(case):
 
 
 @pytest.mark.parametrize(
-    "case", [c for c in DATA["cases"] if c["expect_error"] is not None], ids=lambda c: c["name"]
+    "case",
+    [c for c in DATA["cases"] if c["expect_error"] is not None],
+    ids=lambda c: c["name"],
 )
 def test_refused_orderings_are_stable_400s(case):
     with pytest.raises(BadRequest) as caught:
