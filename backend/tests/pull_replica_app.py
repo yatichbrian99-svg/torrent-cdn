@@ -27,6 +27,12 @@ app = FastAPI()
 _state: dict[str, Any] = {}
 
 
+async def get_redis_client():
+    from redis.asyncio import Redis
+
+    return Redis.from_url(os.environ["REDIS_URL"], decode_responses=False)
+
+
 @app.on_event("startup")
 async def _startup() -> None:
     settings = AISettings()
@@ -37,7 +43,9 @@ async def _startup() -> None:
         store=store,
         keyring=keyring,
         settings=settings,
-        pull_store=PullStore.from_url(os.environ["REDIS_URL"], settings),
+        pull_store=PullStore.from_url(
+            os.environ["REDIS_URL"], settings, shared_redis=await get_redis_client()
+        ),
     )
     _state.update(pool=pool, coordinator=coordinator, settings=settings)
 

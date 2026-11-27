@@ -50,7 +50,7 @@ def _port() -> int:
         return sock.getsockname()[1]
 
 
-def _env(port: int) -> dict[str, str]:
+def _env(port: int, *, pool_size: int | None = 4) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
         {
@@ -63,19 +63,24 @@ def _env(port: int) -> dict[str, str]:
             "TCDN_AI_ENVIRONMENT": "development",
             "TCDN_AI_API_KEY_PEPPER": PEPPER,
             "TCDN_AI_PULL_TRANSPORT": "true",
-            "TCDN_AI_PULL_PARK_POOL_SIZE": "4",
             "TCDN_AI_PULL_PARK_TTL_SECONDS": "20",
             "TCDN_AI_PULL_QUEUE_TTL_SECONDS": "25",
             "TCDN_AI_PULL_START_TIMEOUT_SECONDS": "30",
             "TCDN_AI_PULL_GATEWAY_IDLE_TIMEOUT_SECONDS": "1",
+            # Forty parks in a burst are not abuse; keep the API-key bucket
+            # from refusing the test itself.
+            "TCDN_AI_RATE_LIMIT_PER_MINUTE": "100000",
+            "TCDN_AI_RATE_LIMIT_BURST": "100000",
             "PYTHONPATH": str(BACKEND),
             "PORT": str(port),
         }
     )
+    if pool_size is not None:
+        env["TCDN_AI_PULL_PARK_POOL_SIZE"] = str(pool_size)
     return env
 
 
-def _start(port: int) -> subprocess.Popen:
+def _start(port: int, *, pool_size: int | None = 4) -> subprocess.Popen:
     return subprocess.Popen(
         [
             sys.executable,
@@ -90,7 +95,7 @@ def _start(port: int) -> subprocess.Popen:
             "warning",
         ],
         cwd=BACKEND,
-        env=_env(port),
+        env=_env(port, pool_size=pool_size),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -125,8 +130,7 @@ async def _ready(port: int, process: subprocess.Popen, timeout=40.0) -> None:
     raise AssertionError("app never became ready")
 
 
-@pytest_asyncio.fixture
-async def real_app():
+async def _seed():
     from redis.asyncio import Redis
 
     from app.ai.config import AISettings
@@ -204,9 +208,30 @@ async def real_app():
         healthy=True,
     )
     await store.register_node(node)
+    return SimpleNamespace(
+        redis=redis,
+        pool=pool,
+        api_key=api_key,
+        account=account,
+        node=node,
+        identity=identity,
+        model=model_id,
+    )
 
-    ports = [_port(), _port()]
-    processes = [_start(port) for port in ports]
+
+async def _teardown(seed, clients, processes):
+    for client in clients:
+        await client.aclose()
+    for process in processes:
+        _stop(process)
+    await seed.redis.flushdb()
+    await seed.redis.aclose()
+    await seed.pool.close()
+
+
+async def _boot(seed, *, count: int, pool_size: int | None):
+    ports = [_port() for _ in range(count)]
+    processes = [_start(port, pool_size=pool_size) for port in ports]
     clients = [
         httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=15)
         for port in ports
@@ -214,28 +239,40 @@ async def real_app():
     try:
         for port, process in zip(ports, processes, strict=True):
             await _ready(port, process)
-        yield SimpleNamespace(
-            a=clients[0],
-            b=clients[1],
-            procs=processes,
-            ports=ports,
-            redis=redis,
-            api_key=api_key,
-            account=account,
-            node=node,
-            identity=identity,
-            model=model_id,
-            pool=pool,
-            env=dict(_env(ports[0])),
-        )
+    except BaseException:
+        await _teardown(seed, clients, processes)
+        raise
+    return SimpleNamespace(
+        **vars(seed),
+        a=clients[0],
+        b=clients[1] if len(clients) > 1 else None,
+        clients=clients,
+        procs=processes,
+        ports=ports,
+        env=dict(_env(ports[0], pool_size=pool_size)),
+    )
+
+
+@pytest_asyncio.fixture
+async def real_app():
+    seed = await _seed()
+    env = await _boot(seed, count=2, pool_size=4)
+    try:
+        yield env
     finally:
-        for client in clients:
-            await client.aclose()
-        for process in processes:
-            _stop(process)
-        await redis.flushdb()
-        await redis.aclose()
-        await pool.close()
+        await _teardown(seed, env.clients, env.procs)
+
+
+@pytest_asyncio.fixture
+async def saturated_app():
+    seed = await _seed()
+    # pool_size=None leaves TCDN_AI_PULL_PARK_POOL_SIZE unset: the shipping
+    # default of 40 is what G6 must saturate.
+    env = await _boot(seed, count=1, pool_size=None)
+    try:
+        yield env
+    finally:
+        await _teardown(seed, env.clients, env.procs)
 
 
 def _park_envelope(env, wait_seconds=8) -> dict:
@@ -332,3 +369,50 @@ async def test_park_on_a_is_woken_by_a_gateway_placement_on_b(real_app):
     finished = await asyncio.wait_for(completion, 15)
     assert finished.status_code == 503
     assert finished.json()["error"]["code"] == "worker_stream_incomplete"
+
+
+async def test_the_default_pool_saturates_at_forty(saturated_app):
+    """G6: 40 parks fill the shipping default; the 41st is refused, not queued."""
+    env = saturated_app
+    node_id = env.node.node_id
+    url = f"/api/ai/v1/nodes/{node_id}/pull"
+
+    parks = [
+        asyncio.create_task(
+            env.a.post(
+                url,
+                json=_park_envelope(env, wait_seconds=10),
+                headers=_auth(env),
+                timeout=25,
+            )
+        )
+        for _ in range(40)
+    ]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        nonces = 0
+        async for _key in env.redis.scan_iter(match="ai:pull:nonce:*"):
+            nonces += 1
+        if nonces >= 40:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError(f"only {nonces} parks reached the nonce stage")
+
+    response = await env.a.post(
+        url, json=_park_envelope(env, wait_seconds=1), headers=_auth(env), timeout=10
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "pull_capacity"
+    assert response.headers["Retry-After"] == "1"
+
+    # The shared client is a different pool and must still answer while every
+    # park connection is held: status PINGs Redis on it.
+    status = await env.a.get("/api/ai/v1/status")
+    assert status.status_code == 200
+    assert status.json()["redis"]["status"] == "ok"
+
+    for task in parks:
+        task.cancel()
+    await asyncio.gather(*parks, return_exceptions=True)

@@ -125,7 +125,9 @@ async def get_coordinator() -> Coordinator:
 
             redis_url = os.environ.get("REDIS_URL", "").strip()
             if redis_url:
-                pull_store = PullStore.from_url(redis_url, settings)
+                pull_store = PullStore.from_url(
+                    redis_url, settings, shared_redis=redis_client
+                )
         _coordinator = Coordinator(
             store=store,
             keyring=_keyring(settings),

@@ -183,9 +183,16 @@ class PullStore:
         *,
         instance_id: str | None = None,
         metrics: PullMetrics | None = None,
+        shared: Any = None,
         clock=time.time,
     ) -> None:
         self.redis = redis
+        #: The coordinator's normal client for every non-blocking operation
+        #: (nonce, park key, queue, claim, strikes). Only the blocking pop uses
+        #: ``redis``, because a full park pool must never starve auth: the 41st
+        #: park has to be refused ``pull_capacity``, not fail its nonce with a
+        #: pool-wait error (G6).
+        self.shared = shared if shared is not None else redis
         self.settings = settings
         self.instance_id = instance_id or uuid.uuid4().hex
         self.metrics = metrics or PullMetrics()
@@ -203,7 +210,9 @@ class PullStore:
         )
 
     @classmethod
-    def from_url(cls, url: str, settings: Any) -> PullStore:
+    def from_url(
+        cls, url: str, settings: Any, *, shared_redis: Any = None
+    ) -> PullStore:
         """A dedicated bounded pool; the shared client is never used for parks."""
         from redis.asyncio import ConnectionPool, Redis
 
@@ -216,7 +225,7 @@ class PullStore:
             socket_timeout=settings.pull_wait_max_seconds + 10,
             health_check_interval=30,
         )
-        return cls(Redis(connection_pool=pool), settings)
+        return cls(Redis(connection_pool=pool), settings, shared=shared_redis)
 
     @property
     def active_parks(self) -> int:
@@ -252,7 +261,7 @@ class PullStore:
 
     async def consume_nonce(self, node_id: str, nonce: str) -> bool:
         try:
-            stored = await self.redis.set(
+            stored = await self.shared.set(
                 NONCE_KEY.format(node_id=node_id, nonce=nonce),
                 b"1",
                 nx=True,
@@ -270,7 +279,7 @@ class PullStore:
         self, node_id: str, *, raise_on_error: bool = False
     ) -> dict[str, Any] | None:
         try:
-            raw = await self.redis.get(PARK_KEY.format(node_id=node_id))
+            raw = await self.shared.get(PARK_KEY.format(node_id=node_id))
         except Exception as exc:
             if raise_on_error:
                 raise UnavailableError(
@@ -304,8 +313,8 @@ class PullStore:
     async def register_strike(self, node_id: str) -> int:
         """Count one start-window failure and return the new consecutive count."""
         try:
-            count = int(await self.redis.incr(STRIKES_KEY.format(node_id=node_id)))
-            await self.redis.expire(
+            count = int(await self.shared.incr(STRIKES_KEY.format(node_id=node_id)))
+            await self.shared.expire(
                 STRIKES_KEY.format(node_id=node_id),
                 self.settings.pull_strike_decay_seconds,
             )
@@ -316,7 +325,7 @@ class PullStore:
 
     async def strike_count(self, node_id: str) -> int:
         try:
-            raw = await self.redis.get(STRIKES_KEY.format(node_id=node_id))
+            raw = await self.shared.get(STRIKES_KEY.format(node_id=node_id))
         except Exception:
             return 0
         if raw is None:
@@ -328,7 +337,7 @@ class PullStore:
 
     async def begin_backoff(self, node_id: str, seconds: float) -> None:
         try:
-            await self.redis.set(
+            await self.shared.set(
                 BACKOFF_KEY.format(node_id=node_id),
                 b"1",
                 ex=max(1, int(seconds)),
@@ -338,7 +347,7 @@ class PullStore:
 
     async def in_backoff(self, node_id: str) -> bool:
         try:
-            return bool(await self.redis.exists(BACKOFF_KEY.format(node_id=node_id)))
+            return bool(await self.shared.exists(BACKOFF_KEY.format(node_id=node_id)))
         except Exception:
             return False
 
@@ -351,7 +360,7 @@ class PullStore:
             if count:
                 strikes[node_id] = count
             try:
-                ttl = int(await self.redis.ttl(BACKOFF_KEY.format(node_id=node_id)))
+                ttl = int(await self.shared.ttl(BACKOFF_KEY.format(node_id=node_id)))
             except Exception:
                 ttl = -2
             if ttl > 0:
@@ -361,7 +370,7 @@ class PullStore:
     async def parked_count(self) -> int | None:
         try:
             count = 0
-            async for _key in self.redis.scan_iter(match="ai:pull:park:*"):
+            async for _key in self.shared.scan_iter(match="ai:pull:park:*"):
                 count += 1
             return count
         except Exception:
@@ -493,7 +502,7 @@ class PullStore:
 
     async def _clear_inflight(self, inflight_key: str, raw: bytes) -> None:
         try:
-            await self.redis.lrem(inflight_key, 0, raw)
+            await self.shared.lrem(inflight_key, 0, raw)
         except Exception:
             pass
 
@@ -505,13 +514,13 @@ class PullStore:
         anything left belongs to a handoff that will never be read.
         """
         try:
-            items = await self.redis.eval(_DRAIN_ORPHANS, 2, queue_key, inflight_key)
+            items = await self.shared.eval(_DRAIN_ORPHANS, 2, queue_key, inflight_key)
         except (AttributeError, NotImplementedError, TypeError):
             items = []
             for key in (queue_key, inflight_key):
-                found = await self.redis.lrange(key, 0, -1)
+                found = await self.shared.lrange(key, 0, -1)
                 items.extend(found or [])
-                await self.redis.delete(key)
+                await self.shared.delete(key)
         except Exception:
             return
         for raw in items or []:
@@ -529,7 +538,7 @@ class PullStore:
 
     async def _set_park(self, key: str, value: str) -> None:
         try:
-            await self.redis.set(key, value, ex=self.settings.pull_park_ttl_seconds)
+            await self.shared.set(key, value, ex=self.settings.pull_park_ttl_seconds)
         except Exception as exc:
             raise UnavailableError(
                 "the pull park store is unavailable",
@@ -546,18 +555,18 @@ class PullStore:
         last_error: Exception | None = None
         for attempt in range(3):
             try:
-                await self.redis.eval(_DELETE_IF_VALUE, 1, key, value)
+                await self.shared.eval(_DELETE_IF_VALUE, 1, key, value)
                 return
             except (AttributeError, NotImplementedError):
                 # Small test doubles need not implement Lua; this is still
                 # correct under the test's single-threaded usage.
-                current = await self.redis.get(key)
+                current = await self.shared.get(key)
                 if current is not None:
                     decoded = (
                         current.decode() if isinstance(current, bytes) else current
                     )
                     if decoded == value:
-                        await self.redis.delete(key)
+                        await self.shared.delete(key)
                 return
             except Exception as exc:
                 last_error = exc
@@ -594,7 +603,7 @@ class PullStore:
             "sealed": sealed,
         }
         try:
-            pushed = await self.redis.eval(
+            pushed = await self.shared.eval(
                 _PUSH_IF_PARK,
                 2,
                 park_key,
@@ -605,7 +614,7 @@ class PullStore:
             )
             if pushed == 0:
                 return False
-            await self.redis.set(
+            await self.shared.set(
                 CLAIM_KEY.format(job_id=job_id),
                 json.dumps(
                     {
@@ -619,9 +628,9 @@ class PullStore:
         except (AttributeError, NotImplementedError, TypeError):
             # Small test doubles: the park dict was read from the current key a
             # moment ago, so the plain push is correct single-threaded.
-            await self.redis.rpush(queue_key, json.dumps(payload).encode())
-            await self.redis.expire(queue_key, self.settings.pull_queue_ttl_seconds)
-            await self.redis.set(
+            await self.shared.rpush(queue_key, json.dumps(payload).encode())
+            await self.shared.expire(queue_key, self.settings.pull_queue_ttl_seconds)
+            await self.shared.set(
                 CLAIM_KEY.format(job_id=job_id),
                 json.dumps(
                     {
@@ -643,7 +652,7 @@ class PullStore:
     async def claim_record(self, job_id: str) -> dict[str, Any] | None:
         """The coordinator's record of this handoff (node, claim id, enqueue)."""
         try:
-            raw = await self.redis.get(CLAIM_KEY.format(job_id=job_id))
+            raw = await self.shared.get(CLAIM_KEY.format(job_id=job_id))
         except Exception:
             return None
         if raw is None:
@@ -674,8 +683,8 @@ class PullStore:
             enqueued_at = None
         node_id = str(claim.get("node_id") or "") or None
         try:
-            already = bool(await self.redis.exists(START_KEY.format(job_id=job_id)))
-            await self.redis.set(
+            already = bool(await self.shared.exists(START_KEY.format(job_id=job_id)))
+            await self.shared.set(
                 START_KEY.format(job_id=job_id),
                 b"1",
                 ex=self.settings.pull_queue_ttl_seconds,
@@ -690,7 +699,7 @@ class PullStore:
 
     async def started(self, job_id: str) -> bool:
         try:
-            return bool(await self.redis.exists(START_KEY.format(job_id=job_id)))
+            return bool(await self.shared.exists(START_KEY.format(job_id=job_id)))
         except Exception:
             # Unknown is treated as started here: the TTL sweep, not this
             # best-effort check, is the durable authority.
@@ -701,8 +710,8 @@ class PullStore:
         stale: list[str] = []
         now = self._clock()
         try:
-            async for key in self.redis.scan_iter(match="ai:pull:claimed:*"):
-                raw = await self.redis.get(key)
+            async for key in self.shared.scan_iter(match="ai:pull:claimed:*"):
+                raw = await self.shared.get(key)
                 if raw is None:
                     continue
                 try:
@@ -721,7 +730,7 @@ class PullStore:
 
     async def forget(self, job_id: str) -> None:
         try:
-            await self.redis.delete(
+            await self.shared.delete(
                 CLAIM_KEY.format(job_id=job_id), START_KEY.format(job_id=job_id)
             )
         except Exception:
