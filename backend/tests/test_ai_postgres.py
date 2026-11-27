@@ -591,3 +591,90 @@ async def test_settled_job_timestamps_are_epoch_seconds(store):
         async with store.pool.acquire() as conn:
             await conn.execute("DELETE FROM ai_jobs WHERE job_id = $1", job_id)
             await conn.execute("DELETE FROM users WHERE id = $1", uuid.UUID(account))
+
+
+@pytest.mark.asyncio
+async def test_shadow_tokenizer_rows_round_trip_and_aggregate(store):
+    """T5 on the real store: the columns accept the measurement and report it.
+
+    The in-memory store proves the wiring; this proves the SQL. It also pins
+    that ``record_shadow_*`` touches nothing else on the job row.
+    """
+    from app.ai.ledger import Split
+    from app.ai.store import JobRecord
+
+    account = str(uuid.uuid4())
+    job_id = uuid.uuid4().hex
+    async with store.pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users (id, email, password_hash) VALUES ($1,$2,'x')",
+            uuid.UUID(account),
+            f"{account}@shadow.test",
+        )
+        await conn.execute(
+            "INSERT INTO ai_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING",
+            uuid.UUID(account),
+        )
+    job = JobRecord(
+        job_id=job_id,
+        account_id=account,
+        node_id="node_shadow",
+        model="shadow-test-model",
+        manifest_hash="a" * 64,
+        status="placed",
+        tier="standard",
+        confidentiality="none",
+        max_tokens=16,
+        max_price_micro=1,
+        prompt_tokens_estimate=5,
+        hold_micro=1,
+        ticket_hash="b" * 64,
+        price_effective_from=0,
+        split=Split(),
+    )
+    try:
+        await store.create_job(job)
+        await store.record_shadow_prompt(
+            job_id,
+            tokenizer_id="synthetic-wordlevel",
+            profile_hash="p" * 64,
+            prompt_tokens=7,
+            delta_prompt=2,
+        )
+        await store.record_shadow_output(job_id, output_tokens=9, delta_output=-1)
+
+        async with store.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM ai_jobs WHERE job_id = $1", job_id)
+        assert (row["tokenizer_id"], row["profile_hash"]) == (
+            "synthetic-wordlevel",
+            "p" * 64,
+        )
+        assert (
+            row["shadow_prompt_tokens"],
+            row["shadow_output_tokens"],
+            row["shadow_delta_prompt"],
+            row["shadow_delta_output"],
+        ) == (7, 9, 2, -1)
+        # Billing columns untouched.
+        assert (row["prompt_tokens_estimate"], row["hold_micro"], row["status"]) == (
+            5,
+            1,
+            "placed",
+        )
+
+        report = await store.shadow_tokenizer_report()
+        assert {
+            "tokenizer_id": "synthetic-wordlevel",
+            "profile_hash": "p" * 64,
+            "jobs": 1,
+            "prompt_exact": 0,
+            "output_exact": 0,
+        } in report["by_profile"]
+        assert report["output"]["distribution"].get("-1", 0) >= 1
+    finally:
+        async with store.pool.acquire() as conn:
+            await conn.execute("DELETE FROM ai_jobs WHERE job_id = $1", job_id)
+            await conn.execute(
+                "DELETE FROM ai_accounts WHERE account_id = $1", uuid.UUID(account)
+            )
+            await conn.execute("DELETE FROM users WHERE id = $1", uuid.UUID(account))

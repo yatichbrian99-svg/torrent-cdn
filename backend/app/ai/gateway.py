@@ -57,6 +57,7 @@ from .models import (
     SignedEnvelope,
 )
 from .service import AuthContext, Coordinator
+from .tokenizer_profiles import TokenProfile, select_profile
 
 logger = logging.getLogger(__name__)
 
@@ -356,6 +357,20 @@ async def http_worker_transport(
 # ── gateway ─────────────────────────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class ShadowPrompt:
+    """The canonical prompt count, recorded beside the billing numbers.
+
+    Present only when a verified profile resolved for the model. It never
+    replaces ``estimate_tokens`` in the placement request, the hold or the
+    settlement: this phase measures, it does not bill.
+    """
+
+    profile: TokenProfile
+    tokens: int
+    delta: int
+
+
 @dataclass
 class TokenTally:
     """The gateway's own count of the completion frames it delivered.
@@ -392,6 +407,8 @@ class GatewayStream:
     prompt_tokens: int = 0
     #: Gateway's own count of the completion frames it delivered.
     tally: TokenTally = field(default_factory=TokenTally)
+    #: Canonical prompt measurement for this job, when a profile resolved.
+    shadow_prompt: ShadowPrompt | None = None
 
 
 @dataclass
@@ -431,6 +448,10 @@ class Gateway:
     # ── placement + session ────────────────────────────────────────────────
 
     async def open(self, auth: AuthContext, request: ChatRequest) -> GatewayStream:
+        # Count *before* placement, so an over-context prompt is refused before a
+        # hold exists (T2's DoS bound) and so a counting failure can never be
+        # confused with a placement that already happened.
+        shadow_prompt = await self._measure_prompt(request)
         prompt_estimate = estimate_tokens(request.prompt_text)
         placement = await self.coordinator.place(
             auth,
@@ -485,6 +506,9 @@ class Gateway:
                 placement.job_id, reason=getattr(exc, "code", type(exc).__name__)
             )
             raise
+
+        if shadow_prompt is not None:
+            await self._record_shadow_prompt(placement.job_id, shadow_prompt)
 
         ticket_digest = crypto.sha256_hex(canonical_json(placement.ticket))
         ephemeral = crypto.generate_x25519()
@@ -549,6 +573,7 @@ class Gateway:
             pending_verification=pending,
             prompt_tokens=prompt_estimate,
             tally=tally,
+            shadow_prompt=shadow_prompt,
         )
 
     @staticmethod
@@ -759,6 +784,10 @@ class Gateway:
                 measured_at=int(self._clock()),
             ),
         )
+        # After the measurement, never before: the billed numbers are already
+        # fixed by the time the shadow count runs, and a slow count cannot delay
+        # the customer's usage.
+        await self._record_shadow_output(stream, text, completion_tokens)
         return {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -775,6 +804,77 @@ class Gateway:
         """Public wrapper used by the streaming route after the last frame."""
         self._start_verification(stream)
         return await self._finalize(auth, stream, text, receipt)
+
+    # ── shadow canonical counting (Phase B2) ──────────────────────────────
+    #
+    # Every method here is written so that it cannot fail a request: the only
+    # exception that escapes is ``prompt_too_long``, which is the pre-hold
+    # input guard the brief asks for, not a billing change.
+
+    async def _measure_prompt(self, request: ChatRequest) -> ShadowPrompt | None:
+        if not self.settings.tokenizer_shadow_enabled:
+            return None
+        try:
+            model = await self.coordinator.store.get_model(request.model)
+            if model is None:
+                return None
+            profile = select_profile(
+                self.coordinator.tokenizer_profiles,
+                model_id=model.model_id,
+                manifest_hash=model.manifest_hash,
+                policy=self.settings.gateway_unknown_tokenizer,
+            )
+            if profile is None:
+                # experimental policy: keep the receipt's word for it.
+                return None
+            measurement = await self.coordinator.tokenizers.count_prompt(
+                profile, request.messages
+            )
+        except ValidationError as exc:
+            if exc.code == "prompt_too_long":
+                raise
+            await self.coordinator.note_shadow_error(exc.code, model=request.model)
+            return None
+        except Exception as exc:  # never a 500 because counting broke
+            await self.coordinator.note_shadow_error(
+                getattr(exc, "code", type(exc).__name__), model=request.model
+            )
+            return None
+        return ShadowPrompt(
+            profile=profile,
+            tokens=measurement.tokens,
+            delta=measurement.tokens - estimate_tokens(request.prompt_text),
+        )
+
+    async def _record_shadow_prompt(self, job_id: str, shadow: ShadowPrompt) -> None:
+        try:
+            await self.coordinator.store.record_shadow_prompt(
+                job_id,
+                tokenizer_id=shadow.profile.tokenizer_id,
+                profile_hash=shadow.profile.profile_hash,
+                prompt_tokens=shadow.tokens,
+                delta_prompt=shadow.delta,
+            )
+        except Exception as exc:
+            await self.coordinator.note_shadow_error(
+                getattr(exc, "code", type(exc).__name__), model=shadow.profile.model_id
+            )
+
+    async def _record_shadow_output(
+        self, stream: GatewayStream, text: str, billed_tokens: int
+    ) -> None:
+        shadow = stream.shadow_prompt
+        if shadow is None:
+            return
+        try:
+            tokens = await self.coordinator.tokenizers.count_text(shadow.profile, text)
+            await self.coordinator.store.record_shadow_output(
+                stream.job_id, output_tokens=tokens, delta_output=tokens - billed_tokens
+            )
+        except Exception as exc:
+            await self.coordinator.note_shadow_error(
+                getattr(exc, "code", type(exc).__name__), model=stream.model
+            )
 
     def _start_verification(self, stream: GatewayStream) -> None:
         """Dispatch a sampled verification in the background, at most once.

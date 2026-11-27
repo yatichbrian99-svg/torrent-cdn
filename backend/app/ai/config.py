@@ -180,6 +180,10 @@ class AISettings(BaseSettings):
     # Shadow recording itself. Off never changes a response; on never changes a
     # charge.
     tokenizer_shadow_enabled: bool = True
+    # Verified profile documents injected at deploy (JSON object or array). Each
+    # is checked exactly like a fetched one; a bad entry is logged at ERROR and
+    # never registered, so it can only make counting unavailable, never wrong.
+    tokenizer_profiles_json: str = ""
     # ── Per-node billing-integrity review ───────────────────────────────────
     # A node whose receipts bill above the gateway's own count in more than this
     # share of its settled jobs is suspended and its pending payouts are held

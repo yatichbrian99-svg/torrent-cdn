@@ -611,6 +611,22 @@ class Store(Protocol):
 
     async def mark_job(self, job_id: str, **fields: Any) -> None: ...
 
+    async def record_shadow_prompt(
+        self,
+        job_id: str,
+        *,
+        tokenizer_id: str,
+        profile_hash: str,
+        prompt_tokens: int,
+        delta_prompt: int,
+    ) -> None: ...
+
+    async def record_shadow_output(
+        self, job_id: str, *, output_tokens: int, delta_output: int
+    ) -> None: ...
+
+    async def shadow_tokenizer_report(self) -> dict[str, Any]: ...
+
     async def flag_job_for_review(self, job_id: str, reason: str) -> None: ...
 
     async def expire_stale_jobs(self, ttl_seconds: int) -> list[str]: ...
@@ -786,6 +802,7 @@ class MemoryStore:
         self.audit_log: list[dict] = []
         self.attestations: list[dict] = []
         self.price_locks: dict[str, int] = {}
+        self.shadow: dict[str, dict[str, Any]] = {}
 
     async def init(self) -> None:
         return None
@@ -1054,6 +1071,59 @@ class MemoryStore:
             if not hasattr(job, key):
                 raise ValidationError(f"unknown job field: {key}")
             setattr(job, key, value)
+
+    async def record_shadow_prompt(
+        self,
+        job_id: str,
+        *,
+        tokenizer_id: str,
+        profile_hash: str,
+        prompt_tokens: int,
+        delta_prompt: int,
+    ) -> None:
+        """Shadow measurement only: it never touches a hold, a charge or a status."""
+        if job_id not in self.jobs:
+            raise NotFoundError("unknown job")
+        self.shadow.setdefault(job_id, {}).update(
+            {
+                "tokenizer_id": tokenizer_id,
+                "profile_hash": profile_hash,
+                "shadow_prompt_tokens": prompt_tokens,
+                "shadow_delta_prompt": delta_prompt,
+            }
+        )
+
+    async def record_shadow_output(
+        self, job_id: str, *, output_tokens: int, delta_output: int
+    ) -> None:
+        if job_id not in self.jobs:
+            raise NotFoundError("unknown job")
+        self.shadow.setdefault(job_id, {}).update(
+            {
+                "shadow_output_tokens": output_tokens,
+                "shadow_delta_output": delta_output,
+            }
+        )
+
+    async def shadow_tokenizer_report(self) -> dict[str, Any]:
+        rows = [
+            {
+                "job_id": job_id,
+                "tokenizer_id": values.get("tokenizer_id"),
+                "profile_hash": values.get("profile_hash"),
+                "shadow_prompt_tokens": values.get("shadow_prompt_tokens"),
+                "shadow_output_tokens": values.get("shadow_output_tokens"),
+                "shadow_delta_prompt": values.get("shadow_delta_prompt"),
+                "shadow_delta_output": values.get("shadow_delta_output"),
+            }
+            for job_id, values in self.shadow.items()
+        ]
+        errors = [
+            entry
+            for entry in self.audit_log
+            if entry["event"] == "tokenizer.shadow_error"
+        ]
+        return _shadow_report(rows, errors)
 
     async def flag_job_for_review(self, job_id: str, reason: str) -> None:
         """Mark a *billed* job for human review without changing its status.
@@ -2124,6 +2194,75 @@ class PostgresStore:
                 fields.get("ticket_hash"),
             )
 
+    async def record_shadow_prompt(
+        self,
+        job_id: str,
+        *,
+        tokenizer_id: str,
+        profile_hash: str,
+        prompt_tokens: int,
+        delta_prompt: int,
+    ) -> None:
+        """Record the canonical prompt count beside the billing numbers.
+
+        Nothing reads these columns back into a price, a hold or a settlement;
+        they exist so enforcement can be decided from data instead of belief.
+        """
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE ai_jobs SET
+                    tokenizer_id = $2,
+                    profile_hash = $3,
+                    shadow_prompt_tokens = $4,
+                    shadow_delta_prompt = $5,
+                    updated_at = NOW()
+                WHERE job_id = $1
+                """,
+                job_id,
+                tokenizer_id,
+                profile_hash,
+                prompt_tokens,
+                delta_prompt,
+            )
+
+    async def record_shadow_output(
+        self, job_id: str, *, output_tokens: int, delta_output: int
+    ) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE ai_jobs SET
+                    shadow_output_tokens = $2,
+                    shadow_delta_output = $3,
+                    updated_at = NOW()
+                WHERE job_id = $1
+                """,
+                job_id,
+                output_tokens,
+                delta_output,
+            )
+
+    async def shadow_tokenizer_report(self) -> dict[str, Any]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT job_id, tokenizer_id, profile_hash,
+                       shadow_prompt_tokens, shadow_output_tokens,
+                       shadow_delta_prompt, shadow_delta_output
+                FROM ai_jobs
+                WHERE shadow_prompt_tokens IS NOT NULL
+                   OR shadow_output_tokens IS NOT NULL
+                """
+            )
+            errors = await conn.fetch(
+                "SELECT detail FROM ai_audit_log WHERE event = 'tokenizer.shadow_error'"
+            )
+        return _shadow_report(
+            [dict(row) for row in rows],
+            [{"detail": json.loads(row["detail"] or "{}")} for row in errors],
+        )
+
     async def flag_job_for_review(self, job_id: str, reason: str) -> None:
         """Set the review flag on a billed job; status is left alone."""
         async with self.pool.acquire() as conn:
@@ -2530,6 +2669,100 @@ class PostgresStore:
                 subject,
                 json.dumps(detail or {}),
             )
+
+
+def _shadow_report(
+    rows: list[dict[str, Any]], errors: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Aggregate shadow rows into the distribution an operator reviews.
+
+    Deliberately counts, not averages alone: the go/no-go bar is "99 % of
+    requests within +1 token, and none off by more than 1 %", which a mean
+    cannot answer. ``None`` values mean "not measured", never zero.
+    """
+
+    def numbers(key: str) -> list[int]:
+        return [int(row[key]) for row in rows if row.get(key) is not None]
+
+    prompt_deltas = numbers("shadow_delta_prompt")
+    output_deltas = numbers("shadow_delta_output")
+    prompt_tokens = numbers("shadow_prompt_tokens")
+    output_tokens = numbers("shadow_output_tokens")
+
+    distribution: dict[str, int] = {}
+    for delta in output_deltas:
+        distribution[str(delta)] = distribution.get(str(delta), 0) + 1
+
+    # A delta beyond 1 % of the canonical count is the failure the bar names.
+    beyond_one_percent = [
+        (delta, total)
+        for delta, total in zip(output_deltas, output_tokens, strict=True)
+        if total > 0 and abs(delta) * 100 > total
+    ]
+
+    by_profile: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (
+            str(row.get("tokenizer_id") or "unknown"),
+            str(row.get("profile_hash") or ""),
+        )
+        bucket = by_profile.setdefault(
+            key,
+            {
+                "tokenizer_id": key[0],
+                "profile_hash": key[1],
+                "jobs": 0,
+                "prompt_exact": 0,
+                "output_exact": 0,
+            },
+        )
+        bucket["jobs"] += 1
+        bucket["prompt_exact"] += 1 if row.get("shadow_delta_prompt") == 0 else 0
+        bucket["output_exact"] += 1 if row.get("shadow_delta_output") == 0 else 0
+
+    error_codes: dict[str, int] = {}
+    for error in errors:
+        code = str((error.get("detail") or {}).get("code") or "unknown")
+        error_codes[code] = error_codes.get(code, 0) + 1
+
+    return {
+        "jobs": len({row.get("job_id") for row in rows}),
+        "jobs_with_prompt": len(prompt_tokens),
+        "jobs_with_output": len(output_tokens),
+        "prompt": {
+            "exact": sum(1 for delta in prompt_deltas if delta == 0),
+            "nonzero": sum(1 for delta in prompt_deltas if delta != 0),
+            "max_abs_delta": max((abs(delta) for delta in prompt_deltas), default=None),
+            "mean_abs_delta": (
+                round(
+                    sum(abs(delta) for delta in prompt_deltas) / len(prompt_deltas), 3
+                )
+                if prompt_deltas
+                else None
+            ),
+        },
+        "output": {
+            "exact": sum(1 for delta in output_deltas if delta == 0),
+            "within_abs_1": sum(1 for delta in output_deltas if abs(delta) <= 1),
+            "beyond_one_percent": len(beyond_one_percent),
+            "max_abs_delta": max((abs(delta) for delta in output_deltas), default=None),
+            "mean_abs_delta": (
+                round(
+                    sum(abs(delta) for delta in output_deltas) / len(output_deltas), 3
+                )
+                if output_deltas
+                else None
+            ),
+            "distribution": dict(
+                sorted(distribution.items(), key=lambda item: abs(int(item[0])))[:40]
+            ),
+        },
+        "by_profile": sorted(
+            by_profile.values(), key=lambda item: item["tokenizer_id"]
+        ),
+        "shadow_errors": len(errors),
+        "shadow_error_codes": error_codes,
+    }
 
 
 def _uuid(value: str) -> uuid.UUID:

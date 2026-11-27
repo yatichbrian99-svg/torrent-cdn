@@ -440,6 +440,21 @@ async def read_store_posture(
     return admin_posture(coordinator)
 
 
+@admin_router.get("/tokenizer-shadow")
+async def read_tokenizer_shadow(
+    admin_uid: Annotated[object, Depends(require_admin_jwt)],
+    coordinator: Annotated[Coordinator, Depends(get_coordinator)],
+) -> dict:
+    """Canonical-count shadow aggregates: how far the two counts diverge.
+
+    Admin-only and read-only. It reports the distribution and the decided
+    go/no-go bar; it changes no price, hold or settlement, because enforcement
+    is a later phase decided from this data.
+    """
+    del admin_uid  # authentication is the point of this dependency
+    return await coordinator.shadow_tokenizer_report()
+
+
 @admin_router.get("/payments-live")
 async def read_payments_live(
     admin_uid: Annotated[object, Depends(require_admin_jwt)],

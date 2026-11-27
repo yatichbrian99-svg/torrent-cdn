@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import uuid
@@ -89,6 +90,8 @@ from .signup_policy import (
 )
 from .signup_policy import device_hash as device_bucket
 from .store import JobRecord, NodeRecord, Store, VerificationRecord
+from .tokenizer_count import TokenCounter
+from .tokenizer_profiles import ProfileRegistry
 from .verification import VerificationOutcome, VerificationSampler, resolve_executions
 
 logger = logging.getLogger(__name__)
@@ -169,6 +172,13 @@ class Coordinator:
         self.keyring = keyring
         self.settings = settings
         self.clock = clock
+        # Canonical token counting (Phase B2, shadow only). The registry starts
+        # empty unless verified documents were injected; an empty registry means
+        # "no model can be counted", which the gateway records as a shadow error
+        # rather than guessing.
+        self.tokenizer_profiles = ProfileRegistry()
+        self._load_tokenizer_profiles()
+        self.tokenizers = TokenCounter.from_settings(settings)
         # Fail closed before any state is built. ``_validate`` already refuses to
         # boot a production deployment with neither Redis nor the opt-in; this
         # covers callers that construct a Coordinator with production settings
@@ -250,6 +260,84 @@ class Coordinator:
             settings,
             secret_key=os.environ.get("TCDN_AI_PAYSTACK_SECRET_KEY", ""),
         )
+
+    def _load_tokenizer_profiles(self) -> None:
+        """Register injected profile documents, refusing each bad one on its own.
+
+        One malformed entry must not take the deployment's other profiles with
+        it, and it must never be accepted approximately: an ERROR naming the
+        code and the model is the whole response, and counting for that model
+        stays unavailable.
+        """
+        raw = self.settings.tokenizer_profiles_json.strip()
+        if not raw:
+            return
+        try:
+            documents = json.loads(raw)
+        except json.JSONDecodeError:
+            logger.error(
+                "TCDN_AI_TOKENIZER_PROFILES_JSON is not valid JSON; no tokenizer "
+                "profiles are registered"
+            )
+            return
+        if isinstance(documents, dict):
+            documents = [documents]
+        if not isinstance(documents, list):
+            logger.error(
+                "TCDN_AI_TOKENIZER_PROFILES_JSON must be an object or an array; no "
+                "tokenizer profiles are registered"
+            )
+            return
+        for document in documents:
+            if not isinstance(document, dict):
+                logger.error("refused a tokenizer profile (tokenizer_profile_mismatch)")
+                continue
+            try:
+                self.tokenizer_profiles.register_document(
+                    document, manifest_hash=str(document.get("manifest_hash", ""))
+                )
+            except Exception as exc:
+                logger.error(
+                    "refused a tokenizer profile for %s (%s)",
+                    document.get("model_id", "unknown"),
+                    getattr(exc, "code", type(exc).__name__),
+                )
+
+    async def note_shadow_error(self, code: str, *, model: str) -> None:
+        """Record a counting failure without letting it reach the request.
+
+        Audit only, and never with prompt text: the code and the model are
+        enough to tell an operator that the shadow count is not being produced.
+        """
+        try:
+            await self.store.audit(
+                "tokenizer.shadow_error",
+                actor="coordinator",
+                subject=model,
+                detail={"code": code},
+            )
+        except Exception:  # pragma: no cover - the store itself is down
+            logger.exception("tokenizer shadow error could not be recorded")
+
+    async def shadow_tokenizer_report(self) -> dict[str, Any]:
+        """Aggregates for the admin surface, with the go/no-go bar attached."""
+        report = await self.store.shadow_tokenizer_report()
+        report.update(
+            {
+                "shadow_enabled": self.settings.tokenizer_shadow_enabled,
+                "unknown_tokenizer_policy": self.settings.gateway_unknown_tokenizer,
+                "profiles_registered": len(self.tokenizer_profiles.profiles()),
+                # The decided bar, stated where the numbers are read: prompts
+                # exact, outputs within +1 token, none beyond 1 % of tokens.
+                "go_bar": {
+                    "min_requests": 2000,
+                    "output_tolerance_tokens": 1,
+                    "prompt_tolerance_tokens": 0,
+                    "max_rate_beyond_one_percent": 0.0,
+                },
+            }
+        )
+        return report
 
     def _record_store_posture(
         self, redis_client: Any, *, shared_nonces: bool
