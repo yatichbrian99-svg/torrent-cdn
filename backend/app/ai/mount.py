@@ -1,0 +1,148 @@
+"""Does this deployment mount the TCDN-AI surface, and if not, why?
+
+``app/main.py`` used to answer that question inline, at import time, by calling
+``get_ai_settings()`` and swallowing every exception at DEBUG. The consequences
+were the two halves of audit V-12 and C1/C2:
+
+* with the flag off, a production CDN still constructed the AI config before
+  checking the flag, so an AI-only validation failure was raised and swallowed;
+* with the flag on and a broken config, the deployment went dark with **no**
+  operator-visible reason — the API was simply absent.
+
+The decision is now one pure function over (flag, environment, settings), so
+the matrix can be tested without booting the CDN, and a refusal is an ERROR that
+names the setting to fix — never its value.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Literal
+
+from .config import AISettings, ai_flag_enabled, get_ai_settings
+
+logger = logging.getLogger("app.ai.mount")
+
+MountReason = Literal["flag_off", "mounted", "config_refused"]
+
+#: Settings that can appear in a refusal. Only the *name* is ever logged: the
+#: exception text may quote a value (``environment is 'staging'``), and a value
+#: can be a secret.
+_SETTING_PATTERN = re.compile(r"\b(?:REDIS_URL|TCDN_AI_[A-Z0-9_]+)\b")
+
+
+@dataclass(frozen=True)
+class AIMountDecision:
+    """The outcome plus everything an observer needs, without a side effect."""
+
+    enabled: bool
+    reason: MountReason
+    #: Environment variable names to fix, in the order they were reported.
+    settings: tuple[str, ...] = ()
+    #: ``none`` for a clean flag-off boot, ``error`` for a refusal, and
+    #: ``warning`` for a mounted-but-degraded deployment.
+    log_level: Literal["none", "warning", "error"] = "none"
+    #: Safe to publish: setting names and fixed phrases, never values.
+    detail: str = ""
+
+
+def _settings_named_in(message: str) -> tuple[str, ...]:
+    seen: list[str] = []
+    for name in _SETTING_PATTERN.findall(message):
+        if name not in seen:
+            seen.append(name)
+    return tuple(seen)
+
+
+def _unmet_mount_settings(settings: AISettings, host_env: str) -> tuple[str, ...]:
+    """Why a *valid* config still must not be mounted on this host."""
+    if host_env == "production":
+        if settings.environment != "production":
+            return ("TCDN_AI_ENVIRONMENT",)
+        if not settings.has_secret_source:
+            return (
+                "TCDN_AI_COORDINATOR_KEY_FILE",
+                "TCDN_AI_COORDINATOR_KEYRING_JSON",
+                "TCDN_AI_API_KEY_PEPPER",
+            )
+    return ("TCDN_AI_ENVIRONMENT",)
+
+
+def decide_ai_mount(
+    host_env: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    settings_getter: Callable[[], AISettings] = get_ai_settings,
+) -> AIMountDecision:
+    """Decide whether to mount ``/api/ai/v1`` on a host in ``host_env``.
+
+    Order matters: the flag is read **first**, so a flag-off deployment never
+    constructs or validates AI settings at all. That is what keeps an AI-only
+    requirement from touching a CDN boot.
+
+    * flag off → disabled, no log line (not even at debug: there is nothing to
+      say, and the CDN's own logs should stay quiet);
+    * flag on, settings refused → disabled + ERROR naming the setting(s);
+    * flag on, production host with a development AI environment or no secret
+      source → disabled + ERROR naming the setting(s);
+    * flag on, production, per-process state explicitly accepted → enabled +
+      WARNING (the coordinator logs the same posture at ERROR when it is built);
+    * otherwise → enabled.
+    """
+    source = os.environ if env is None else env
+    if not ai_flag_enabled(source):
+        return AIMountDecision(enabled=False, reason="flag_off")
+
+    try:
+        settings = settings_getter()
+    except Exception as exc:
+        names = _settings_named_in(str(exc))
+        detail = (
+            "TCDN-AI is enabled but its configuration was refused, so the API "
+            f"stays unmounted. Fix {', '.join(names) or 'the TCDN-AI configuration'} "
+            f"({type(exc).__name__})"
+        )
+        logger.error("%s", detail)
+        return AIMountDecision(
+            enabled=False,
+            reason="config_refused",
+            settings=names,
+            log_level="error",
+            detail=detail,
+        )
+
+    if not settings.is_ai_enabled_for_host(host_env):
+        names = _unmet_mount_settings(settings, host_env)
+        detail = (
+            "TCDN-AI is enabled but this host cannot mount it, so the API stays "
+            f"unmounted. Fix {', '.join(names)}"
+        )
+        logger.error("%s", detail)
+        return AIMountDecision(
+            enabled=False,
+            reason="config_refused",
+            settings=names,
+            log_level="error",
+            detail=detail,
+        )
+
+    if settings.is_production and settings.in_process_stores_allowed:
+        detail = (
+            "TCDN-AI is mounted with per-process nonce/replay/rate-limit state "
+            "because TCDN_AI_ALLOW_IN_PROCESS_STORES=true; this is safe for a "
+            "single coordinator instance only"
+        )
+        logger.warning("%s", detail)
+        return AIMountDecision(
+            enabled=True,
+            reason="mounted",
+            settings=("TCDN_AI_ALLOW_IN_PROCESS_STORES",),
+            log_level="warning",
+            detail=detail,
+        )
+
+    return AIMountDecision(enabled=True, reason="mounted")

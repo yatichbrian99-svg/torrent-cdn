@@ -18,7 +18,7 @@ import os
 import threading
 
 from .ai import routes as ai_routes
-from .ai.config import get_ai_settings
+from .ai.mount import decide_ai_mount
 from .ai.errors import AIError, PayloadTooLarge
 from .ai.routes import ai_error_handler
 from .ai.store import AI_TABLES_DDL
@@ -58,14 +58,14 @@ settings = get_host_settings()
 # the backend without any AI configuration present. Default is OFF. When off the
 # app does not mount /api/ai/v1, does not run AI_TABLES_DDL, and does not start
 # the AI background sweep.
-_ai_settings = None
-try:
-    _ai_settings = get_ai_settings()
-except Exception as e:
-    logger.debug("TCDN-AI settings unavailable: %s", e)
-_ai_enabled = bool(_ai_settings) and _ai_settings.is_ai_enabled_for_host(
-    settings.app_env
-)
+#
+# The decision itself lives in app/ai/mount.py: it reads the flag before it
+# touches AI settings, so a flag-off CDN never validates (or logs about) an
+# AI-only configuration, and a flag-on refusal is an ERROR that names the
+# setting to fix instead of a silent absence of routes.
+_ai_mount = decide_ai_mount(settings.app_env)
+_ai_enabled = _ai_mount.enabled
+
 
 
 #: How long one migration statement may wait for a lock, and how many times the
