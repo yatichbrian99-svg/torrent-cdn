@@ -17,18 +17,29 @@ Everything here is cross-instance state in Redis. Three rules shape it:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import secrets
 import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .errors import UnavailableError
 
+logger = logging.getLogger(__name__)
+
 PARK_KEY = "ai:pull:park:{node_id}"
 QUEUE_KEY = "ai:pull:queue:{node_id}:{park_id}"
+#: Where a pop lands the item before the client has seen it. A cancelled
+#: blocking pop may already have removed the job from the queue, so the item is
+#: moved here atomically instead of being popped: on cancellation this list is
+#: the only evidence the job existed, and the recovery path fails every job it
+#: finds (G1).
+INFLIGHT_KEY = "ai:pull:inflight:{node_id}:{park_id}"
 NONCE_KEY = "ai:pull:nonce:{node_id}:{nonce}"
 CLAIM_KEY = "ai:pull:claimed:{job_id}"
 START_KEY = "ai:pull:started:{job_id}"
@@ -40,6 +51,34 @@ if redis.call('get', KEYS[1]) == ARGV[1] then
   return redis.call('del', KEYS[1])
 end
 return 0
+"""
+
+#: Enqueue only while this exact park still owns the key, and take the whole
+#: queue and inflight list in the same atomic step a cancelled park uses to
+#: close. Together they make cancellation lossless: once the key is gone no
+#: push can land, and everything already enqueued is returned for early
+#: failure rather than deleted (G1).
+_PUSH_IF_PARK = """
+local current = redis.call('get', KEYS[1])
+if not current then return 0 end
+local ok, data = pcall(cjson.decode, current)
+if not ok or data['park_id'] ~= ARGV[1] then return 0 end
+redis.call('rpush', KEYS[2], ARGV[2])
+redis.call('expire', KEYS[2], ARGV[3])
+return 1
+"""
+
+#: Collect and delete both the queue and the inflight list in one step, so a
+#: concurrently completing BLMOVE cannot move an item between the read and the
+#: delete.
+_DRAIN_ORPHANS = """
+local result = {}
+for i, key in ipairs(KEYS) do
+  local items = redis.call('lrange', key, 0, -1)
+  for j, item in ipairs(items) do result[#result + 1] = item end
+  redis.call('del', key)
+end
+return result
 """
 
 
@@ -60,6 +99,8 @@ class PullMetrics:
         self.skipped_parks = 0
         self.early_failed_handoffs = 0
         self.claim_misses = 0
+        self.cancelled_parks = 0
+        self.recovered_handoffs = 0
 
     def record_dispatch(self, node_id: str, milliseconds: float) -> None:
         value = max(0.0, float(milliseconds))
@@ -78,6 +119,14 @@ class PullMetrics:
     def record_claim_miss(self) -> None:
         with self._lock:
             self.claim_misses += 1
+
+    def record_cancelled_park(self) -> None:
+        with self._lock:
+            self.cancelled_parks += 1
+
+    def record_recovered_handoff(self) -> None:
+        with self._lock:
+            self.recovered_handoffs += 1
 
     def dispatch_p95(self, node_id: str) -> tuple[int, bool]:
         """(p95 milliseconds, measured?). Unmeasured means the default is used."""
@@ -107,6 +156,8 @@ class PullMetrics:
                 "skipped_parks": self.skipped_parks,
                 "early_failed_handoffs": self.early_failed_handoffs,
                 "claim_misses": self.claim_misses,
+                "cancelled_parks": self.cancelled_parks,
+                "recovered_handoffs": self.recovered_handoffs,
             }
 
 
@@ -127,8 +178,13 @@ class PullStore:
         self.instance_id = instance_id or uuid.uuid4().hex
         self.metrics = metrics or PullMetrics()
         self._clock = clock
+        self._pool = getattr(redis, "connection_pool", None)
         self._parked = 0
         self._gate = threading.Lock()
+        #: Set by ``Coordinator``: a job that reached the inflight list but was
+        #: cancelled before delivery must be failed (hold released), not left
+        #: for the 900 s sweep.
+        self.on_lost_handoff: Callable[[str], Awaitable[Any]] | None = None
         # A park above the pool size would queue for a connection, not park.
         self.capacity = max(
             1, min(settings.pull_max_parked_per_instance, settings.pull_park_pool_size)
@@ -154,6 +210,19 @@ class PullStore:
     def active_parks(self) -> int:
         with self._gate:
             return self._parked
+
+    @property
+    def pool_in_use(self) -> int:
+        """Connections currently checked out of the dedicated park pool.
+
+        Exposed because a cancelled blocking pop that returns a desynchronised
+        connection to the pool is invisible until a later command reads the
+        wrong reply; the count is how a test proves nothing was left behind.
+        """
+        pool = self._pool
+        if pool is None:
+            return 0
+        return len(getattr(pool, "_in_use_connections", ()))
 
     def try_acquire_park(self) -> bool:
         with self._gate:
@@ -240,10 +309,16 @@ class PullStore:
         )
         park_key = PARK_KEY.format(node_id=node_id)
         queue_key = QUEUE_KEY.format(node_id=node_id, park_id=park_id)
-        await self._set_park(park_key, value)
+        inflight_key = INFLIGHT_KEY.format(node_id=node_id, park_id=park_id)
+        raw: bytes | None = None
         try:
+            # Shielded: a cancel can otherwise land after the SET was sent but
+            # before its reply was read, leaving a park key with no owner.
+            await _finish_cleanup(self._set_park(park_key, value))
             try:
-                item = await self.redis.blpop(queue_key, timeout=wait_seconds)
+                raw = await self._blocking_pop(queue_key, inflight_key, wait_seconds)
+            except UnavailableError:
+                raise
             except Exception as exc:
                 # A blocking pop can fail after the park key was written. That
                 # is a store outage, not a timeout: answer 503, never 204.
@@ -252,24 +327,128 @@ class PullStore:
                     code="pull_store_unavailable",
                     details={"retry_after": 2},
                 ) from exc
-            if item is None:
+            if raw is None:
                 return None
-            _key, raw = item
+            # A cancel arriving here would otherwise discard an item that was
+            # already read; the cleanup below finishes under a shield instead.
+            await _finish_cleanup(self._clear_inflight(inflight_key, raw))
             payload = json.loads(raw)
             if not isinstance(payload, dict) or not isinstance(
                 payload.get("job_id"), str
             ):
                 return None
             return payload
+        except asyncio.CancelledError:
+            # The server may already have moved the item, a push may have
+            # landed just before the cancel, or the cancel may have arrived
+            # after the item was read but before it was returned. Close the
+            # park key first (no further push can succeed), fail a job we did
+            # read, then fail everything still queued or inflight (G1): a
+            # claimed job must never sit in a queue nobody reads until the
+            # sweep, and never hold its reservation for 900 s.
+            self.metrics.record_cancelled_park()
+            await self._delete_if_value(park_key, value)
+            if raw is not None:
+                await self._fail_orphan(raw)
+            await self._drain_orphans(queue_key, inflight_key)
+            raise
         finally:
+            # Cleanup runs to completion even when this task was cancelled: a
+            # cancel landing in a cleanup await used to discard the return
+            # value of an already-read job, losing it (G1). If the cancel
+            # landed here, the handler that would have failed the job never
+            # ran, so fail it now and still report the cancellation.
+            cancelled_here = False
             try:
-                await self._delete_if_value(park_key, value)
+                await _finish_cleanup(self._delete_if_value(park_key, value))
+                await _finish_cleanup(self._drain_orphans(queue_key, inflight_key))
+            except asyncio.CancelledError:
+                cancelled_here = True
+                try:
+                    await _finish_cleanup(self._drain_orphans(queue_key, inflight_key))
+                except Exception:
+                    pass
             except Exception:
                 pass
-            try:
-                await self.redis.delete(queue_key)
-            except Exception:
-                pass
+            if cancelled_here and raw is not None:
+                try:
+                    await _finish_cleanup(self._fail_orphan(raw))
+                except Exception:
+                    pass
+                raise asyncio.CancelledError
+
+    async def _blocking_pop(
+        self, queue_key: str, inflight_key: str, wait_seconds: int
+    ) -> bytes | None:
+        """BLMOVE the next job to the inflight list, or None on timeout.
+
+        The move is atomic on the server, which is what makes cancellation
+        safe: a cancelled ``read_response`` may lose the reply, but the job is
+        in ``inflight_key`` and ``_recover_inflight`` can still fail it.
+
+        The connection is taken from the pool explicitly. ``Redis.blpop``
+        returns it to the pool in a ``finally`` even when the read is
+        cancelled, leaving an unread reply (or a half-sent command) on the
+        socket: the next command on that connection would read the stale
+        answer. On cancellation this connection is disconnected instead, so the
+        pool reconnects a fresh one on next use.
+        """
+        pool = self._pool
+        if pool is None:
+            # Small test doubles: no pool to manage, and cancellation safety is
+            # covered by the live-Redis lane above.
+            pair = await self.redis.blpop(queue_key, timeout=wait_seconds)
+            return None if pair is None else pair[1]
+        connection = await pool.get_connection()
+        try:
+            await connection.send_command(
+                "BLMOVE", queue_key, inflight_key, "LEFT", "RIGHT", str(wait_seconds)
+            )
+            reply = await connection.read_response()
+        except BaseException:
+            await connection.disconnect()
+            raise
+        finally:
+            await pool.release(connection)
+        if reply is None:
+            return None
+        return reply if isinstance(reply, bytes) else str(reply).encode()
+
+    async def _clear_inflight(self, inflight_key: str, raw: bytes) -> None:
+        try:
+            await self.redis.lrem(inflight_key, 0, raw)
+        except Exception:
+            pass
+
+    async def _drain_orphans(self, queue_key: str, inflight_key: str) -> None:
+        """Atomically take both lists, then fail every job in them.
+
+        Only a park that has ended drains: normal delivery removes its own item
+        from the inflight list before returning, and a queue is per park, so
+        anything left belongs to a handoff that will never be read.
+        """
+        try:
+            items = await self.redis.eval(_DRAIN_ORPHANS, 2, queue_key, inflight_key)
+        except (AttributeError, NotImplementedError, TypeError):
+            items = []
+            for key in (queue_key, inflight_key):
+                found = await self.redis.lrange(key, 0, -1)
+                items.extend(found or [])
+                await self.redis.delete(key)
+        except Exception:
+            return
+        for raw in items or []:
+            await self._fail_orphan(raw)
+
+    async def _fail_orphan(self, raw: Any) -> None:
+        job_id = _job_from_payload(raw)
+        if job_id is None or self.on_lost_handoff is None:
+            return
+        try:
+            await self.on_lost_handoff(job_id)
+            self.metrics.record_recovered_handoff()
+        except Exception:
+            logger.warning("could not fail orphaned pull job %s", job_id)
 
     async def _set_park(self, key: str, value: str) -> None:
         try:
@@ -282,23 +461,48 @@ class PullStore:
             ) from exc
 
     async def _delete_if_value(self, key: str, value: str) -> None:
-        try:
-            await self.redis.eval(_DELETE_IF_VALUE, 1, key, value)
-        except (AttributeError, NotImplementedError):
-            # Small test doubles need not implement Lua; this is still correct
-            # under the test's single-threaded usage.
-            current = await self.redis.get(key)
-            if current is not None:
-                decoded = current.decode() if isinstance(current, bytes) else current
-                if decoded == value:
-                    await self.redis.delete(key)
+        # A cancelled park's blocking connection is disconnected, and the pool
+        # may hand the replacement a socket that is still settling. The delete
+        # is the only thing standing between a dead park key and a claim that
+        # pushes into a queue nobody reads, so it is retried (TTL is the last
+        # resort, not the cleanup).
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                await self.redis.eval(_DELETE_IF_VALUE, 1, key, value)
+                return
+            except (AttributeError, NotImplementedError):
+                # Small test doubles need not implement Lua; this is still
+                # correct under the test's single-threaded usage.
+                current = await self.redis.get(key)
+                if current is not None:
+                    decoded = (
+                        current.decode() if isinstance(current, bytes) else current
+                    )
+                    if decoded == value:
+                        await self.redis.delete(key)
+                return
+            except Exception as exc:
+                last_error = exc
+                await asyncio.sleep(0.01 * (attempt + 1))
+        logger.warning(
+            "could not delete pull park key %s (%s); its TTL will clear it",
+            key,
+            type(last_error).__name__,
+        )
 
     async def push(
         self, park: dict[str, Any], job_id: str, sealed: dict[str, Any]
-    ) -> None:
-        """Enqueue a claimed job on the queue of the park the claim read."""
+    ) -> bool:
+        """Enqueue on the queue of the park the claim read, if it still exists.
+
+        False means the park ended between the read and the push (the key is
+        gone or replaced). The caller fails the job early: enqueueing into a
+        queue nobody will read would strand the hold until the sweep.
+        """
         node_id = str(park["node_id"])
         park_id = str(park["park_id"])
+        park_key = PARK_KEY.format(node_id=node_id)
         queue_key = QUEUE_KEY.format(node_id=node_id, park_id=park_id)
         enqueued_at = self._clock()
         payload = {
@@ -307,6 +511,25 @@ class PullStore:
             "sealed": sealed,
         }
         try:
+            pushed = await self.redis.eval(
+                _PUSH_IF_PARK,
+                2,
+                park_key,
+                queue_key,
+                park_id,
+                json.dumps(payload).encode(),
+                self.settings.pull_queue_ttl_seconds,
+            )
+            if pushed == 0:
+                return False
+            await self.redis.set(
+                CLAIM_KEY.format(job_id=job_id),
+                json.dumps({"enqueued_at": enqueued_at, "node_id": node_id}),
+                ex=self.settings.pull_queue_ttl_seconds,
+            )
+        except (AttributeError, NotImplementedError, TypeError):
+            # Small test doubles: the park dict was read from the current key a
+            # moment ago, so the plain push is correct single-threaded.
             await self.redis.rpush(queue_key, json.dumps(payload).encode())
             await self.redis.expire(queue_key, self.settings.pull_queue_ttl_seconds)
             await self.redis.set(
@@ -320,6 +543,7 @@ class PullStore:
                 code="pull_handoff_failed",
                 details={"retry_after": 2},
             ) from exc
+        return True
 
     async def mark_started(self, job_id: str) -> str | None:
         """The worker popped the job: record start and the measured dispatch."""
@@ -388,6 +612,39 @@ class PullStore:
             )
         except Exception:
             pass
+
+
+async def _finish_cleanup(coro: Awaitable[Any]) -> None:
+    """Run ``coro`` to completion, then report whether a cancel arrived.
+
+    ``finally`` blocks still run when a task is cancelled; awaiting there can
+    raise a second ``CancelledError`` at exactly the moment the result is
+    already decided. Shield the work and keep waiting so the cleanup always
+    finishes, then re-raise the cancellation to the caller (never swallow it:
+    a delivered job with a disconnected client must be failed, not reported).
+    """
+    task = asyncio.ensure_future(coro)
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+            continue
+    if task.exception() is not None:
+        raise task.exception()  # type: ignore[misc]
+    if interrupted:
+        raise asyncio.CancelledError
+
+
+def _job_from_payload(raw: Any) -> str | None:
+    try:
+        text = raw.decode() if isinstance(raw, bytes) else str(raw)
+        payload = json.loads(text)
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return None
+    job_id = payload.get("job_id") if isinstance(payload, dict) else None
+    return job_id if isinstance(job_id, str) and job_id else None
 
 
 def _job_from_claim_key(key: Any) -> str | None:

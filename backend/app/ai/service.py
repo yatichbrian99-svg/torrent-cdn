@@ -180,6 +180,13 @@ class Coordinator:
         # mounted. Injected so tests and the two-replica lane can share one
         # real Redis without constructing the HTTP app's pool twice.
         self.pull = pull_store
+        if pull_store is not None:
+            # A park cancelled after the server moved a job to the inflight
+            # list must fail that job early (G1), not leave its hold to the
+            # 900 s sweep.
+            pull_store.on_lost_handoff = lambda job_id: self.fail_pull_job(
+                job_id, "pull_park_cancelled"
+            )
         self._pull_watch_tasks: set[asyncio.Task[Any]] = set()
         # Canonical token counting (Phase B2, shadow only). The registry starts
         # empty unless verified documents were injected; an empty registry means
@@ -1527,10 +1534,15 @@ class Coordinator:
         if not await self.store.mark_dispatched(job_id, int(self.clock())):
             return False
         try:
-            await self.pull.push(park, job_id, sealed)
+            pushed = await self.pull.push(park, job_id, sealed)
         except Exception:
             await self.fail_pull_job(job_id, "pull_handoff_failed")
             raise
+        if not pushed:
+            # The park ended between the key read and the enqueue: the job was
+            # never offered to anyone, so it fails early and its hold is free.
+            await self.fail_pull_job(job_id, "pull_park_ended")
+            return False
         task = asyncio.create_task(self._watch_pull_start(job_id))
         self._pull_watch_tasks.add(task)
         task.add_done_callback(self._pull_watch_tasks.discard)
