@@ -671,7 +671,7 @@ class Coordinator:
             if node.last_heartbeat is not None
             and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
         ]
-        candidates = [self._candidate(node) for node in nodes]
+        candidates = [self._candidate(node, now=now) for node in nodes]
         requirements = Requirements(
             model=request.model,
             vram_gb=request.vram_gb or model.required_vram_gb,
@@ -1276,7 +1276,21 @@ class Coordinator:
         )
 
     @staticmethod
-    def _candidate(node: NodeRecord) -> WorkerCandidate:
+    def _candidate(node: NodeRecord, *, now: int) -> WorkerCandidate:
+        """Map a stored node to a placement candidate.
+
+        Health is **server-derived** (C2/P2): a heartbeat the coordinator
+        received within the timeout, not the ``relay_reachable`` value the
+        worker put in that heartbeat. A worker cannot make itself schedulable
+        or unschedulable by claiming a relay fact the coordinator never
+        verified; ``Nodes.healthy`` remains in the table for operators and old
+        rows, but it is not an input here. Pull nodes will add parked recency
+        to this derivation in C3.
+        """
+        healthy = (
+            node.last_heartbeat is not None
+            and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
+        )
         return WorkerCandidate(
             node_id=node.node_id,
             owner_id=node.owner_id or "",
@@ -1288,7 +1302,7 @@ class Coordinator:
             reputation=node.reputation,
             load=node.load,
             latency_ms_p95=node.latency_ms_p95,
-            healthy=node.healthy,
+            healthy=healthy,
             suspended=node.suspended,
             confidentiality=Confidentiality(node.confidentiality),
             attestation_expires_at=node.attestation_expires_at,
@@ -1379,10 +1393,15 @@ class Coordinator:
         load = min(
             1.0, payload.queue_depth / max(1, self.settings.max_worker_concurrency)
         )
+        # ``relay_reachable`` is accepted for compatibility and deliberately
+        # ignored: it is a client claim, and health is derived by the
+        # coordinator from heartbeat age (see _candidate). The stored column is
+        # kept true so old readers see a stable value rather than a worker's
+        # self-report.
         await self.store.update_node_heartbeat(
             node.node_id,
             load=load,
-            healthy=payload.relay_reachable,
+            healthy=True,
             at=int(self.clock()),
             endpoint="",
         )
