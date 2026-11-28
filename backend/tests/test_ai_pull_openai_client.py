@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 
 import httpx
 import pytest
@@ -19,7 +20,14 @@ from openai import AsyncOpenAI
 from tests.test_ai_pull_real_app import real_app  # noqa: F401
 from tests.test_ai_pull_worker import _register, _wait_parked
 
-pytestmark = [pytest.mark.asyncio]
+DSN = os.environ.get("TEST_POSTGRES_URL")
+REDIS = os.environ.get("TEST_REDIS_URL")
+LANE = pytest.mark.skipif(
+    not DSN or not REDIS,
+    reason="needs TEST_POSTGRES_URL and TEST_REDIS_URL (real app lane)",
+)
+
+pytestmark = [pytest.mark.asyncio, LANE]
 
 MESSAGES = [{"role": "user", "content": "hello world"}]
 

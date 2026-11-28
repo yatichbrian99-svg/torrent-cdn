@@ -9,6 +9,7 @@ back. The container is the dev compose one; the test skips where it is absent.
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 import time
@@ -22,7 +23,14 @@ from tests.test_ai_pull_real_app import (  # noqa: F401
 )
 from tests.test_ai_pull_worker import _completion, _register, _wait_parked
 
-pytestmark = [pytest.mark.asyncio]
+DSN = os.environ.get("TEST_POSTGRES_URL")
+REDIS = os.environ.get("TEST_REDIS_URL")
+LANE = pytest.mark.skipif(
+    not DSN or not REDIS,
+    reason="needs TEST_POSTGRES_URL and TEST_REDIS_URL (real app lane)",
+)
+
+pytestmark = [pytest.mark.asyncio, LANE]
 
 CONTAINER = "tcdn-ai-dev-redis-1"
 

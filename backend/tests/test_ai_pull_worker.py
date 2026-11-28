@@ -12,6 +12,7 @@ this test starts a worker listener.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from types import SimpleNamespace
 
@@ -34,7 +35,14 @@ from tests.test_ai_pull_real_app import (
     real_app,  # noqa: F401
 )
 
-pytestmark = [pytest.mark.asyncio]
+DSN = os.environ.get("TEST_POSTGRES_URL")
+REDIS = os.environ.get("TEST_REDIS_URL")
+LANE = pytest.mark.skipif(
+    not DSN or not REDIS,
+    reason="needs TEST_POSTGRES_URL and TEST_REDIS_URL (real app lane)",
+)
+
+pytestmark = [pytest.mark.asyncio, LANE]
 
 
 async def _register(
