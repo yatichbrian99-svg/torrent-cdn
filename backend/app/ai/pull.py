@@ -108,6 +108,8 @@ class PullMetrics:
         self.cancelled_parks = 0
         self.recovered_handoffs = 0
         self.strikes_recorded = 0
+        self.backpressure_aborts = 0
+        self.idle_timeouts = 0
 
     def record_dispatch(self, node_id: str, milliseconds: float) -> None:
         value = max(0.0, float(milliseconds))
@@ -138,6 +140,14 @@ class PullMetrics:
     def record_strike(self) -> None:
         with self._lock:
             self.strikes_recorded += 1
+
+    def record_backpressure(self) -> None:
+        with self._lock:
+            self.backpressure_aborts += 1
+
+    def record_idle_timeout(self) -> None:
+        with self._lock:
+            self.idle_timeouts += 1
 
     def dispatch_p95(self, node_id: str) -> tuple[int, bool]:
         """(p95 milliseconds, measured?). Unmeasured means the default is used."""
@@ -170,6 +180,8 @@ class PullMetrics:
                 "cancelled_parks": self.cancelled_parks,
                 "recovered_handoffs": self.recovered_handoffs,
                 "strikes_recorded": self.strikes_recorded,
+                "backpressure_aborts": self.backpressure_aborts,
+                "idle_timeouts": self.idle_timeouts,
             }
 
 

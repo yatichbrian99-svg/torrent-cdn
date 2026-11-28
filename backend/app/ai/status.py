@@ -172,6 +172,11 @@ async def admin_worker_health(
             "parked": await coordinator.pull.parked_count(),
             "active_parks": coordinator.pull.active_parks,
             "capacity": coordinator.pull.capacity,
+            "frames_in_flight": (
+                await coordinator.pull_frames.in_flight()
+                if coordinator.pull_frames is not None
+                else 0
+            ),
             "pool_size": coordinator.settings.pull_park_pool_size,
             "dispatch": coordinator.pull.metrics.snapshot(),
             # G4: consecutive start-window failures and the remaining

@@ -44,6 +44,16 @@ class PullFrameStream:
     async def length(self, job_id: str) -> int:
         return int(await self.redis.xlen(self._key(job_id)))
 
+    async def in_flight(self) -> int:
+        """Frame streams that exist right now (operator gauge, not a counter)."""
+        count = 0
+        async for key in self.redis.scan_iter(match=FRAMES_KEY.format(job_id="*")):
+            name = key.decode() if isinstance(key, bytes) else str(key)
+            if ":progress:" in name:
+                continue
+            count += 1
+        return count
+
     async def append(self, job_id: str, frame: bytes) -> int:
         key = self._key(job_id)
         entry_id = await self.redis.xadd(

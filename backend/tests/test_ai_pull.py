@@ -399,7 +399,11 @@ async def test_admin_reports_pull_runtime_and_unverified(pull_env):
     assert report["pull_unverified"] == 1
     assert report["pull_runtime"]["parked"] == 1
     assert report["pull_runtime"]["capacity"] == 4
-    assert report["pull_runtime"]["dispatch"]["default_in_use"] is True
+    assert report["pull_runtime"]["frames_in_flight"] == 0
+    dispatch = report["pull_runtime"]["dispatch"]
+    assert dispatch["default_in_use"] is True
+    assert dispatch["backpressure_aborts"] == 0
+    assert dispatch["idle_timeouts"] == 0
 
 
 def test_pull_routes_are_mounted_only_when_the_flag_is_on(ai_env):

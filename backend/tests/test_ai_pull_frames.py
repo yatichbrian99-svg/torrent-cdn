@@ -142,6 +142,7 @@ async def test_a_complete_upload_lands_token_and_final(frames):
     assert response.status_code == 200, response.text
     assert response.json()["frames"] == 2
     assert await env.ai.coordinator.pull_frames.length(job_id) == 2
+    assert await env.ai.coordinator.pull_frames.in_flight() == 1
     key = FRAMES_KEY.format(job_id=job_id)
     assert await env.ai.coordinator.pull_frames.redis.ttl(key) > 0
 
@@ -293,7 +294,9 @@ async def test_a_full_stream_refuses_with_backpressure(frames):
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "pull_backpressure"
+    assert env.ai.coordinator.pull.metrics.snapshot()["backpressure_aborts"] == 1
     assert response.headers["Retry-After"] == "2"
+    assert env.ai.coordinator.pull.metrics.snapshot()["backpressure_aborts"] == 1
 
 
 async def test_a_slow_upload_with_no_consumer_is_refused(frames):
@@ -316,3 +319,4 @@ async def test_a_slow_upload_with_no_consumer_is_refused(frames):
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "pull_backpressure"
+    assert env.ai.coordinator.pull.metrics.snapshot()["backpressure_aborts"] == 1

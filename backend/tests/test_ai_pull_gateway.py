@@ -171,6 +171,10 @@ async def test_idle_without_any_frame_fails_early_and_releases_the_hold(gateway_
             pass
 
     assert getattr(caught.value, "code", None) == "worker_stream_incomplete"
+    # F8: the idle ending is an operator-visible counter, not just a 503.
+    dispatch = env.ai.coordinator.pull.metrics.snapshot()
+    assert dispatch["idle_timeouts"] == 1
+    assert await env.ai.coordinator.pull_frames.in_flight() == 0
     job = await env.ai.store.get_job(stream.job_id)
     assert job is not None and job.status == "failed"
     assert await env.ai.coordinator.pull_frames.exists(stream.job_id) is False

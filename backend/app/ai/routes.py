@@ -443,6 +443,8 @@ async def upload_pull_frames(
 
     async def _check_backpressure() -> None:
         if await frames.length(job_id) >= settings.pull_frame_stream_maxlen:
+            if coordinator.pull is not None:
+                coordinator.pull.metrics.record_backpressure()
             raise UnavailableError(
                 "the frame stream is full",
                 code="pull_backpressure",
@@ -452,12 +454,16 @@ async def upload_pull_frames(
         limit = settings.pull_frame_backpressure_seconds
         if age is None:
             if time.monotonic() - started > limit:
+                if coordinator.pull is not None:
+                    coordinator.pull.metrics.record_backpressure()
                 raise UnavailableError(
                     "no consumer has read this frame stream",
                     code="pull_backpressure",
                     details={"retry_after": 2},
                 )
         elif age > limit:
+            if coordinator.pull is not None:
+                coordinator.pull.metrics.record_backpressure()
             raise UnavailableError(
                 "the frame stream consumer has stalled",
                 code="pull_backpressure",

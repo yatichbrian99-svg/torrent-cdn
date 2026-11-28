@@ -824,6 +824,8 @@ class Gateway:
                                 )
                                 return
                 elif now - last_progress >= idle:
+                    if self.coordinator.pull is not None:
+                        self.coordinator.pull.metrics.record_idle_timeout()
                     if not received:
                         await self.coordinator.fail_pull_job(job_id, "pull_no_frames")
                     raise UnavailableError(
