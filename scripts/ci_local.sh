@@ -213,6 +213,11 @@ if wants tests; then
         APP_ENV=development ENABLE_TCDN_AI=true \
         '$PY' -m pytest -q -p no:cacheprovider"
   fi
+  step "Run the dark-boot lane (flag off, production default)" \
+    bash -c "cd '$BACKEND' && \
+      JWT_SECRET='ci-test-secret-that-is-at-least-32-chars!!' \
+      APP_ENV=development ENABLE_TCDN_AI=false \
+      '$PY' -m pytest tests/test_ai_dark_boot.py -q -p no:cacheprovider"
 fi
 
 # ── security.yml :: static-audit ─────────────────────────────────────────────

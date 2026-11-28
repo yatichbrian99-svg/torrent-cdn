@@ -458,6 +458,20 @@ jobs:
           # of silently skipping the feature.
           ENABLE_TCDN_AI: "true"
 
+      # The flag-off lane is the PRODUCTION DEFAULT: render.yaml sets no
+      # ENABLE_TCDN_AI, so a CDN deployment must boot with no AI routes, no
+      # ai_* tables and no tokenizer probe. Turning the suite above flag-on took
+      # that posture out of CI entirely (a change that mounted AI without the
+      # flag would have passed), so it is asserted here on its own. The value is
+      # set to "false" rather than left unset: an unset variable is also how a
+      # typo'd step name looks, and this lane must be provably off.
+      - name: Run the dark-boot lane (flag off, production default)
+        run: python -m pytest tests/test_ai_dark_boot.py -q
+        env:
+          JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
+          APP_ENV: "development"
+          ENABLE_TCDN_AI: "false"
+
   # ── Static audit (no infra required) ──
   static-audit:
     runs-on: ubuntu-latest
