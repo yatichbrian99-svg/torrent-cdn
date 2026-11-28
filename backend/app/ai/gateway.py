@@ -588,8 +588,11 @@ class Gateway:
             )
 
         tally = TokenTally()
+        cap = self._output_cap(request.max_tokens)
         if pull_routed:
-            events = self._counted(self._pull_events(placement.job_id, w2c), tally)
+            events = self._counted(
+                self._pull_events(placement.job_id, w2c), tally, cap_bytes=cap
+            )
         else:
             events = self._counted(
                 self._decrypt_frames(
@@ -599,6 +602,7 @@ class Gateway:
                     w2c=w2c,
                 ),
                 tally,
+                cap_bytes=cap,
             )
         pending = await self._collect_verification(
             placement.job_id, request, request_plaintext
@@ -614,13 +618,46 @@ class Gateway:
             shadow_prompt=shadow_prompt,
         )
 
-    @staticmethod
+    def _output_cap(self, max_tokens: int) -> int:
+        """The most decoded output one job may relay, in bytes (C5/L3).
+
+        Two bounds, whichever is smaller: the deployment ceiling, and what this
+        request's own ``max_tokens`` could possibly decode to. The second keeps
+        a short request from buffering the deployment ceiling; the first keeps a
+        long one from buffering gigabytes.
+        """
+        hard = int(self.settings.gateway_output_cap_bytes)
+        derived = int(max_tokens) * int(self.settings.gateway_output_bytes_per_token)
+        return max(1024, min(hard, derived))
+
     async def _counted(
-        events: AsyncGenerator[tuple[str, Any], None], tally: TokenTally
+        self,
+        events: AsyncGenerator[tuple[str, Any], None],
+        tally: TokenTally,
+        *,
+        cap_bytes: int,
     ) -> AsyncGenerator[tuple[str, Any], None]:
-        """Pass frames through while counting the tokens the gateway delivered."""
+        """Pass frames through while counting and bounding what they deliver.
+
+        The protocol caps one frame, never the stream. Without a total, a
+        worker that never sends its receipt can make the gateway hold an
+        unbounded completion in memory for a request that asked for 8 tokens —
+        the client pays for the mistake, the coordinator pays for the memory.
+        Exceeding the cap is a stable code and the same failure semantics as a
+        truncated stream: the job is already dispatched, so the sweep owns the
+        hold and nothing is billed (there is no receipt to bill from).
+        """
+        delivered = 0
         try:
             async for kind, value in events:
+                if kind == "token":
+                    delivered += len(str(value).encode("utf-8"))
+                    if delivered > cap_bytes:
+                        raise UnavailableError(
+                            "worker output exceeds this deployment's decoded-output "
+                            f"cap ({cap_bytes} bytes)",
+                            code="worker_output_too_large",
+                        )
                 tally.add(kind)
                 yield kind, value
         finally:

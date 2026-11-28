@@ -107,6 +107,19 @@ class AISettings(BaseSettings):
 
     # ── Limits (OWASP API4: unrestricted resource consumption) ─────────────
     max_tokens_per_request: int = Field(default=4096, ge=1, le=32768)
+    #: Ceiling on the DECODED output the gateway will relay for one push job.
+    #: The protocol caps a single sealed frame (8 MiB) but nothing capped the
+    #: total a worker could stream, so a misbehaving or malicious worker could
+    #: make the coordinator buffer an unbounded completion for a request that
+    #: asked for ``max_tokens``. The default matches the pull transport's upload
+    #: cap (``pull_upload_max_bytes``), and the effective cap is the smaller of
+    #: this and ``max_tokens * gateway_output_bytes_per_token`` — a request for
+    #: 8 tokens cannot legitimately produce 4 MiB.
+    gateway_output_cap_bytes: int = Field(default=4 * 1024 * 1024, ge=1024)
+    #: Worst-case bytes one output token can decode to (a UTF-8 token is at most
+    #: a few bytes; 32 is a deliberately generous ceiling that still bounds the
+    #: buffer by the request's own limit).
+    gateway_output_bytes_per_token: int = Field(default=32, ge=1, le=4096)
     max_messages: int = Field(default=64, ge=1, le=256)
     max_prompt_chars: int = Field(default=200_000, ge=1)
     max_body_bytes: int = Field(default=262_144, ge=1024)
