@@ -37,13 +37,16 @@ from tests.test_ai_pull_real_app import (
 pytestmark = [pytest.mark.asyncio]
 
 
-async def _register(env) -> SimpleNamespace:
+async def _register(
+    env, *, model=None, backend=None, manifest="a" * 64
+) -> SimpleNamespace:
+    model = model or env.model
     identity = WorkerIdentity.generate("pending")
     payload = WorkerRegistrationPayload(
         identity_public_key=identity.identity_public_key,
         session_public_key=identity.session_public_key,
         node_type=NodeType.COMPUTE,
-        models=[env.model],
+        models=[model],
         gpu_model="test-gpu",
         vram_gb=24,
         region="eu-west",
@@ -82,10 +85,10 @@ async def _register(env) -> SimpleNamespace:
     agent = WorkerAgent(
         identity=identity,
         config=WorkerConfig(
-            models={env.model: "a" * 64},
+            models={model: manifest},
             confidentiality=Confidentiality.NONE,
         ),
-        backend=EchoBackend(allow=True),
+        backend=backend or EchoBackend(allow=True),
         coordinator_keys=ring,
         settings=env.settings,
     )
@@ -212,7 +215,13 @@ async def test_a_coordinator_restart_mid_park_recovers_on_the_same_port(real_app
         # Kill the replica the worker is parked on and bring it back on the
         # same port; the worker must re-park rather than die.
         _stop(env.procs[0])
-        env.procs[0] = _start(env.ports[0], pool_size=4, key_file=env.key_file)
+        env.procs[0] = _start(
+            env.ports[0],
+            pool_size=4,
+            key_file=env.key_file,
+            profiles_json=env.profile,
+            artifact_dir=env.artifact_dir,
+        )
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             try:

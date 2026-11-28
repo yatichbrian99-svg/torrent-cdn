@@ -9,6 +9,7 @@ ones. Exact env vars are listed in ``_env`` and the run report.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -55,7 +56,13 @@ def _port() -> int:
 
 
 def _env(
-    port: int, *, pool_size: int | None = 4, key_file: str | None = None
+    port: int,
+    *,
+    pool_size: int | None = 4,
+    key_file: str | None = None,
+    profiles_json: str = "",
+    artifact_dir: str = "",
+    idle_seconds: float = 1.0,
 ) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
@@ -72,7 +79,7 @@ def _env(
             "TCDN_AI_PULL_PARK_TTL_SECONDS": "20",
             "TCDN_AI_PULL_QUEUE_TTL_SECONDS": "25",
             "TCDN_AI_PULL_START_TIMEOUT_SECONDS": "30",
-            "TCDN_AI_PULL_GATEWAY_IDLE_TIMEOUT_SECONDS": "1",
+            "TCDN_AI_PULL_GATEWAY_IDLE_TIMEOUT_SECONDS": str(idle_seconds),
             # Forty parks in a burst are not abuse; keep the API-key bucket
             # from refusing the test itself.
             "TCDN_AI_RATE_LIMIT_PER_MINUTE": "100000",
@@ -87,11 +94,22 @@ def _env(
         # Both replicas must sign with the same coordinator key, exactly as a
         # deployment does when the keyring comes from the platform secret store.
         env["TCDN_AI_COORDINATOR_KEY_FILE"] = key_file
+    if profiles_json:
+        # A verified profile makes the canonical shadow count run; without one
+        # the app correctly skips it, which F5 must not confuse with a pass.
+        env["TCDN_AI_TOKENIZER_PROFILES_JSON"] = profiles_json
+        env["TCDN_AI_TOKENIZER_ARTIFACT_DIR"] = artifact_dir
     return env
 
 
 def _start(
-    port: int, *, pool_size: int | None = 4, key_file: str | None = None
+    port: int,
+    *,
+    pool_size: int | None = 4,
+    key_file: str | None = None,
+    profiles_json: str = "",
+    artifact_dir: str = "",
+    idle_seconds: float = 1.0,
 ) -> subprocess.Popen:
     return subprocess.Popen(
         [
@@ -107,7 +125,14 @@ def _start(
             "warning",
         ],
         cwd=BACKEND,
-        env=_env(port, pool_size=pool_size, key_file=key_file),
+        env=_env(
+            port,
+            pool_size=pool_size,
+            key_file=key_file,
+            profiles_json=profiles_json,
+            artifact_dir=artifact_dir,
+            idle_seconds=idle_seconds,
+        ),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -206,6 +231,34 @@ async def _seed():
                VALUES ($1, 3000000, 6000000, 0)""",
             model_id,
         )
+    artifact_dir = os.path.join(key_dir, "artifacts")
+    os.makedirs(artifact_dir)
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    from app.ai.tokenizer_profiles import TokenProfile
+
+    vocabulary = {"<unk>": 0, "hi": 1, "there": 2, "hello": 3, "world": 4}
+    tokenizer = Tokenizer(WordLevel(vocab=vocabulary, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = Whitespace()
+    blob = tokenizer.to_str()
+    tokenizer_sha = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    with open(
+        os.path.join(artifact_dir, f"{tokenizer_sha}.json"), "w", encoding="utf-8"
+    ) as handle:
+        handle.write(blob)
+    profile_json = json.dumps(
+        TokenProfile(
+            model_id=model_id,
+            manifest_hash="a" * 64,
+            tokenizer_id="synthetic-wordlevel",
+            tokenizer_sha256=tokenizer_sha,
+            chat_template_id="qwen2.5-chatml",
+            chat_template_sha256="d" * 64,
+            max_context=4096,
+        ).as_document()
+    )
     identity = WorkerIdentity.generate("pending")
     identity.node_id = "node_" + uuid.uuid4().hex[:24]
     node = NodeRecord(
@@ -230,6 +283,8 @@ async def _seed():
         settings=settings,
         key_file=key_file,
         key_dir=key_dir,
+        artifact_dir=artifact_dir,
+        profile=profile_json,
         api_key=api_key,
         account=account,
         node=node,
@@ -249,10 +304,18 @@ async def _teardown(seed, clients, processes):
     shutil.rmtree(seed.key_dir, ignore_errors=True)
 
 
-async def _boot(seed, *, count: int, pool_size: int | None):
+async def _boot(seed, *, count: int, pool_size: int | None, idle_seconds: float = 1.0):
     ports = [_port() for _ in range(count)]
     processes = [
-        _start(port, pool_size=pool_size, key_file=seed.key_file) for port in ports
+        _start(
+            port,
+            pool_size=pool_size,
+            key_file=seed.key_file,
+            profiles_json=seed.profile,
+            artifact_dir=seed.artifact_dir,
+            idle_seconds=idle_seconds,
+        )
+        for port in ports
     ]
     clients = [
         httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=15)
@@ -271,7 +334,16 @@ async def _boot(seed, *, count: int, pool_size: int | None):
         clients=clients,
         procs=processes,
         ports=ports,
-        env=dict(_env(ports[0], pool_size=pool_size, key_file=seed.key_file)),
+        env=dict(
+            _env(
+                ports[0],
+                pool_size=pool_size,
+                key_file=seed.key_file,
+                profiles_json=seed.profile,
+                artifact_dir=seed.artifact_dir,
+                idle_seconds=idle_seconds,
+            )
+        ),
     )
 
 
