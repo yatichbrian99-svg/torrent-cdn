@@ -16,7 +16,13 @@ name: "CI: Tests & Security Audits"
 # Daily cron + manual dispatch re-scan the FULL history: push-time gitleaks
 # only scans the pushed range, so a secret that slipped through an old commit
 # (e.g. before gitleaks was added) is only caught by a full-history scan.
-# Gitleaks on schedule/dispatch scans the whole repo (no commit range).
+# Gitleaks on schedule/dispatch scans the whole repo (no commit range), and
+# secret-scan adds --all-refs on those events: every blob reachable from every
+# remote branch, including objects no tip tree mentions (stash-shaped commits).
+#
+# Coverage limit, stated plainly: on.push.branches is [main], so a push to a
+# branch that never opens a PR is scanned only by the daily run. That is how
+# paused/mail-compose carried a credential unnoticed until an audit found it.
 on:
   push:
     branches: [main]
@@ -146,6 +152,18 @@ jobs:
       # entire daily re-check.
       - name: Scan the full tree for committed secrets
         run: bash backend/scripts/secret_scan.sh --full
+
+      # HISTORY, not just the changeset. A push to a branch that never opens a
+      # PR does not run this workflow at all (on.push.branches is main), and a
+      # secret can sit in an object that no tree of the tip mentions — a
+      # stash-shaped branch's extra parents carry files nobody sees. The diff
+      # step above now reads the object graph of its range; this step reads
+      # every blob reachable from every remote-tracking ref, so a stray pushed
+      # branch is covered by the daily re-scan. checkout with fetch-depth: 0
+      # fetches all heads, which is what --all-refs needs.
+      - name: Scan every blob reachable from every remote branch (schedule/dispatch)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: bash backend/scripts/secret_scan.sh --all-refs
   # ── Frontend checks (no infra) ──
   # Builds the Next.js app and guards link-preview cards. The backend gets
   # tests + 3 audit layers, but the frontend was the only CI-blind spot: type
