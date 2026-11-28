@@ -689,8 +689,11 @@ class PullStore:
             return None
         if claim_id is not None and claim.get("claim_id") != claim_id:
             return None
+        raw_enqueued = claim.get("enqueued_at")
         try:
-            enqueued_at: float | None = float(claim.get("enqueued_at"))
+            enqueued_at: float | None = (
+                float(raw_enqueued) if raw_enqueued is not None else None
+            )
         except (TypeError, ValueError):
             enqueued_at = None
         node_id = str(claim.get("node_id") or "") or None

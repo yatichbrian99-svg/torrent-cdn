@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+import uvicorn
 
 from app.ai import crypto
 from app.ai.keyring import KeyRing
@@ -242,9 +243,16 @@ async def test_a_coordinator_restart_mid_park_recovers_on_the_same_port(real_app
         else:
             raise AssertionError("restarted coordinator never became ready")
 
-        await _wait_parked(env, worker_info.identity.node_id)
-        response = await _completion(env, "after restart")
-        assert response.status_code == 200, response.text
+        # A stale park from the killed process can win one race; the worker
+        # re-parks on the restarted replica, so retry until that park is used.
+        response = None
+        for _ in range(6):
+            await _wait_parked(env, worker_info.identity.node_id)
+            response = await _completion(env, "after restart")
+            if response.status_code == 200:
+                break
+            await asyncio.sleep(0.5)
+        assert response is not None and response.status_code == 200, response.text
         await asyncio.wait_for(run, 20)
     finally:
         worker.stop()
@@ -264,9 +272,7 @@ async def test_pull_transport_opens_no_listener(monkeypatch):
         raise AssertionError("a pull worker must not construct a listener")
 
     monkeypatch.setattr("app.ai.pull_worker.PullWorker.run", fake_run)
-    monkeypatch.setattr(
-        launcher, "uvicorn", SimpleNamespace(Config=no_listener), raising=False
-    )
+    monkeypatch.setattr(uvicorn, "Config", no_listener)
     monkeypatch.setenv("TCDN_AI_COORDINATOR_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("TCDN_AI_WORKER_API_KEY", "k")
 

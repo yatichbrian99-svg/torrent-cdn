@@ -373,8 +373,6 @@ def main() -> None:
 
     import ssl
 
-    import uvicorn
-
     def _tls13_context(config, default_context_factory):
         context = default_context_factory()
         context.minimum_version = ssl.TLSVersion.TLSv1_3
