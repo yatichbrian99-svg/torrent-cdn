@@ -106,10 +106,19 @@ async def _register(
 
 
 async def _wait_parked(env, node_id: str, timeout=10.0) -> None:
+    # Parks are written to the pull store's own database (C5/L2); the real-app
+    # fixture exposes it as ``pull_redis`` and older doubles keep ``redis``.
+    client = getattr(env, "pull_redis", None) or env.redis
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if await env.redis.exists(f"ai:pull:park:{node_id}"):
-            return
+        try:
+            if await client.exists(f"ai:pull:park:{node_id}"):
+                return
+        except Exception:
+            # A client whose pool still holds a connection to a Redis that was
+            # just restarted raises here; that is "not parked yet", not a
+            # verdict about the worker.
+            pass
         await asyncio.sleep(0.05)
     raise AssertionError("worker never parked")
 

@@ -15,6 +15,9 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from .errors import UnavailableError
+from .redis_cache import note_redis_failure
+
 FRAMES_KEY = "ai:pull:frames:{job_id}"
 #: Written by the gateway consumer as it reads. An upload that nobody reads is
 #: aborted instead of filling Redis (F1 backpressure).
@@ -55,14 +58,31 @@ class PullFrameStream:
         return count
 
     async def append(self, job_id: str, frame: bytes) -> int:
+        """Append one sealed frame, failing closed with a stable code.
+
+        A full ``noeviction`` instance answers an ``XADD`` with an OOM error.
+        Letting that surface raw made the upload a 500 with a generic body, so
+        the worker could not tell "retry later" from "the job is broken" and
+        the caller saw an unexplained failure. The code is stable, the stream is
+        deleted by the caller's error path, and the claim's start window
+        releases the hold — no job is left behind (C5/L2).
+        """
         key = self._key(job_id)
-        entry_id = await self.redis.xadd(
-            key,
-            {FIELD: frame},
-            maxlen=self.settings.pull_frame_stream_maxlen,
-            approximate=True,
-        )
-        await self.redis.expire(key, self.settings.pull_frame_ttl_seconds)
+        try:
+            entry_id = await self.redis.xadd(
+                key,
+                {FIELD: frame},
+                maxlen=self.settings.pull_frame_stream_maxlen,
+                approximate=True,
+            )
+            await self.redis.expire(key, self.settings.pull_frame_ttl_seconds)
+        except Exception as exc:
+            note_redis_failure("pull_frame_append", job_id, exc)
+            raise UnavailableError(
+                "the pull frame store is unavailable or full",
+                code="pull_frame_store_unavailable",
+                details={"retry_after": 2},
+            ) from exc
         return int(entry_id.split(b"-")[0]) if isinstance(entry_id, bytes) else 0
 
     async def mark_consumer(self, job_id: str) -> None:

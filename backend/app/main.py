@@ -278,6 +278,22 @@ async def run_startup_migrations() -> None:
         except Exception as e:
             logger.error("TCDN-AI schema migration failed: %s", e)
 
+        # C5/L2: the pull store holds live work, not cache. Refuse to boot when
+        # its eviction policy would let Redis discard a park, claim or frame
+        # stream — the failure mode is a job that silently disappears, which is
+        # worse than a deployment that does not start. This runs at startup, so
+        # it is checked once, before the first park, not on a request path.
+        from .ai.config import get_ai_settings
+        from .ai.pull_redis import PullRedisPolicyError, probe_pull_redis
+
+        ai_settings = get_ai_settings()
+        if ai_settings.pull_transport_enabled:
+            try:
+                await probe_pull_redis(ai_settings)
+            except PullRedisPolicyError as exc:
+                logger.error("TCDN-AI pull store refused: %s", exc)
+                raise RuntimeError(f"TCDN-AI pull store refused to mount: {exc}") from exc
+
 
 # Keep shared secrets out of the access log. Installed at import, before the
 # first request; the hook paths carry ?secret= for MediaMTX compatibility.

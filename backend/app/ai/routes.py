@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from typing import Annotated
 
@@ -123,11 +122,14 @@ async def get_coordinator() -> Coordinator:
             # long-poll, so parks must not compete with tickets/nonces.
             from .pull import PullStore
 
-            redis_url = os.environ.get("REDIS_URL", "").strip()
+            # The pull store is its own database (TCDN_AI_REDIS_URL), never the
+            # CDN's cache: see app/ai/pull_redis.py. The mount decision refuses
+            # a deployment without it, so an empty value here means this call is
+            # running outside a mounted app (a test harness), and no pull store
+            # is built rather than silently borrowing the cache URL.
+            redis_url = settings.pull_redis_url()
             if redis_url:
-                pull_store = PullStore.from_url(
-                    redis_url, settings, shared_redis=redis_client
-                )
+                pull_store = PullStore.from_url(redis_url, settings)
         _coordinator = Coordinator(
             store=store,
             keyring=_keyring(settings),

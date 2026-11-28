@@ -31,7 +31,10 @@ def _decide(settings: AISettings, *, workers: str = "1"):
         "development",
         env={
             "ENABLE_TCDN_AI": "true",
+            # The CDN's cache and the pull store are different databases; the
+            # mount decision refuses pull when they are the same URL (C5/L2).
             "REDIS_URL": "redis://cache.internal:6379/0",
+            "TCDN_AI_REDIS_URL": "redis://pull.internal:6379/0",
             "WEB_CONCURRENCY": workers,
         },
         settings_getter=lambda: settings,
@@ -46,10 +49,12 @@ def test_the_documented_transport_switch_is_read(monkeypatch):
     assert AISettings().pull_transport_enabled is True
 
 
-def test_budget_property_multiplies_the_pool_by_the_worker_count():
+def test_budget_property_multiplies_both_pools_by_the_worker_count():
     settings = _mountable(AISettings())
-    assert settings.pull_redis_budget(1) == 40
-    assert settings.pull_redis_budget(2) == 80
+    # Both pools live in each process: 40 park connections plus the 10-connection
+    # non-blocking reserve, per worker.
+    assert settings.pull_redis_budget(1) == 50
+    assert settings.pull_redis_budget(2) == 100
     assert settings.redis_max_connections == 50
     assert settings.redis_reserved_shared == 10
 
@@ -77,7 +82,8 @@ def test_two_workers_with_the_default_pool_is_refused_by_name(caplog):
 
 
 def test_a_smaller_pool_fits_the_same_fleet():
-    settings = _mountable(AISettings(pull_park_pool_size=20))
+    # (10 park + 10 reserve) x 2 workers = 40 <= 50.
+    settings = _mountable(AISettings(pull_park_pool_size=10))
     decision = _decide(settings, workers="2")
     assert decision.enabled is True
 

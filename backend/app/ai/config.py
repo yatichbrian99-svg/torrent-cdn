@@ -215,6 +215,22 @@ class AISettings(BaseSettings):
     pull_queue_ttl_seconds: int = Field(default=60, ge=5, le=300)
     pull_nonce_ttl_seconds: int = Field(default=120, ge=30, le=600)
     pull_clock_skew_seconds: int = Field(default=30, ge=0, le=300)
+    # ── Pull store (C5/L2) ─────────────────────────────────────────────────
+    #: The pull transport owns cross-instance state that must never be evicted
+    #: silently: park keys, claims, queues, frame streams, strikes, nonces and
+    #: tickets. It therefore needs its OWN Redis database — ``TCDN_AI_REDIS_URL``
+    #: — rather than the CDN's ``REDIS_URL``, whose keys are caches that may be
+    #: evicted at will, and whose ``allkeys-lru`` policy would evict a parked
+    #: job's claim under memory pressure. Mount refuses pull when this is unset
+    #: or equal to ``REDIS_URL``.
+    redis_url: str | None = None
+    #: Escape hatch for a provider that does not permit ``CONFIG GET`` (some
+    #: managed Redis offerings disable it). Setting this true is an OPERATOR
+    #: ASSERTION that the instance runs ``maxmemory-policy noeviction``; the
+    #: startup check logs that it could not verify the policy, so the claim is
+    #: auditable. It never turns a *verified* wrong policy into a pass.
+    redis_noeviction_ack: bool = False
+
     # ── Redis connection budget (C4/G2) ────────────────────────────────────
     # The park pool is per process, and the Dockerfile starts one worker per
     # WEB_CONCURRENCY. The mount decision multiplies the pool by that count and
@@ -492,18 +508,40 @@ class AISettings(BaseSettings):
                 return False
         return True
 
+    def pull_redis_url(self, host_env: Mapping[str, str] | None = None) -> str:
+        """The dedicated pull-store URL, or "" when it cannot be resolved."""
+        source = os.environ if host_env is None else host_env
+        return str(self.redis_url or source.get("TCDN_AI_REDIS_URL", "")).strip()
+
+    @property
+    def pull_shared_pool_size(self) -> int:
+        """The non-blocking pull pool in one process.
+
+        Bounded by the park pool it sits next to: the reserve exists so a full
+        park fleet cannot starve nonce/claim/queue work, not to add a second
+        unbounded pool.
+        """
+        return max(1, min(self.redis_reserved_shared, self.pull_park_pool_size))
+
     def pull_redis_budget(self, web_concurrency: int) -> int:
-        """Park connections the whole fleet would hold with every worker full."""
-        return self.pull_park_pool_size * max(1, web_concurrency)
+        """Connections the pull store holds with every worker's pools full.
+
+        Both pools are per process, so both scale with WEB_CONCURRENCY. The
+        earlier formula counted the shared pool once for the whole fleet, which
+        understated a multi-worker deployment: two workers held 2 x reserve but
+        the check only budgeted one.
+        """
+        per_process = self.pull_park_pool_size + self.pull_shared_pool_size
+        return per_process * max(1, web_concurrency)
 
     def pull_redis_budget_problem(self, web_concurrency: int) -> str | None:
-        """Why the fleet's park budget does not fit, or None when it does."""
-        used = self.pull_redis_budget(web_concurrency) + self.redis_reserved_shared
+        """Why the fleet's pull budget does not fit, or None when it does."""
+        used = self.pull_redis_budget(web_concurrency)
         if used <= self.redis_max_connections:
             return None
         return (
-            "TCDN_AI_PULL_PARK_POOL_SIZE * WEB_CONCURRENCY + "
-            "TCDN_AI_REDIS_RESERVED_SHARED exceeds TCDN_AI_REDIS_MAX_CONNECTIONS "
+            "(TCDN_AI_PULL_PARK_POOL_SIZE + TCDN_AI_REDIS_RESERVED_SHARED) * "
+            "WEB_CONCURRENCY exceeds TCDN_AI_REDIS_MAX_CONNECTIONS "
             f"({used} > {self.redis_max_connections}). Lower "
             "TCDN_AI_PULL_PARK_POOL_SIZE or raise "
             "TCDN_AI_REDIS_MAX_CONNECTIONS"

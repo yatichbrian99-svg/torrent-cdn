@@ -63,10 +63,19 @@ def _docker(action: str) -> None:
 
 
 async def _wait_up(env, timeout: float = 40.0) -> None:
+    """Wait for every client the app uses, not just the CDN's.
+
+    Pull state lives in the pull store's own database (C5/L2), so its client
+    has its own pooled connections to a server that was just restarted. Waiting
+    only on the CDN client left the pull pool holding sockets to the old
+    process, and the next park assertion read "never parked" from a dead
+    connection.
+    """
+    clients = [env.redis, *([env.pull_redis] if hasattr(env, "pull_redis") else [])]
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            if await env.redis.ping():
+            if all([await client.ping() for client in clients]):
                 return
         except Exception:
             pass

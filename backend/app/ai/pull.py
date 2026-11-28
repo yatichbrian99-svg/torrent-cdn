@@ -222,10 +222,18 @@ class PullStore:
         )
 
     @classmethod
-    def from_url(
-        cls, url: str, settings: Any, *, shared_redis: Any = None
-    ) -> PullStore:
-        """A dedicated bounded pool; the shared client is never used for parks."""
+    def from_url(cls, url: str, settings: Any) -> PullStore:
+        """Two bounded pools on the pull database, and nothing borrowed from the CDN.
+
+        ``url`` is the pull store's own database (``TCDN_AI_REDIS_URL``). Parks
+        hold a connection for the whole long-poll, so they get a pool of their
+        own; every non-blocking pull operation (nonce, park key, queue, claim,
+        strikes) uses a second pool on the SAME database. The second pool used
+        to be the coordinator's shared client, which was harmless while both
+        URLs happened to be the same database and wrong the moment the pull
+        store became its own: the park key was written to one database and
+        BLOCKING-popped from another, so a woken park never woke (C5/L2).
+        """
         from redis.asyncio import ConnectionPool, Redis
 
         pool = ConnectionPool.from_url(
@@ -237,7 +245,23 @@ class PullStore:
             socket_timeout=settings.pull_wait_max_seconds + 10,
             health_check_interval=30,
         )
-        return cls(Redis(connection_pool=pool), settings, shared=shared_redis)
+        # Never larger than the park pool: the reserve exists so a full park
+        # fleet cannot starve auth, not to add a second unbounded pool.
+        shared_pool = ConnectionPool.from_url(
+            url,
+            max_connections=max(
+                1, min(settings.redis_reserved_shared, settings.pull_park_pool_size)
+            ),
+            decode_responses=False,
+            socket_connect_timeout=5,
+            socket_timeout=settings.pull_wait_max_seconds + 10,
+            health_check_interval=30,
+        )
+        return cls(
+            Redis(connection_pool=pool),
+            settings,
+            shared=Redis(connection_pool=shared_pool),
+        )
 
     @property
     def active_parks(self) -> int:

@@ -43,8 +43,10 @@ async def _startup() -> None:
         store=store,
         keyring=keyring,
         settings=settings,
+        # Both of the pull store's pools are built on its own database; it no
+        # longer borrows the coordinator's shared client (C5/L2).
         pull_store=PullStore.from_url(
-            os.environ["REDIS_URL"], settings, shared_redis=await get_redis_client()
+            os.environ.get("TCDN_AI_REDIS_URL") or os.environ["REDIS_URL"], settings
         ),
     )
     _state.update(pool=pool, coordinator=coordinator, settings=settings)

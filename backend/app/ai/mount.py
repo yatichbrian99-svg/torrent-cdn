@@ -188,6 +188,45 @@ def decide_ai_mount(
             detail=detail,
         )
 
+    # The pull store is not a cache: a park key, a claim, a queue entry or a
+    # frame stream that Redis evicts is a job that silently disappears. It must
+    # therefore be its own database, with a policy that never evicts, distinct
+    # from the CDN's REDIS_URL (whose keys are caches and whose managed default
+    # on Render is allkeys_lru). Equality is refused rather than namespaced:
+    # a shared instance with allkeys-lru evicts pull state under pressure no
+    # matter which prefix it carries.
+    if settings.pull_transport_enabled:
+        pull_url = settings.pull_redis_url(source)
+        if not pull_url:
+            detail = (
+                "TCDN-AI pull transport is enabled but TCDN_AI_REDIS_URL is not "
+                "set, so the API stays unmounted. Fix TCDN_AI_REDIS_URL (a Redis "
+                "instance with maxmemory-policy noeviction, separate from REDIS_URL)"
+            )
+            logger.error("%s", detail)
+            return AIMountDecision(
+                enabled=False,
+                reason="config_refused",
+                settings=("TCDN_AI_PULL_TRANSPORT", "TCDN_AI_REDIS_URL"),
+                log_level="error",
+                detail=detail,
+            )
+        if pull_url == str(source.get("REDIS_URL", "")).strip():
+            detail = (
+                "TCDN-AI pull transport is enabled but TCDN_AI_REDIS_URL is the "
+                "same as REDIS_URL, so the API stays unmounted. Fix "
+                "TCDN_AI_REDIS_URL: pull state (parks, claims, frame streams) "
+                "must not share a database whose policy may evict it"
+            )
+            logger.error("%s", detail)
+            return AIMountDecision(
+                enabled=False,
+                reason="config_refused",
+                settings=("TCDN_AI_REDIS_URL", "REDIS_URL"),
+                log_level="error",
+                detail=detail,
+            )
+
     # Park connections are per process. ``pull_park_pool_size`` workers-times
     # over, plus the shared client's reserve, must fit the instance cap; the
     # first traffic refused when it does not is tickets and nonces, so the

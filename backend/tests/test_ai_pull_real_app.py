@@ -47,6 +47,10 @@ BACKEND = Path(__file__).resolve().parents[1]
 PEPPER = "pull-real-app-pepper"
 BASE_REDIS = (REDIS or "").rstrip("/").rpartition("/")[0]
 APP_REDIS_DB = f"{BASE_REDIS}/13"
+#: C5/L2: the pull store is its own database, never the CDN's cache URL. Here
+#: both point at the same throwaway server but different logical databases, so
+#: the mount decision sees two distinct URLs — exactly the production shape.
+PULL_REDIS_DB = f"{BASE_REDIS}/12"
 
 
 def _port() -> int:
@@ -72,6 +76,7 @@ def _env(
             "APP_ENV": "development",
             "DATABASE_URL": DSN or "",
             "REDIS_URL": APP_REDIS_DB,
+            "TCDN_AI_REDIS_URL": PULL_REDIS_DB,
             "ENABLE_TCDN_AI": "true",
             # AI coordinator: dev-free, shared state, pull on
             "TCDN_AI_ENVIRONMENT": "development",
@@ -181,6 +186,10 @@ async def _seed():
 
     redis = Redis.from_url(APP_REDIS_DB, decode_responses=False)
     await redis.flushdb()
+    # Pull state lives in the pull store's own database (C5/L2), so assertions
+    # about parks and nonces read db 12, not the CDN's db 13.
+    pull_redis = Redis.from_url(PULL_REDIS_DB, decode_responses=False)
+    await pull_redis.flushdb()
     pool = await asyncpg.create_pool(DSN, min_size=1, max_size=8)
     async with pool.acquire() as conn:
         await conn.execute(USERS_TABLE_DDL)
@@ -282,6 +291,7 @@ async def _seed():
     await store.register_node(node)
     return SimpleNamespace(
         redis=redis,
+        pull_redis=pull_redis,
         pool=pool,
         settings=settings,
         key_file=key_file,
@@ -303,6 +313,8 @@ async def _teardown(seed, clients, processes):
         _stop(process)
     await seed.redis.flushdb()
     await seed.redis.aclose()
+    await seed.pull_redis.flushdb()
+    await seed.pull_redis.aclose()
     await seed.pool.close()
     shutil.rmtree(seed.key_dir, ignore_errors=True)
 
@@ -416,7 +428,7 @@ def _auth(env) -> dict[str, str]:
 async def _wait_parked(env, timeout=5.0, task=None) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if await env.redis.exists(f"ai:pull:park:{env.node.node_id}"):
+        if await env.pull_redis.exists(f"ai:pull:park:{env.node.node_id}"):
             return
         if task is not None and task.done():
             raise AssertionError(f"park ended early: {task.result().text}")
@@ -497,7 +509,7 @@ async def test_the_default_pool_saturates_at_forty(saturated_app):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         nonces = 0
-        async for _key in env.redis.scan_iter(match="ai:pull:nonce:*"):
+        async for _key in env.pull_redis.scan_iter(match="ai:pull:nonce:*"):
             nonces += 1
         if nonces >= 40:
             break
