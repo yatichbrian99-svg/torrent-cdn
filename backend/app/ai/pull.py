@@ -245,13 +245,13 @@ class PullStore:
             socket_timeout=settings.pull_wait_max_seconds + 10,
             health_check_interval=30,
         )
-        # Never larger than the park pool: the reserve exists so a full park
-        # fleet cannot starve auth, not to add a second unbounded pool.
+        # As large as the park pool, deliberately: every park also uses this
+        # pool before and after its blocking pop, so a smaller side pool
+        # serialised the fleet behind itself — measured at 36 of 40 parks
+        # reaching the nonce stage with a 10-connection side pool.
         shared_pool = ConnectionPool.from_url(
             url,
-            max_connections=max(
-                1, min(settings.redis_reserved_shared, settings.pull_park_pool_size)
-            ),
+            max_connections=max(1, settings.pull_park_pool_size),
             decode_responses=False,
             socket_connect_timeout=5,
             socket_timeout=settings.pull_wait_max_seconds + 10,

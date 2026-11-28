@@ -251,7 +251,14 @@ class AISettings(BaseSettings):
     # needs, would exceed the instance's cap: the first casualty of exhaustion
     # is ticket/nonce/rate-limit traffic, not parking. The Render Key Value
     # free plan allows 50 connections (docs/tcdn-ai/LIMITATIONS.md).
-    redis_max_connections: int = Field(default=50, ge=1)
+    #: Default raised from 50 in C5 after measuring that the non-blocking pool
+    #: must be as large as the park pool (see ``pull_shared_pool_size``). A
+    #: 50-connection plan (Render free Key Value) still works: set
+    #: ``TCDN_AI_PULL_PARK_POOL_SIZE`` to 25 or less so 2 x pool <= 50.
+    redis_max_connections: int = Field(default=100, ge=1)
+    #: Kept for the mount message and for operators who want a smaller side
+    #: pool than the park pool. It no longer caps the side pool's size: a
+    #: smaller side pool is what starved 40 parks in the measurement above.
     redis_reserved_shared: int = Field(default=10, ge=0)
     # ── Pull strike backoff (C4/G4) ────────────────────────────────────────
     # A node whose claimed job misses the start window is not immediately
@@ -528,13 +535,16 @@ class AISettings(BaseSettings):
 
     @property
     def pull_shared_pool_size(self) -> int:
-        """The non-blocking pull pool in one process.
+        """The non-blocking pull pool in one process. One per parked request.
 
-        Bounded by the park pool it sits next to: the reserve exists so a full
-        park fleet cannot starve nonce/claim/queue work, not to add a second
-        unbounded pool.
+        Measured, not guessed: with 40 parks and a 10-connection side pool, a
+        real two-process run had only 36 of 40 parks reach the nonce stage
+        inside the parks' own 10 s window — every park also needs the side pool
+        before and after its blocking pop, so a smaller pool serialises the
+        fleet behind itself. Sized to the park pool, the same run parks all 40.
+        The cost is that both pools count against the connection budget.
         """
-        return max(1, min(self.redis_reserved_shared, self.pull_park_pool_size))
+        return max(1, self.pull_park_pool_size)
 
     def pull_redis_budget(self, web_concurrency: int) -> int:
         """Connections the pull store holds with every worker's pools full.

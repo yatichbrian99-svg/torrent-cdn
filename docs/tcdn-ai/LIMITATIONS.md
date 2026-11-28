@@ -80,16 +80,19 @@ your deployment, the corresponding guarantee does not exist.
    connections; parks use a dedicated pool of 40, and parking is refused above
    that cap before a connection is taken. **The budget is per process.** The
    Dockerfile starts `gunicorn --workers $WEB_CONCURRENCY`, and each worker builds
-   its own pools on `TCDN_AI_REDIS_URL`, so the fleet's usage is
-   `(TCDN_AI_PULL_PARK_POOL_SIZE + TCDN_AI_REDIS_RESERVED_SHARED) *
-   WEB_CONCURRENCY` — 50 per worker by default. When that sum exceeds
-   `TCDN_AI_REDIS_MAX_CONNECTIONS` (default 50) the mount decision refuses the AI
-   surface at boot with an ERROR naming all four settings, rather than mounting a
-   deployment whose non-blocking pool would be the first thing starved. (Before
-   C5 the reserve was budgeted once for the whole fleet and the formula was
-   `park_pool * workers + reserved`; two workers held 2 x reserve against a
-   budget of one. `render.yaml` pins `WEB_CONCURRENCY=1`, so the shipped
-   production shape fits exactly at 50/50.)
+   its own pools on `TCDN_AI_REDIS_URL`, and both pools are the same size, so
+   the fleet's usage is `2 * TCDN_AI_PULL_PARK_POOL_SIZE * WEB_CONCURRENCY` —
+   80 per worker with the default pool of 40. When that exceeds
+   `TCDN_AI_REDIS_MAX_CONNECTIONS` (default 100 since C5) the mount decision
+   refuses the AI surface at boot with an ERROR naming the settings, rather than
+   mounting a deployment whose pools would starve each other. The side pool is
+   not smaller on purpose: with 40 parks and a 10-connection side pool only 36
+   of 40 parks reached the nonce stage inside the parks' own 10 s window, because
+   every park also uses the side pool before and after its blocking pop. A
+   50-connection plan (Render free Key Value) therefore needs
+   `TCDN_AI_PULL_PARK_POOL_SIZE=25` or less; `render.yaml` pins
+   `WEB_CONCURRENCY=1` and sets no pool size, so the shipped production shape is
+   one instance at 80 connections.
    **Pull state is not in the CDN's Redis.** Parks, claims, queues, frame
    streams, strikes and pull nonces live on `TCDN_AI_REDIS_URL`, which must
    differ from `REDIS_URL` and must report `maxmemory-policy noeviction` at

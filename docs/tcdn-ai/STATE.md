@@ -101,10 +101,14 @@ change what a deployment must provide, and no change to how a job is priced:
 
 Making the pull store its own database also fixed a latent split: park keys
 were written through the coordinator's shared client while `BLPOP` read the
-pull client, so the two agreed only while both pointed at one database. Both of
-the store's pools now live on the pull URL, which is also why the G2 budget
-formula changed from `park_pool * workers + reserved` to
-`(park_pool + reserved) * workers` — the reserve is per process too.
+pull client, so the two agreed only while both pointed at one database. Both of the store's pools now live on the pull URL, which is also why the G2 budget
+formula changed twice: from `park_pool * workers + reserved` to
+`(park_pool + reserved) * workers` (the reserve is per process too), and then
+to `2 * park_pool * workers` after a real 40-park run showed that a smaller
+side pool starves the fleet (36 of 40 parks reached the nonce stage within the
+parks' own 10 s window). `TCDN_AI_REDIS_MAX_CONNECTIONS` defaulted to 50 before
+that measurement and is 100 now; a 50-connection plan needs
+`TCDN_AI_PULL_PARK_POOL_SIZE=25`.
 
 **Phase C5 measured (2026-11-28, this worktree).** Real Postgres 16.4 + Redis
 7.4.2, flag on: the AI subset (`tests/test_ai_*.py`, part3 coverage,
