@@ -69,10 +69,14 @@ your deployment, the corresponding guarantee does not exist.
    mount AI instead of pretending a per-process rendezvous would work. A pull job
    is **at-most-once**: once claimed it is never re-offered, and a worker that dies
    after popping cannot hand it back. It is **gateway-only** (an SDK/direct client
-   dials the worker itself), **unverified until C4** (the scheduler rejects pull
-   nodes for verification and the admin report counts them as unverified), and the
-   **frame upload and worker claim loop do not exist** — the channel currently ends
-   at the claim. Redis connection budget: the free Render Key Value plan allows 50
+   dials the worker itself), **excluded from verification** (the scheduler rejects
+   pull nodes and the admin report counts them as unverified), and the frame
+   upload is bounded rather than lossless: 8 MiB per frame, 4 MiB per decoded
+   upload, and a 10 s consumer-read deadline. A worker that stalls past those
+   bounds is aborted `pull_backpressure`; Redis is the only frame store, so a
+   Redis restart loses an in-flight completion (the job fails at the idle/start
+   bound with no billing, and the worker re-parks). Nothing is re-offered.
+   Redis connection budget: the free Render Key Value plan allows 50
    connections; parks use a dedicated pool of 40, and parking is refused above
    that cap before a connection is taken. **The budget is per process.** The
    Dockerfile starts `gunicorn --workers $WEB_CONCURRENCY`, and each worker builds
@@ -82,7 +86,9 @@ your deployment, the corresponding guarantee does not exist.
    limits. When that sum exceeds `TCDN_AI_REDIS_MAX_CONNECTIONS` (default 50) the
    mount decision refuses the AI surface at boot with an ERROR naming all four
    settings, rather than mounting a deployment whose shared client would be the
-   first thing starved.
+   first thing starved. Frame streams reuse the same dedicated pull pool (a
+   binary client, because sealed frames are bytes), so they add no connections
+   beyond that budget.
 6. **Admin surface shares the backend listener.** It is protected by the existing
    admin JWT and cannot be reached with an AI key, but the prompt asked for a
    separate listener or strong separation. Network-level separation is a follow-up.

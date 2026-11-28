@@ -142,7 +142,31 @@ capped at 25 and `sent_at` must be fresh (30 s). Long-polls for a job: **200**
 `pull_capacity`** with `Retry-After` when the instance has no free park slot,
 **503 `pull_store_unavailable`** with `Retry-After` when Redis cannot be
 reached. Parking holds no database connection. A nonce is single-use; replay is
-`409 pull_nonce_replayed`.
+`409 pull_nonce_replayed`. The response gained `claim_id` in C4: it is the
+handoff proof every later pull call must carry.
+
+`POST /jobs/{job_id}/pull-start` — worker-scope API key + `SignedEnvelope` over
+`{node_id, job_id, claim_id, sent_at}` in domain `tcdn-ai/pull-start/v1`, signed
+by the node identity key. Acknowledges start before execution; idempotent on
+replay of the same proof, and refused `job_failed` once the job is terminal.
+The job must then be started within `TCDN_AI_PULL_START_TIMEOUT_SECONDS` (30 s)
+or it fails early and the hold is released.
+
+`POST /jobs/{job_id}/pull-fail` — the same signed claim proof, for a worker that
+started but cannot run the job. Fails the job once and releases the hold.
+
+`POST /jobs/{job_id}/pull-frames` — the streaming frame upload. The signed claim
+proof travels in headers (`X-TCDN-Node-Id`, `X-TCDN-Claim-Id`, `X-TCDN-Sent-At`,
+`X-TCDN-Signature`); the body is the same encoded frame sequence the push
+response carries (sealed token frames, then the signed final receipt). Frames
+are appended to a Redis stream as they arrive, so the gateway can start before
+the upload ends. Caps: `MAX_FRAME_BYTES` (8 MiB) per frame and
+`TCDN_AI_PULL_UPLOAD_MAX_BYTES` (4 MiB) over the whole decoded body; a stream
+nobody reads within `TCDN_AI_PULL_FRAME_BACKPRESSURE_SECONDS` (10 s), a stalled
+consumer, or a full stream is `503 pull_backpressure` with `Retry-After: 2`.
+A missing start ack is `409 pull_not_started`, a second upload
+`409 pull_upload_replayed`, and a malformed/missing final frame `422 bad_frame`
+with no stream left behind. This route is absent unless the transport is on.
 
 `POST /nodes/{node_id}/attestation-nonce` — API key; returns a single-use nonce.
 
@@ -175,10 +199,14 @@ All require the existing admin JWT.
   "pull": {…}, "unknown": {…}}, "health_source": "heartbeat_age",
   "heartbeat_timeout_seconds": 120, "pull_unverified": <registered pull>,
   "pull_runtime": {"parked", "active_parks", "capacity", "pool_size",
+  "frames_in_flight", "strikes", "backoff_seconds",
   "dispatch": {"p50_ms", "p95_ms", "samples", "default_in_use",
-  "skipped_parks", "early_failed_handoffs", …}}}`. Counts only; the public
-  status payload keeps its existing keys. `dispatch` uses the server-measured
-  enqueue→pop latency and the flagged 250 ms default until 20 samples.
+  "skipped_parks", "early_failed_handoffs", "backpressure_aborts",
+  "idle_timeouts", "strikes_recorded", …}}}`. Counts only; the public status
+  payload keeps its existing keys. `frames_in_flight` is a live count of frame
+  streams in Redis; `backpressure_aborts` and `idle_timeouts` are the F8
+  counters. `dispatch` uses the server-measured enqueue→pop latency and the
+  flagged 250 ms default until 20 samples.
 - `GET /admin/kill-switch` — `{"paused": bool, "state": {…}}`, the money-out
   switch every coordinator instance honours.
 - `POST /admin/kill-switch` with body `{"paused": true|false, "reason": "…"}` —
@@ -296,7 +324,14 @@ callers that require a canonical count.
 | `pull_start_timeout` | 409 | no start acknowledgement within `TCDN_AI_PULL_START_TIMEOUT_SECONDS`; the job is terminal and a late receipt is refused |
 | `pull_nonce_replayed` | 409 | the park nonce was already spent |
 | `stale_pull_request` | 400 | park `sent_at` is outside the 30 s skew window |
-| `pull_unverified` | — | scheduler rejection: pull nodes are excluded from verification until C4 |
+| `pull_unverified` | — | scheduler rejection: pull nodes are excluded from verification |
+| `pull_not_started` | 409 | frame upload before the start ack; no frame stream is created |
+| `pull_upload_replayed` | 409 | a second upload for the same job |
+| `pull_backpressure` | 503 | full stream, no consumer, or a stalled consumer; the upload is aborted |
+| `pull_upload_too_large` | 413 | decoded upload over `TCDN_AI_PULL_UPLOAD_MAX_BYTES` |
+| `bad_frame` | 413/422 | a frame over 8 MiB, or a malformed/missing final receipt |
+| `pull_claim_expired` | 409 | the handoff claim outlived `TCDN_AI_PULL_CLAIM_TTL_SECONDS` |
+| `bad_claim_proof` | 403 | the proof does not match this node's handoff `claim_id` |
 | `job_failed` | 409 | a receipt arrived for a job that already failed or expired |
 | `invalid_text_encoding` | 400 | the text contains an unpaired surrogate |
 | `unsupported_message_part` | 400 | tools, tool roles, named messages or non-text content parts |

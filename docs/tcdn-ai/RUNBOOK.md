@@ -62,6 +62,17 @@ The launcher generates the identity file with mode 0600 on first boot, pins the
 coordinator keys (verifying the bundle signature), registers, and serves TLS 1.3
 only. `--allow-plaintext-loopback` exists solely for local development.
 
+### NAT / no-inbound-port worker
+
+A worker behind NAT, CGNAT or a firewall can pull instead of serving an endpoint.
+It needs only outbound HTTPS to the coordinator, a `worker`-scope key and
+`TCDN_AI_WORKER_TRANSPORT=pull`; no certificate, public hostname or open port is
+required. The full procedure (clock skew, proxy idle limits, Redis-durability
+behaviour, connection budget and the `pull_runtime` fields to watch) is
+**§11 of `WORKER_NETWORKING.md`**. `scripts/worker.env.example` is the template.
+Do not carry confidential or verification work over pull; the scheduler rejects
+both by design.
+
 ## 3. Rotate coordinator keys
 
 1. `KeyRing.rotate()` (or restart with a new active key written by the secret

@@ -46,6 +46,26 @@ accepted HIGH plus no ZAP run against a live stack; and **7.1** `**VERIFIED**
 peer-to-peer swarm is not. **No status changes:** the cells are quoted exactly as
 `PUSH_CHECKLIST.md` has them.
 
+**Phase C4 — pull transport end to end (2026-11-28, branch
+`fix/tcdn-ai-phase-a`, unpushed).** The listener-less worker loop, streaming
+frame upload and gateway consumer now exist behind the same
+`TCDN_AI_PULL_TRANSPORT` flag (default **off**; off means the routes are absent).
+`scripts/ai_worker.py --transport pull` parks with jittered backoff, signs a
+start ack over `{job_id, claim_id}`, uploads the worker's sealed frames, and
+reports a job it cannot run; nothing listens. The gateway `XREAD`s the same
+sealed frames from Redis and produces the same SSE/JSON, gateway measurement and
+tokenizer-shadow row as push. Frames are bounded at 8 MiB each and 4 MiB per
+upload, and an unread or stalled stream is aborted `pull_backpressure`. A worker
+that dies after ack fails the job once (no re-offer, no billing); a replica can
+be killed while a worker is parked and it re-parks. The real Redis
+stop/start matrix passes for park, claim, upload and consume, and the canary
+scan is clean across completion, cancel, expiry, worker kill and replica kill.
+Admin status reports `frames_in_flight`, `backpressure_aborts` and
+`idle_timeouts` alongside strikes. Stock OpenAI-client runs (stream and
+non-stream) settle through Echo and through a real Ollama `qwen2.5:0.5b`
+engine. Still absent: verification or confidential work over pull, lease/requeue,
+and any `render.yaml` enablement.
+
 **Phase C3 — pull channel (2026-11-27, branch `fix/tcdn-ai-phase-a`, unpushed).**
 A Redis-backed park/claim/wake path now exists behind
 `TCDN_AI_PULL_TRANSPORT` (default **off**; off means the routes are absent).
