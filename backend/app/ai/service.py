@@ -260,9 +260,11 @@ class Coordinator:
         # Kept for the shared daily-cap counter (and for anything else that needs
         # cross-instance state); None in dev/test without Redis.
         self._redis = redis_client
-        # The frame stream shares the coordinator's normal client (it is not a
-        # blocking pop); without Redis there is no pull transport at all.
-        frames_redis = redis_client or getattr(pull_store, "redis", None)
+        # Frames are sealed binary, so the stream needs a client that does not
+        # decode responses (the coordinator's normal client does). The pull
+        # pool is already budgeted and is not the text client, so XADD/XREAD
+        # never touches request-path connections.
+        frames_redis = getattr(pull_store, "redis", None) or redis_client
         self.pull_frames = (
             PullFrameStream(frames_redis, settings)
             if frames_redis is not None

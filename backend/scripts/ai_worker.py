@@ -154,6 +154,7 @@ async def _register(
     api_key: str,
     models: dict[str, str],
     template: dict,
+    transport: str = "push",
 ) -> str:
     payload = {
         "identity_public_key": identity.identity_public_key,
@@ -167,6 +168,7 @@ async def _register(
         "confidentiality": template.get("confidentiality", Confidentiality.NONE.value),
         "software_version": "0.1.0",
         "endpoint": template.get("endpoint", ""),
+        "transport": transport,
     }
     envelope = {
         "payload": payload,
@@ -235,6 +237,7 @@ async def main_async(
         api_key=os.environ["TCDN_AI_WORKER_API_KEY"],
         models=models,
         template=template,
+        transport=args.transport,
     )
     agent.enable_reporting(
         os.environ["TCDN_AI_COORDINATOR_URL"], os.environ["TCDN_AI_WORKER_API_KEY"]
@@ -294,14 +297,51 @@ class KeyRingForCoordinator:
             self.ring.add_public(key["public_key"], key_id=key["key_id"])
 
 
+async def serve_agent(args, agent, *, tls_kwargs: dict) -> None:
+    """Run the transport the operator chose.
+
+    ``pull`` binds nothing: the worker only makes outbound park/ack/upload /
+    receipt requests. ``push`` keeps the existing TLS listener.
+    """
+    if args.transport == "pull":
+        from app.ai.pull_worker import PullWorker
+
+        await PullWorker(
+            agent=agent,
+            coordinator_url=os.environ["TCDN_AI_COORDINATOR_URL"],
+            api_key=os.environ["TCDN_AI_WORKER_API_KEY"],
+        ).run()
+        return
+
+    import uvicorn
+
+    config = uvicorn.Config(
+        create_worker_app(agent),
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        **tls_kwargs,
+    )
+    await uvicorn.Server(config).serve()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     # Workers serve the SDK directly, so binding all interfaces is the intended
     # production default; TLS is required unless the listener is loopback
     # (enforced below). Bandit B104 is therefore accepted by design.
+    # Pull workers bind nothing at all; push workers serve the SDK.
+    parser.add_argument(
+        "--transport",
+        choices=("push", "pull"),
+        default=os.environ.get("TCDN_AI_WORKER_TRANSPORT", "push"),
+        help="pull binds no listener (TCDN_AI_WORKER_TRANSPORT also works)",
+    )
     parser.add_argument("--host", default="0.0.0.0")  # nosec B104
     parser.add_argument("--port", type=int, default=9100)
-    parser.add_argument("--public-url", required=True, help="https URL the SDK reaches")
+    parser.add_argument(
+        "--public-url", default="", help="https URL the SDK reaches (push only)"
+    )
     parser.add_argument("--tls-cert")
     parser.add_argument("--tls-key")
     parser.add_argument("--allow-plaintext-loopback", action="store_true")
@@ -315,15 +355,21 @@ def main() -> None:
     args = parser.parse_args()
 
     settings = get_ai_settings()
-    if not args.tls_cert or not args.tls_key:
-        loopback = args.host in {"127.0.0.1", "localhost"}
-        if not (
-            args.allow_plaintext_loopback and loopback and not settings.is_production
-        ):
-            raise SystemExit(
-                "TLS is required: pass --tls-cert/--tls-key (plaintext is only allowed "
-                "for a loopback development listener with --allow-plaintext-loopback)"
-            )
+    if args.transport == "push":
+        if not args.public_url:
+            raise SystemExit("--public-url is required for a push worker")
+        if not args.tls_cert or not args.tls_key:
+            loopback = args.host in {"127.0.0.1", "localhost"}
+            if not (
+                args.allow_plaintext_loopback
+                and loopback
+                and not settings.is_production
+            ):
+                raise SystemExit(
+                    "TLS is required: pass --tls-cert/--tls-key (plaintext is only "
+                    "allowed for a loopback development listener with "
+                    "--allow-plaintext-loopback)"
+                )
 
     import ssl
 
@@ -359,14 +405,7 @@ def main() -> None:
         ``tests/test_ai_worker_launcher.py``.
         """
         agent = await main_async(args, heartbeat_interval=args.heartbeat_interval)
-        config = uvicorn.Config(
-            create_worker_app(agent),
-            host=args.host,
-            port=args.port,
-            log_level="info",
-            **tls_kwargs,
-        )
-        await uvicorn.Server(config).serve()
+        await serve_agent(args, agent, tls_kwargs=tls_kwargs)
 
     asyncio.run(_serve())
 

@@ -9,11 +9,15 @@ ones. Exact env vars are listed in ``_env`` and the run report.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -50,7 +54,9 @@ def _port() -> int:
         return sock.getsockname()[1]
 
 
-def _env(port: int, *, pool_size: int | None = 4) -> dict[str, str]:
+def _env(
+    port: int, *, pool_size: int | None = 4, key_file: str | None = None
+) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
         {
@@ -77,10 +83,16 @@ def _env(port: int, *, pool_size: int | None = 4) -> dict[str, str]:
     )
     if pool_size is not None:
         env["TCDN_AI_PULL_PARK_POOL_SIZE"] = str(pool_size)
+    if key_file is not None:
+        # Both replicas must sign with the same coordinator key, exactly as a
+        # deployment does when the keyring comes from the platform secret store.
+        env["TCDN_AI_COORDINATOR_KEY_FILE"] = key_file
     return env
 
 
-def _start(port: int, *, pool_size: int | None = 4) -> subprocess.Popen:
+def _start(
+    port: int, *, pool_size: int | None = 4, key_file: str | None = None
+) -> subprocess.Popen:
     return subprocess.Popen(
         [
             sys.executable,
@@ -95,7 +107,7 @@ def _start(port: int, *, pool_size: int | None = 4) -> subprocess.Popen:
             "warning",
         ],
         cwd=BACKEND,
-        env=_env(port, pool_size=pool_size),
+        env=_env(port, pool_size=pool_size, key_file=key_file),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -153,9 +165,13 @@ async def _seed():
         pull_gateway_idle_timeout_seconds=1.0,
     )
     store = PostgresStore(pool, settings)
-    coordinator = Coordinator(
-        store=store, keyring=KeyRing.generate("seed"), settings=settings
-    )
+    keyring = KeyRing.generate("seed")
+    key_dir = tempfile.mkdtemp(prefix="tcdn-ai-keyring-")
+    key_file = os.path.join(key_dir, "coordinator.json")
+    with open(key_file, "w", encoding="utf-8") as handle:
+        json.dump(keyring.to_secret(), handle)
+    os.chmod(key_file, stat.S_IRUSR | stat.S_IWUSR)
+    coordinator = Coordinator(store=store, keyring=keyring, settings=settings)
     account = str(uuid.uuid4())
     async with pool.acquire() as conn:
         await conn.execute(
@@ -211,6 +227,9 @@ async def _seed():
     return SimpleNamespace(
         redis=redis,
         pool=pool,
+        settings=settings,
+        key_file=key_file,
+        key_dir=key_dir,
         api_key=api_key,
         account=account,
         node=node,
@@ -227,11 +246,14 @@ async def _teardown(seed, clients, processes):
     await seed.redis.flushdb()
     await seed.redis.aclose()
     await seed.pool.close()
+    shutil.rmtree(seed.key_dir, ignore_errors=True)
 
 
 async def _boot(seed, *, count: int, pool_size: int | None):
     ports = [_port() for _ in range(count)]
-    processes = [_start(port, pool_size=pool_size) for port in ports]
+    processes = [
+        _start(port, pool_size=pool_size, key_file=seed.key_file) for port in ports
+    ]
     clients = [
         httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=15)
         for port in ports
@@ -249,7 +271,7 @@ async def _boot(seed, *, count: int, pool_size: int | None):
         clients=clients,
         procs=processes,
         ports=ports,
-        env=dict(_env(ports[0], pool_size=pool_size)),
+        env=dict(_env(ports[0], pool_size=pool_size, key_file=seed.key_file)),
     )
 
 
