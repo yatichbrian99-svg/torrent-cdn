@@ -168,7 +168,17 @@ class PullWorker:
         except Exception as exc:
             self.failures += 1
             logger.warning("pull job %s failed: %s", job_id, type(exc).__name__)
-            await self.report_failure(client, job_id, claim_id)
+            try:
+                await self.report_failure(client, job_id, claim_id)
+            except Exception as report_exc:
+                # Redis may be the thing that failed. The coordinator will fail
+                # the job on its own idle timer; the worker must keep parking
+                # instead of dying with the outage.
+                logger.warning(
+                    "pull fail report for %s failed: %s",
+                    job_id,
+                    type(report_exc).__name__,
+                )
             return
         self.jobs += 1
 
