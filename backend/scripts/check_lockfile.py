@@ -49,7 +49,9 @@ _SPECIFIER = re.compile(
     r"(?P<marker>\s*;.*)?$"
 )
 
-_LOCK_ENTRY = re.compile(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)==(?P<version>[^\s\\]+)\s*\\?$")
+_LOCK_ENTRY = re.compile(
+    r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)==(?P<version>[^\s\\]+)\s*\\?$"
+)
 
 _HASH = re.compile(r"--hash=sha256:[0-9a-f]{64}")
 
@@ -132,10 +134,20 @@ def _satisfies(version: str, spec: str) -> bool:
 
 
 def check(
-    requirements: Path, lock: Path, extra_lock: Path | None = None
+    requirements: Path,
+    lock: Path,
+    extra_lock: Path | None = None,
+    *,
+    extra_requirements: Path | None = None,
 ) -> list[str]:
     problems: list[str] = []
     wanted = parse_requirements(requirements)
+    # The isolated lock narrows the RUNTIME image, not whichever requirement
+    # file is being checked. CI also checks requirements-dev.txt, whose packages
+    # (openai/ruff/mypy) have nothing to do with the tokenizer lock.
+    extra_wanted = (
+        parse_requirements(extra_requirements) if extra_requirements else wanted
+    )
     versions, hashes = parse_lock(lock)
     if extra_lock is None:
         extra_versions: dict[str, str] = {}
@@ -156,11 +168,14 @@ def check(
             "a package may be installed by exactly one lock"
         )
 
+    extra_requirements_name = (
+        extra_requirements.name if extra_requirements is not None else requirements.name
+    )
     for name in sorted(extra_versions):
-        if name not in wanted:
+        if name not in extra_wanted:
             problems.append(
-                f"{name} is in {extra_lock.name} but not in {requirements.name}; "
-                "the extra lock may only narrow the image"
+                f"{name} is in {extra_lock.name} but not in "
+                f"{extra_requirements_name}; the extra lock may only narrow the image"
             )
 
     for name, spec in sorted(wanted.items()):
@@ -172,9 +187,13 @@ def check(
             source = lock.name
         else:
             where = (
-                f"{lock.name} or {extra_lock.name}" if extra_lock is not None else lock.name
+                f"{lock.name} or {extra_lock.name}"
+                if extra_lock is not None
+                else lock.name
             )
-            problems.append(f"{name} is in {requirements.name} but missing from {where}")
+            problems.append(
+                f"{name} is in {requirements.name} but missing from {where}"
+            )
             continue
         if spec and not spec.startswith("==") and not spec.startswith("==="):
             if not _satisfies(locked, spec):
@@ -190,7 +209,11 @@ def check(
 
     for source_name, source_versions, source_hashes in (
         (lock.name, versions, hashes),
-        (extra_lock.name if extra_lock is not None else None, extra_versions, extra_hashes),
+        (
+            extra_lock.name if extra_lock is not None else None,
+            extra_versions,
+            extra_hashes,
+        ),
     ):
         if source_name is None:
             continue
@@ -214,7 +237,9 @@ def check(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--requirements", type=Path, default=BACKEND / "requirements.txt")
+    parser.add_argument(
+        "--requirements", type=Path, default=BACKEND / "requirements.txt"
+    )
     parser.add_argument("--lock", type=Path, default=BACKEND / "requirements.lock")
     parser.add_argument(
         "--extra-lock",
@@ -227,15 +252,20 @@ def main(argv: list[str] | None = None) -> int:
     extra_lock = args.extra_lock
     if extra_lock is not None and str(extra_lock) == "":
         extra_lock = None
-    problems = check(args.requirements, args.lock, extra_lock)
+    problems = check(
+        args.requirements,
+        args.lock,
+        extra_lock,
+        extra_requirements=BACKEND / "requirements.txt"
+        if extra_lock is not None
+        else None,
+    )
     if problems:
         print(f"lockfile check FAILED ({len(problems)} problem(s)):", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 1
-    extra = (
-        f" + {extra_lock.name}" if extra_lock is not None else ""
-    )
+    extra = f" + {extra_lock.name}" if extra_lock is not None else ""
     print(
         f"lockfile check OK: {args.requirements.name}, {args.lock.name}{extra} agree, "
         "every entry hashed"

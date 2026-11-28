@@ -40,8 +40,26 @@ class TestTheCommittedLockfiles:
         assert problems == [], problems
 
     def test_the_dev_lock_agrees_with_requirements_dev(self):
+        # The tokenizer extra belongs to requirements.txt; checking the dev
+        # lock must not demand that openai/ruff/mypy lock it.
         problems = check_lockfile.check(
-            BACKEND / "requirements-dev.txt", DEV_LOCK
+            BACKEND / "requirements-dev.txt",
+            DEV_LOCK,
+            TOKENIZER_LOCK,
+            extra_requirements=BACKEND / "requirements.txt",
+        )
+        assert problems == [], problems
+
+    def test_the_tokenizer_extra_is_checked_against_runtime_not_dev(self):
+        problems = check_lockfile.check(
+            BACKEND / "requirements-dev.txt", DEV_LOCK, TOKENIZER_LOCK
+        )
+        assert any("tokenizers" in p and "requirements-dev.txt" in p for p in problems)
+        problems = check_lockfile.check(
+            BACKEND / "requirements-dev.txt",
+            DEV_LOCK,
+            TOKENIZER_LOCK,
+            extra_requirements=BACKEND / "requirements.txt",
         )
         assert problems == [], problems
 
@@ -90,7 +108,9 @@ class TestDriftIsCaught:
         return path
 
     def test_a_requirement_missing_from_the_lock_is_reported(self, tmp_path):
-        reqs = self._write(tmp_path, "requirements.txt", "fastapi>=0.104.1\nhttpx>=0.25.2\n")
+        reqs = self._write(
+            tmp_path, "requirements.txt", "fastapi>=0.104.1\nhttpx>=0.25.2\n"
+        )
         lock = self._write(
             tmp_path,
             "requirements.lock",
@@ -177,7 +197,9 @@ class TestMarkerAndCommentHandling:
 
     def test_pip_options_are_skipped(self, tmp_path):
         reqs = tmp_path / "requirements.txt"
-        reqs.write_text("-r other.txt\n--index-url https://example.invalid\nhttpx>=0.25\n")
+        reqs.write_text(
+            "-r other.txt\n--index-url https://example.invalid\nhttpx>=0.25\n"
+        )
         assert set(check_lockfile.parse_requirements(reqs)) == {"httpx"}
 
 
