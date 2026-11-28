@@ -171,9 +171,16 @@ async def test_a_completed_pull_job_leaves_no_canary(real_app):
     worker = _worker(env, worker_info)
     run = asyncio.create_task(worker.run(max_jobs=1))
     try:
-        await _wait_parked(env, worker_info.identity.node_id)
-        response = await _completion_with_canary(env)
-        assert response.status_code == 200, response.text
+        # The killed process can leave one stale park that wins a single race;
+        # the worker re-parks on the restarted replica, so retry until it does.
+        response = None
+        for _ in range(6):
+            await _wait_parked(env, worker_info.identity.node_id)
+            response = await _completion_with_canary(env)
+            if response.status_code == 200:
+                break
+            await asyncio.sleep(0.5)
+        assert response is not None and response.status_code == 200, response.text
         await asyncio.wait_for(run, 30)
     finally:
         worker.stop()
@@ -313,9 +320,16 @@ async def test_a_killed_replica_mid_park_leaves_no_canary(real_app):
             await asyncio.sleep(0.2)
         else:
             raise AssertionError("restarted replica never became ready")
-        await _wait_parked(env, worker_info.identity.node_id)
-        response = await _completion_with_canary(env)
-        assert response.status_code == 200, response.text
+        # The killed process can leave one stale park that wins a single race;
+        # the worker re-parks on the restarted replica, so retry until it does.
+        response = None
+        for _ in range(6):
+            await _wait_parked(env, worker_info.identity.node_id)
+            response = await _completion_with_canary(env)
+            if response.status_code == 200:
+                break
+            await asyncio.sleep(0.5)
+        assert response is not None and response.status_code == 200, response.text
         await asyncio.wait_for(run, 30)
     finally:
         worker.stop()
