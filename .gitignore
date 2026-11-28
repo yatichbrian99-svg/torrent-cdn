@@ -19,6 +19,12 @@ out/
 .env.*
 !.env.example
 
+# Credential files (deploy/mailflare/.credentials leaked this way once, via a
+# pushed stash-shaped branch, so name every form explicitly).
+deploy/**/.credentials
+**/.credentials
+*.credentials
+
 # Docker
 docker-data/
 
