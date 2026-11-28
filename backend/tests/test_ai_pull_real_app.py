@@ -63,6 +63,7 @@ def _env(
     profiles_json: str = "",
     artifact_dir: str = "",
     idle_seconds: float = 1.0,
+    overrides: dict[str, str] | None = None,
 ) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
@@ -110,6 +111,7 @@ def _start(
     profiles_json: str = "",
     artifact_dir: str = "",
     idle_seconds: float = 1.0,
+    overrides: dict[str, str] | None = None,
 ) -> subprocess.Popen:
     return subprocess.Popen(
         [
@@ -132,6 +134,7 @@ def _start(
             profiles_json=profiles_json,
             artifact_dir=artifact_dir,
             idle_seconds=idle_seconds,
+            overrides=overrides,
         ),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -304,7 +307,14 @@ async def _teardown(seed, clients, processes):
     shutil.rmtree(seed.key_dir, ignore_errors=True)
 
 
-async def _boot(seed, *, count: int, pool_size: int | None, idle_seconds: float = 1.0):
+async def _boot(
+    seed,
+    *,
+    count: int,
+    pool_size: int | None,
+    idle_seconds: float = 1.0,
+    overrides: dict[str, str] | None = None,
+):
     ports = [_port() for _ in range(count)]
     processes = [
         _start(
@@ -314,6 +324,7 @@ async def _boot(seed, *, count: int, pool_size: int | None, idle_seconds: float 
             profiles_json=seed.profile,
             artifact_dir=seed.artifact_dir,
             idle_seconds=idle_seconds,
+            overrides=overrides,
         )
         for port in ports
     ]
@@ -342,6 +353,7 @@ async def _boot(seed, *, count: int, pool_size: int | None, idle_seconds: float 
                 profiles_json=seed.profile,
                 artifact_dir=seed.artifact_dir,
                 idle_seconds=idle_seconds,
+                overrides=overrides,
             )
         ),
     )
