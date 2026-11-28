@@ -98,9 +98,18 @@ cannot override a policy the app can read.
 2. Confirm the policy by hand from a staging shell:
    `redis-cli -u "$TCDN_AI_REDIS_URL" CONFIG GET maxmemory-policy` →
    expect `noeviction`. If this answers "unknown command", see 1e.
-3. Add `TCDN_AI_REDIS_URL` and `TCDN_AI_PULL_TRANSPORT=true`; set
-   `TCDN_AI_PULL_PARK_POOL_SIZE=12` if the deployment will have two instances on
-   the free plan.
+3. Add exactly these env vars (nothing else is required, and `REDIS_URL` must
+   keep pointing at `torrentcdn-staging-redis`):
+
+   ```
+   TCDN_AI_REDIS_URL=<pull instance connection string>
+   TCDN_AI_PULL_TRANSPORT=true
+   TCDN_AI_PULL_PARK_POOL_SIZE=7        # two instances on the free plan: 2*7*1+10 = 24 each, 48 total
+   TCDN_AI_REDIS_MAX_CONNECTIONS=50     # the free plan's allowance
+   ```
+
+   Leave `TCDN_AI_REDIS_NOEVICTION_ACK` unset unless step 2 showed `CONFIG` is
+   refused (1e).
 4. Deploy. **Watch the boot log**: a refusal is an ERROR naming
    `TCDN_AI_REDIS_URL`, `TCDN_AI_REDIS_MAX_CONNECTIONS`,
    `TCDN_AI_PULL_PARK_POOL_SIZE` or `TCDN_AI_REDIS_NOEVICTION_ACK`. The app
@@ -109,7 +118,9 @@ cannot override a policy the app can read.
    (`scripts/ai_worker.py --transport pull --coordinator <staging url>`), then
    scale the web service to two instances.
 6. Run `backend/scripts/staging_smoke.py` (see §3) with the API key from
-   `scripts/staging_bootstrap.py`.
+   `scripts/staging_bootstrap.py`. On a pull-only stack it must end
+   `RESULT: PASS — 9/9 steps passed`; `--skip-pull` is for push-only stacks and
+   says so in the summary.
 7. Park/kill drill: kill the worker mid-park, confirm the API answers
    `pull_capacity` only when 10 parks are held on that instance, and that a
    killed replica's park is re-offered (the worker re-parks; nothing is
@@ -117,22 +128,28 @@ cannot override a policy the app can read.
 
 ## 3. Expected smoke output
 
-`staging_smoke.py` currently runs eight steps and prints one line each plus a
-verdict. On a healthy staging it ends with:
+`staging_smoke.py` runs nine steps and prints one line each plus a verdict. On a
+healthy pull-only staging it ends with:
 
 ```
-RESULT: PASS — 8/8 steps passed
+RESULT: PASS — 9/9 steps passed
 ```
 
 and the steps are, in order: `health`, `status`, `models`, `signup credit`,
 `chat (non-streaming)`, `chat (streaming)`, `balance and usage`,
-`ledger invariant` (or `[SKIP] 8. ledger invariant --skip-ledger was passed`,
-which is not a full pass).
+`ledger invariant`, `pull job`.
 
-**The pull case is not in the script yet.** R1 asks for a ninth step — park, run
-a job through the OpenAI gateway, settle — and it has not been written. Until
-it is, a PASS above proves the staging API works over **push**; it says nothing
-about the pull transport. Do not read 8/8 as pull coverage.
+The `pull job` step is the one that actually proves the pull transport: it
+requires `pull_runtime` in `/api/ai/v1/status`, at least one parked pull worker,
+and **no healthy push worker** (the client cannot choose a transport, so a
+healthy push fleet would make the choice a coin toss). It then runs one
+completion through the stock OpenAI client, waits for it to settle, and reads
+`ai_jobs.transport` from the database — it must be `'pull'` — plus that the job
+carries its customer ledger entry.
+
+On a push-only stack, pass `--skip-pull`; the summary then says the step was
+skipped instead of printing a verdict it did not earn. `--skip-ledger` does the
+same for step 8.
 
 ## 4. Rollback
 
