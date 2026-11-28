@@ -20,6 +20,7 @@
 #   bash backend/scripts/secret_scan.sh --full     # whole working tree (tracked + untracked, non-ignored)
 #   bash backend/scripts/secret_scan.sh --all-refs # every blob reachable from any remote-tracking ref
 #   bash backend/scripts/secret_scan.sh --pr-refs  # ...plus refs/pull/* and refs/pr/* (audits)
+#   bash backend/scripts/secret_scan.sh --revs "<args>" # scan `git rev-list --objects <args>` (pre-push)
 #   bash backend/scripts/secret_scan.sh --help
 #
 # Exit codes: 0 = clean, 1 = secrets found, 2 = usage error
@@ -82,6 +83,7 @@ case "${1:-}" in
   --full)    MODE="full" ;;
   --all-refs) MODE="all-refs" ;;
   --pr-refs)  MODE="pr-refs" ;;
+  --revs)     MODE="revs"; REVSET="${2:?--revs needs a rev-list argument}" ;;
   "")        BASE="origin/main" ;;
   --*)       echo "Unknown argument: $1 (try --full, --all-refs, --help, or a base ref)" >&2; exit 2 ;;
   *)         BASE="$1" ;;
@@ -170,6 +172,9 @@ else
       echo "No remote-tracking refs to scan — fetch first (git fetch --all)." >&2
       exit 2
     fi
+  elif [ "$MODE" = "revs" ]; then
+    REVS="$REVSET"
+    BASE="$REVSET"
   else
     if ! (cd "$REPO_ROOT" && git rev-parse --verify -q "$BASE" >/dev/null 2>&1); then
       if (cd "$REPO_ROOT" && git rev-parse --verify -q "HEAD^" >/dev/null 2>&1); then
@@ -225,6 +230,7 @@ fi
 case "$MODE" in
   full)     echo "[OK]  Secret scan clean — no high-signal secrets in the working tree ($SCANNED files)." ;;
   all-refs|pr-refs) echo "[OK]  Secret scan clean — no high-signal secrets in any blob reachable from $LABEL ($SCANNED blobs)." ;;
+  revs)     echo "[OK]  Secret scan clean — no high-signal secrets in objects matching ${BASE} ($SCANNED blobs)." ;;
   *)        echo "[OK]  Secret scan clean — no high-signal secrets in objects added since ${BASE} ($SCANNED blobs)." ;;
 esac
 exit 0
