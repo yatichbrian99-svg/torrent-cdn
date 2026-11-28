@@ -142,6 +142,26 @@ services:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a random value of 32+ characters}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       RESEND_FROM: ${RESEND_FROM:-TorrentCDN <notifications@torrentcdn.store>}
+      # Mail infrastructure (deploy/posta/). Empty = Resend path, unchanged.
+      # Posta runs as its OWN compose stack, so it is NOT reachable by service
+      # name from here: point POSTA_BASE_URL at the reverse-proxy URL
+      # (https://posta.torrentcdn.store), or, for a host-run backend,
+      # http://localhost:9000. See deploy/posta/docker-compose.yml.
+      MAIL_PROVIDER: ${MAIL_PROVIDER:-}
+      POSTA_BASE_URL: ${POSTA_BASE_URL:-}
+      POSTA_API_KEY: ${POSTA_API_KEY:-}
+      POSTA_WORKSPACE_ID: ${POSTA_WORKSPACE_ID:-}
+      # Finite by construction: connect + per-attempt deadline, so an
+      # unresponsive Posta cannot park a request (or a worker) indefinitely.
+      POSTA_TIMEOUT_SECONDS: ${POSTA_TIMEOUT_SECONDS:-10}
+      POSTA_CONNECT_TIMEOUT_SECONDS: ${POSTA_CONNECT_TIMEOUT_SECONDS:-5}
+      POSTA_REQUEST_DEADLINE_SECONDS: ${POSTA_REQUEST_DEADLINE_SECONDS:-15}
+      POSTA_MAX_ATTEMPTS: ${POSTA_MAX_ATTEMPTS:-3}
+      # Secret Posta signs ITS webhooks to us with (not Posta's own
+      # POSTA_INBOUND_WEBHOOK_SECRET, which authenticates mail INTO Posta).
+      MAIL_INBOUND_SIGNING_SECRET: ${MAIL_INBOUND_SIGNING_SECRET:-}
+      MAIL_INBOUND_ENABLED: ${MAIL_INBOUND_ENABLED:-true}
+      MAIL_FROM: ${MAIL_FROM:-}
       PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY:-sk_test_xxx}
       PAYSTACK_CURRENCY: ${PAYSTACK_CURRENCY:-KES}
       PAYSTACK_PLAN_PRO: ${PAYSTACK_PLAN_PRO:-PLN_pro_monthly}
@@ -169,6 +189,11 @@ services:
     # to the LAN/0.0.0.0.
     ports:
       - "127.0.0.1:8000:8000"
+    extra_hosts:
+      # Posta is its own compose stack publishing only on 127.0.0.1:9000, so
+      # POSTA_BASE_URL=http://host.docker.internal:9000 is how this container
+      # reaches it without exposing the Posta API to the network.
+      - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy
