@@ -93,6 +93,16 @@ def test_the_flag_absent_and_the_flag_false_are_the_same():
         assert decision.reason == "flag_off"
 
 
+def test_the_pull_flag_alone_mounts_nothing():
+    """A sub-flag is not the flag: pull needs ENABLE_TCDN_AI like everything else."""
+    decision = decide_ai_mount(
+        "development",
+        env={"TCDN_AI_PULL_TRANSPORT": "true", "TCDN_AI_REDIS_URL": "redis://x:6379/0"},
+    )
+    assert decision.enabled is False
+    assert decision.reason == "flag_off"
+
+
 def test_the_real_app_mounts_no_ai_route():
     from app.main import app
 
