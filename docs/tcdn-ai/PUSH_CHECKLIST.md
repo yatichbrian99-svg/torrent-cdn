@@ -4,6 +4,14 @@
 **Rule:** a row is `VERIFIED` only where a command or test was run and its output captured.
 Nothing here is inherited from an earlier report.
 
+**Current tree (2026-11-28).** The branch line above names two merged branches;
+neither is current work. The live branch is `fix/tcdn-ai-phase-a`, at `53ffd04`
+as draft PR #89 against `main`, with the Phase C5 commits applied on top
+locally. Phase C5 moved pull state to its own `noeviction` Redis
+(`TCDN_AI_REDIS_URL`, verified at startup) and capped the decoded output the
+push relay will serve (`worker_output_too_large`). **No row status changes:**
+those are transport and resource controls, not evidence about a checklist row.
+
 ---
 
 ## Summary
@@ -57,6 +65,20 @@ deploy this branch to a separate Render stack (own Postgres, own Key Value,
 production gates on, Paystack test keys). A green staging smoke run is **not**
 evidence for any row in this file and moved no count: every P1 row still needs
 what its Evidence column says it needs.
+
+**Recounted 2026-11-28** on `fix/tcdn-ai-phase-a` (Phase C5): parsing the
+summary table again gives the same **54 VERIFIED / 2 PARTIAL of 56 P1 rows**,
+and the P1 detail paragraph gives **47 clean / 7 qualified / 2 partial**. The
+two `PARTIAL` rows are unchanged and both are unchanged *in fact*, not merely
+in the table: **4.4** still has no live Paystack charge (owner credentials),
+and **6.1** is still gateway-mode only, because the sampler excludes pull
+nodes (`pull_unverified`). Row **3.4** is untouched: the pull transport is
+shipped and tested, but the row describes worker networking as a whole and no
+command in this phase re-measured its NAT/relay claims. Measured on this tree
+with real Postgres 16.4 + Redis 7.4.2, flag on: **965 passed / 6 skipped / 1
+timing flake** in the AI subset; without the service lanes the full suite is
+**1832 passed / 87 skipped / 0 failed**. No row was promoted on the strength of
+a transport change.
 
 **Recounted 2026-11-11** at `d14b211` (branch `fix/tcdn-ai-redis-replay-nonce`):
 parsing the tables again gives **54 VERIFIED / 2 PARTIAL of 56 P1 rows** — the same two,

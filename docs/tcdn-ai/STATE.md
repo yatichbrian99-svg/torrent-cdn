@@ -1,6 +1,10 @@
 # TCDN-AI — STATE (single source of truth)
 
-Last updated: **2026-11-27** (Phase B2 closure K1–K6 plus K5b/K3b: EOS delta
+Last updated: **2026-11-28** (Phase C5: pull state moved to a dedicated
+noeviction Redis with a startup policy gate, a decoded-output cap on the push
+relay, and a local CI runner; no billing, flag or deploy change)
+
+Previous: **2026-11-27** (Phase B2 closure K1–K6 plus K5b/K3b: EOS delta
 root-caused, `ai_jobs.dispatched_at` dispatch marker, shedding tokenizer gate,
 artifact-load hardening, container-proven image, isolated tokenizer lock,
 shadow skips for capacity refusals, admin error/skip breakdown; no billing
@@ -47,7 +51,7 @@ peer-to-peer swarm is not. **No status changes:** the cells are quoted exactly a
 `PUSH_CHECKLIST.md` has them.
 
 **Phase C4 — pull transport end to end (2026-11-28, branch
-`fix/tcdn-ai-phase-a`, unpushed).** The listener-less worker loop, streaming
+`fix/tcdn-ai-phase-a`, pushed as draft PR #89).** The listener-less worker loop, streaming
 frame upload and gateway consumer now exist behind the same
 `TCDN_AI_PULL_TRANSPORT` flag (default **off**; off means the routes are absent).
 `scripts/ai_worker.py --transport pull` parks with jittered backoff, signs a
@@ -65,6 +69,53 @@ Admin status reports `frames_in_flight`, `backpressure_aborts` and
 non-stream) settle through Echo and through a real Ollama `qwen2.5:0.5b`
 engine. Still absent: verification or confidential work over pull, lease/requeue,
 and any `render.yaml` enablement.
+
+*Correction (2026-11-28):* this paragraph used to call the branch "unpushed".
+It is pushed — `fix/tcdn-ai-phase-a` at `53ffd04`, opened as **draft PR #89**
+against `main` and deliberately left unmerged. The commits added after
+`53ffd04` by Phase C5 are local to the worktree until someone pushes them.
+
+**Phase C5 — pull state is not cache (2026-11-28, branch
+`fix/tcdn-ai-phase-a`, after `53ffd04`, unpushed).** Three closure items that
+change what a deployment must provide, and no change to how a job is priced:
+
+* **The pull store is its own Redis database.** `TCDN_AI_REDIS_URL` must be
+  set, and must not equal `REDIS_URL`: parks, claims, queue entries, frame
+  streams, strikes, nonces and tickets are live work, and the CDN's cache URL
+  is a database whose keys are allowed to disappear. The mount decision
+  refuses pull without it, naming both settings.
+* **Its eviction policy is verified at startup.** `CONFIG GET
+  maxmemory-policy` must answer `noeviction`; anything else refuses to boot
+  with an ERROR naming the setting, including `volatile-*` (a TTL does not stop
+  eviction before expiry, and a claim lives 900 s). A provider that forbids
+  `CONFIG` is supported through `TCDN_AI_REDIS_NOEVICTION_ACK=true`, which is
+  logged as an OPERATOR ASSERTION and cannot override a policy it can read.
+  Both Render spellings seen on this account are refused as shipped:
+  `render.yaml` declares `volatile-lru` for `torrentcdn-redis`, and the live
+  service reported `allkeys_lru` in the Nov 2026 inventory.
+* **The push relay bounds decoded output.** A worker that streams token frames
+  and never sends a receipt used to make the coordinator buffer an unbounded
+  completion. The cap is the smaller of 4 MiB (the pull upload cap) and
+  `max_tokens * 32` bytes, refuses with `worker_output_too_large`, and bills
+  nothing because no receipt is read.
+
+Making the pull store its own database also fixed a latent split: park keys
+were written through the coordinator's shared client while `BLPOP` read the
+pull client, so the two agreed only while both pointed at one database. Both of
+the store's pools now live on the pull URL, which is also why the G2 budget
+formula changed from `park_pool * workers + reserved` to
+`(park_pool + reserved) * workers` — the reserve is per process too.
+
+**Phase C5 measured (2026-11-28, this worktree).** Real Postgres 16.4 + Redis
+7.4.2, flag on: the AI subset (`tests/test_ai_*.py`, part3 coverage,
+authorization matrix) is **965 passed, 6 skipped, 1 flaky** — the flake is
+`test_ai_pull_real_app.py::test_the_default_pool_saturates_at_forty`, which
+passed standalone twice and is timing-bound (10 s deadline for 40 parks), not
+assertion-bound. Full suite without the service lanes: **1832 passed, 87
+skipped, 0 failed**. `ruff check`, `ruff format --check`, `mypy-ai.ini`,
+`dead_code_audit.py`, `sql_injection_audit.py`, `security_audit.py`,
+`check_lockfile.py` (runtime and dev), the full-tree secret scan and the
+blocking image build are all green locally.
 
 **Phase C3 — pull channel (2026-11-27, branch `fix/tcdn-ai-phase-a`, unpushed).**
 A Redis-backed park/claim/wake path now exists behind

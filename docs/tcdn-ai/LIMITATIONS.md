@@ -80,15 +80,23 @@ your deployment, the corresponding guarantee does not exist.
    connections; parks use a dedicated pool of 40, and parking is refused above
    that cap before a connection is taken. **The budget is per process.** The
    Dockerfile starts `gunicorn --workers $WEB_CONCURRENCY`, and each worker builds
-   its own park pool, so the fleet's park usage is
-   `TCDN_AI_PULL_PARK_POOL_SIZE * WEB_CONCURRENCY` plus
-   `TCDN_AI_REDIS_RESERVED_SHARED` (default 10) for tickets, nonces and rate
-   limits. When that sum exceeds `TCDN_AI_REDIS_MAX_CONNECTIONS` (default 50) the
-   mount decision refuses the AI surface at boot with an ERROR naming all four
-   settings, rather than mounting a deployment whose shared client would be the
-   first thing starved. Frame streams reuse the same dedicated pull pool (a
-   binary client, because sealed frames are bytes), so they add no connections
-   beyond that budget.
+   its own pools on `TCDN_AI_REDIS_URL`, so the fleet's usage is
+   `(TCDN_AI_PULL_PARK_POOL_SIZE + TCDN_AI_REDIS_RESERVED_SHARED) *
+   WEB_CONCURRENCY` — 50 per worker by default. When that sum exceeds
+   `TCDN_AI_REDIS_MAX_CONNECTIONS` (default 50) the mount decision refuses the AI
+   surface at boot with an ERROR naming all four settings, rather than mounting a
+   deployment whose non-blocking pool would be the first thing starved. (Before
+   C5 the reserve was budgeted once for the whole fleet and the formula was
+   `park_pool * workers + reserved`; two workers held 2 x reserve against a
+   budget of one. `render.yaml` pins `WEB_CONCURRENCY=1`, so the shipped
+   production shape fits exactly at 50/50.)
+   **Pull state is not in the CDN's Redis.** Parks, claims, queues, frame
+   streams, strikes and pull nonces live on `TCDN_AI_REDIS_URL`, which must
+   differ from `REDIS_URL` and must report `maxmemory-policy noeviction` at
+   startup (`TCDN_AI_REDIS_NOEVICTION_ACK=true` is the documented operator
+   assertion for a provider that forbids `CONFIG`). Both pools — parks and the
+   non-blocking reserve — are built on that URL, so frame streams add no
+   connections beyond the budget above.
 6. **Admin surface shares the backend listener.** It is protected by the existing
    admin JWT and cannot be reached with an AI key, but the prompt asked for a
    separate listener or strong separation. Network-level separation is a follow-up.
