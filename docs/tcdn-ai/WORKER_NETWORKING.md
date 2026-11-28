@@ -92,7 +92,7 @@ counters). The public `/api/ai/v1/status` payload keeps its old keys.
 | `ai:pull:queue:{node_id}:{park_id}` | sealed job JSON, list | `TCDN_AI_PULL_QUEUE_TTL_SECONDS` (60) |
 | `ai:pull:nonce:{node_id}:{nonce}` | replay marker | `TCDN_AI_PULL_NONCE_TTL_SECONDS` (120) |
 | `ai:pull:claimed:{job_id}` / `started:{job_id}` | handoff/start markers | queue TTL |
-| `ai:pull:frames:{job_id}` | sealed frame stream (token frames + final receipt) | `TCDN_AI_PULL_FRAME_TTL_SECONDS` (120) |
+| `ai:pull:frames:{job_id}` | sealed frame stream (token frames + final receipt) | `TCDN_AI_PULL_FRAME_TTL_SECONDS` (300) |
 | `ai:pull:frames:progress:{job_id}` | last time the gateway read the stream | frame TTL |
 | `ai:pull:inflight:{node_id}:{park_id}` | popped-but-unclaimed handoff | park TTL |
 | `ai:pull:strikes:{node_id}` / `backoff:{node_id}` | consecutive start-window failures / suppression deadline | backoff cap (300 s) |

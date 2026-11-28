@@ -72,7 +72,7 @@ your deployment, the corresponding guarantee does not exist.
    dials the worker itself), **excluded from verification** (the scheduler rejects
    pull nodes and the admin report counts them as unverified), and the frame
    upload is bounded rather than lossless: 8 MiB per frame, 4 MiB per decoded
-   upload, and a 10 s consumer-read deadline. A worker that stalls past those
+   upload, and a 5 s consumer-read deadline. A worker that stalls past those
    bounds is aborted `pull_backpressure`; Redis is the only frame store, so a
    Redis restart loses an in-flight completion (the job fails at the idle/start
    bound with no billing, and the worker re-parks). Nothing is re-offered.

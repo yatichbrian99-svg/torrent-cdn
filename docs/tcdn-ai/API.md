@@ -162,7 +162,7 @@ response carries (sealed token frames, then the signed final receipt). Frames
 are appended to a Redis stream as they arrive, so the gateway can start before
 the upload ends. Caps: `MAX_FRAME_BYTES` (8 MiB) per frame and
 `TCDN_AI_PULL_UPLOAD_MAX_BYTES` (4 MiB) over the whole decoded body; a stream
-nobody reads within `TCDN_AI_PULL_FRAME_BACKPRESSURE_SECONDS` (10 s), a stalled
+nobody reads within `TCDN_AI_PULL_FRAME_BACKPRESSURE_SECONDS` (5 s), a stalled
 consumer, or a full stream is `503 pull_backpressure` with `Retry-After: 2`.
 A missing start ack is `409 pull_not_started`, a second upload
 `409 pull_upload_replayed`, and a malformed/missing final frame `422 bad_frame`
