@@ -43,12 +43,60 @@ def _write(root: str, relpath: str, content: str) -> str:
 
 
 def test_sql_injection_audit_is_clean():
-    """The whole app tree must be parameterized (scanner exits 0)."""
+    """Everything that runs SQL must be parameterized — the whole backend tree.
+
+    The root is ``backend/``, not ``backend/app/``: ops and bootstrap scripts open
+    connections to the same database, so leaving them out of the gate left a hole a
+    reviewer had to notice by hand. Widening it surfaced one real identifier
+    interpolation (``scripts/canary_scan.py``, now a reviewed exemption) and five
+    prose false positives the Gate B rule now ignores.
+    """
     assert os.path.isfile(AUDIT_SCRIPT), f"audit script missing: {AUDIT_SCRIPT}"
-    result = _run_audit(APP_DIR)
+    result = _run_audit(BACKEND_DIR)
     assert result.returncode == 0, (
         "SQL injection audit failed:\n" + result.stdout + result.stderr
     )
+    # The exclusions are part of the claim, so they must be visible in the output.
+    assert "excluded dir:  tests/" in result.stdout
+    assert "scripts/break_tests.py" in result.stdout
+    assert "not covered" in result.stdout
+
+
+def test_the_audit_covers_scripts_and_not_only_the_app(tmp_path):
+    """Proof of scope: an f-string query in ``scripts/`` is a finding.
+
+    Before the root moved, `backend/scripts/**` was invisible to this gate.
+    """
+    _write(tmp_path, "app/__init__.py", "")
+    _write(
+        tmp_path,
+        "scripts/ops_thing.py",
+        textwrap.dedent(
+            """\
+            async def bad(conn, table):
+                return await conn.fetch(f"SELECT * FROM {table} WHERE id = 1")
+            """
+        ),
+    )
+    result = _run_audit(str(tmp_path))
+    assert result.returncode == 1, result.stdout
+    assert "ops_thing.py:2" in result.stdout
+
+
+def test_a_stale_exemption_fails_the_run(tmp_path):
+    """An exemption whose site stopped offending must be removed, not left behind."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sqli_audit", AUDIT_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    # Point the exemption table at a line that cannot produce a finding.
+    module.EXEMPTIONS = {("scripts/cleanish.py", 99): "stale on purpose"}
+    _write(tmp_path, "scripts/cleanish.py", "async def ok(conn):\n    return await conn.fetch('SELECT 1')\n")
+    findings = module.audit_tree(str(tmp_path))
+    assert any("stale exemption" in f for f in findings), findings
 
 
 def test_audit_accepts_legitimate_patterns():

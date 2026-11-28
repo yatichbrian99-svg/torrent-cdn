@@ -8,11 +8,23 @@ Exit codes:
 
 ## The one exception, and its conditions
 
-Alert **40018 ("SQL Injection")** is accepted at *rule* level — not for a fixed
-list of URLs — because the rule matches a response *shape*, not a query, and it
-moves between endpoints from run to run while its `evidence` stays empty.
-Accepting it by path meant the gate went red whenever the scanner happened to
-pick a different route.
+Alert **40018 ("SQL Injection")** is accepted for **five named paths only**
+(`ACCEPTED_PATHS`), each with an instance ceiling, and the acceptance **expires**
+(see `ACCEPTED_UNTIL` and `ACCEPTED_STORE_SHA256`). It is a scoped exception with
+an end date, not a standing rule waiver: a new path, one more instance than was
+recorded, a changed `app/ai/store.py`, or a run after the review date all fail the
+job and force a re-review.
+
+Accepted paths and ceilings are the highest per-path counts observed across the
+runs this review covers (`docs/tcdn-ai/SQLI_40018.md` records each run):
+
+| Path | Ceiling |
+|---|---|
+| `/api/ai/v1/placements` | 5 |
+| `/api/ai/v1/attestations` | 1 |
+| `/api/ai/v1/jobs/<job_id>/ack` | 1 |
+| `/api/ai/v1/nodes/register` | 1 |
+| `/api/live/heartbeat` | 1 |
 
 An instance is accepted **only if all of these hold**; any failure keeps it in
 the HIGH bucket and the job fails:
@@ -59,11 +71,13 @@ Stdlib only.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import re
 import sys
 import urllib.parse
+from datetime import date
 
 RISK = {"3": "HIGH", "2": "MEDIUM", "1": "LOW", "0": "INFO"}
 ORDER = ("HIGH", "MEDIUM", "LOW", "INFO")
@@ -71,10 +85,34 @@ ORDER = ("HIGH", "MEDIUM", "LOW", "INFO")
 #: ("the scan produced no evidence"), never a silent pass.
 EXPECTED = ("unauth", "auth", "auth-ai")
 
-#: The only HIGH alert this gate can accept, and only under the three conditions
-#: documented above.
+#: The only HIGH alert this gate can accept, and only under the conditions above.
 ACCEPTED_PLUGIN = "40018"
 ACCEPTED_EVIDENCE_DOC = "docs/tcdn-ai/LEVEL1_EXCEPTIONS.md"
+
+#: The exact paths this alert has ever been observed on, with the highest number
+#: of instances seen on that path in a single run. Keyed by regex because ZAP
+#: requests real URLs (`/jobs/<id>/ack`), not FastAPI templates. Anything not
+#: matched here — or matched but over its ceiling — is a new observation and
+#: fails the job. Widening this map is a review decision, not a build fix.
+ACCEPTED_PATHS: tuple[tuple[str, int], ...] = (
+    (r"^/api/ai/v1/placements$", 5),
+    (r"^/api/ai/v1/attestations$", 1),
+    (r"^/api/ai/v1/jobs/[^/]+/ack$", 1),
+    (r"^/api/ai/v1/nodes/register$", 1),
+    (r"^/api/live/heartbeat$", 1),
+)
+
+#: Hard expiry: 60 days after the 2026-11-16 review that scoped this exception.
+#: Every run after this date fails until the exception is re-reviewed, whether or
+#: not anything changed — an exception nobody re-reads is a waiver.
+ACCEPTED_UNTIL = "2027-01-15"
+
+#: SHA-256 of `backend/app/ai/store.py` at review time. The static AST gate and the
+#: binding proof both reason about this file, so a change to it invalidates the
+#: evidence and forces a re-review even inside the 60-day window. The digest is a
+#: tripwire, not a security control: it makes "nobody noticed the queries changed"
+#: impossible.
+ACCEPTED_STORE_SHA256 = "42a4eba036b7db9b411000fc4444c13aacfd9fc81739aa2ebe82840f0876ef64"
 
 
 def load(path: pathlib.Path) -> dict:
@@ -152,6 +190,31 @@ def _requests_on(path: str, tally: dict[str, dict[str, int]]) -> int:
     )
 
 
+def reviewed_ceiling(path: str) -> int | None:
+    """Instance ceiling for a reviewed path, or None if the path is new."""
+    for pattern, ceiling in ACCEPTED_PATHS:
+        if re.match(pattern, path):
+            return ceiling
+    return None
+
+
+def policy_failures(today: str, store_digest: str) -> list[str]:
+    """Reasons the exception as a whole has lapsed (empty list = still valid)."""
+    reasons: list[str] = []
+    if today >= ACCEPTED_UNTIL:
+        reasons.append(
+            f"the 40018 exception expired on {ACCEPTED_UNTIL} (today is {today}) — "
+            "re-review the five reviewed paths and set a new date"
+        )
+    if store_digest != ACCEPTED_STORE_SHA256:
+        reasons.append(
+            "backend/app/ai/store.py changed since the review "
+            f"({store_digest[:12]} != {ACCEPTED_STORE_SHA256[:12]}) — replay the "
+            "binding proof and re-review before accepting this alert again"
+        )
+    return reasons
+
+
 def acceptance_reasons(
     instance: dict, tally: dict[str, dict[str, int]]
 ) -> list[str]:
@@ -163,6 +226,11 @@ def acceptance_reasons(
     if instance["evidence"]:
         reasons.append(f"scanner captured evidence: {instance['evidence'][:80]!r}")
     path = _path_of(instance["url"])
+    if reviewed_ceiling(path) is None:
+        reasons.append(
+            "path is outside the five reviewed paths — a new observation needs a "
+            "review, not a wider exception"
+        )
     fives = _fives_on(path, tally)
     if fives:
         reasons.append(f"{fives} 5xx response(s) on this path in the same run")
@@ -184,7 +252,29 @@ def main() -> None:
         default=[],
         help="auth proxy log(s) for the 5xx / DB-error conditions (repeatable)",
     )
+    parser.add_argument(
+        "--store-path",
+        default="backend/app/ai/store.py",
+        help="file whose digest the exception is pinned to (re-review tripwire)",
+    )
+    parser.add_argument(
+        "--today",
+        default="",
+        help="ISO date to evaluate the expiry against (default: today)",
+    )
     args = parser.parse_args()
+
+    today = args.today or date.today().isoformat()
+    store_path = pathlib.Path(args.store_path)
+    if not store_path.exists():
+        print(
+            f"[FAIL] no file at {store_path} — the exception's re-review tripwire "
+            "cannot be checked, so nothing may be accepted",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    store_digest = hashlib.sha256(store_path.read_bytes()).hexdigest()
+    lapsed = policy_failures(today, store_digest)
 
     proxy_paths = [pathlib.Path(p) for p in args.proxy_log]
     if not proxy_paths:
@@ -305,11 +395,42 @@ def main() -> None:
         lines.append(f"| HIGH accepted ({ACCEPTED_PLUGIN}, conditions met) | {accepted_instances} instance(s) |")
     lines.append("")
 
+    # The exception is scoped and dated: print what it covers and when it ends,
+    # so the artifact carries the policy rather than only its outcome.
+    accepted_by_path: dict[str, int] = {}
+    for _mode, group in accepted_rows:
+        for instance in group["accepted"]:
+            path = _path_of(instance["url"])
+            accepted_by_path[path] = accepted_by_path.get(path, 0) + 1
+    over_ceiling = [
+        f"{path}: {count} instance(s) this run, recorded ceiling {reviewed_ceiling(path)}"
+        for path, count in sorted(accepted_by_path.items())
+        if reviewed_ceiling(path) is not None and count > reviewed_ceiling(path)
+    ]
+
+    lines.append("## Exception scope")
+    lines.append("")
+    lines.append("| Path | Ceiling | Accepted this run |")
+    lines.append("|---|---|---|")
+    for pattern, ceiling in ACCEPTED_PATHS:
+        seen = sum(
+            count for path, count in accepted_by_path.items() if re.match(pattern, path)
+        )
+        lines.append(f"| `{pattern}` | {ceiling} | {seen} |")
+    lines.append("")
+    lines.append(
+        f"Review expiry **{ACCEPTED_UNTIL}** (evaluated against {today}); pinned to "
+        f"`app/ai/store.py` = `{ACCEPTED_STORE_SHA256[:12]}…` "
+        f"(this run: `{store_digest[:12]}…`). A new path, one more instance than its "
+        "ceiling, a changed store file or a run after the expiry fails this job."
+    )
+    lines.append("")
+
     summary = "\n".join(lines)
     pathlib.Path(args.out).write_text(summary + "\n")
     print(summary)
 
-    if totals["HIGH"]:
+    if totals["HIGH"] or lapsed or over_ceiling:
         print(
             f"[FAIL] {totals['HIGH']} HIGH alert type(s) not covered by the documented "
             "exception — the job fails, nothing suppressed",
@@ -319,6 +440,10 @@ def main() -> None:
             print(f"  {mode}: {row['alert']} ({row['plugin']}) on {row['urls'][:3]}", file=sys.stderr)
         for reason in rejected_reasons:
             print(f"    reason: {reason}", file=sys.stderr)
+        for reason in lapsed:
+            print(f"    exception: {reason}", file=sys.stderr)
+        for row in over_ceiling:
+            print(f"    over ceiling: {row}", file=sys.stderr)
         raise SystemExit(1)
     if alerts_written == 0:
         print(
