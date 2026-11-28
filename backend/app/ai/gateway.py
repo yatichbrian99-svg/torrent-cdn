@@ -511,8 +511,8 @@ class Gateway:
                     code="no_worker_endpoint",
                 )
         except BaseException as exc:
-            await self.coordinator.abandon_placement(
-                placement.job_id, reason=getattr(exc, "code", type(exc).__name__)
+            await self._abandon_pre_dispatch(
+                placement.job_id, getattr(exc, "code", type(exc).__name__)
             )
             raise
 
@@ -571,15 +571,12 @@ class Gateway:
                     ticket.node_id, placement.job_id, worker_payload
                 )
             except BaseException as exc:
-                await self.coordinator.abandon_placement(
-                    placement.job_id,
-                    reason=getattr(exc, "code", type(exc).__name__),
+                await self._abandon_pre_dispatch(
+                    placement.job_id, getattr(exc, "code", type(exc).__name__)
                 )
                 raise
             if not claimed:
-                await self.coordinator.abandon_placement(
-                    placement.job_id, reason="pull_claim_missed"
-                )
+                await self._abandon_pre_dispatch(placement.job_id, "pull_claim_missed")
                 raise UnavailableError(
                     "the parked worker could not be handed this job",
                     code="pull_handoff_failed",
@@ -767,6 +764,15 @@ class Gateway:
                 elif frame.kind == FINAL_FRAME:
                     # The receipt carries no prompt or output content.
                     yield ("final", json.loads(frame.body.decode("utf-8")))
+
+    async def _abandon_pre_dispatch(self, job_id: str, reason: str) -> None:
+        """The one gateway call site for releasing a hold before dispatch.
+
+        A failure before ``dispatched_at`` is set may release the hold; after
+        it, ``abandon_placement`` refuses and the sweep owns the job (K2).
+        Keeping the call in one helper makes that invariant auditable.
+        """
+        await self.coordinator.abandon_placement(job_id, reason=reason)
 
     async def _pull_events(
         self, job_id: str, w2c: bytes

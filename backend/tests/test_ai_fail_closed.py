@@ -248,7 +248,10 @@ class TestAbandonIsPreDispatchOnly:
         # Single-use: a second dispatch of the same job cannot succeed.
         assert await ai_env.coordinator.mark_dispatched(placement.job_id) is False
 
-        assert await ai_env.coordinator.abandon_placement(placement.job_id, "late") is False
+        assert (
+            await ai_env.coordinator.abandon_placement(placement.job_id, "late")
+            is False
+        )
         row = await ai_env.store.get_job(placement.job_id)
         assert row.status == "placed"
         assert row.dispatched_at is not None
@@ -310,7 +313,10 @@ class TestAbandonIsPreDispatchOnly:
         )
         await ai_env.coordinator.mark_dispatched(placement.job_id)
 
-        assert await ai_env.coordinator.abandon_placement(placement.job_id, "late") is False
+        assert (
+            await ai_env.coordinator.abandon_placement(placement.job_id, "late")
+            is False
+        )
 
         # The worker never reports; time moves past the TTL.
         stored_now = int(ai_env.store._clock())
@@ -339,7 +345,9 @@ class TestAbandonIsPreDispatchOnly:
 
         row = await ai_env.store.get_job(placed.job_id)
         assert row.dispatched_at is not None
-        assert await ai_env.coordinator.abandon_placement(placed.job_id, "late") is False
+        assert (
+            await ai_env.coordinator.abandon_placement(placed.job_id, "late") is False
+        )
 
     def test_the_only_call_site_is_before_dispatch(self):
         """Structural proof, not a promise: the call is above every send.
@@ -361,7 +369,11 @@ class TestAbandonIsPreDispatchOnly:
             node.lineno
             for node in ast.walk(tree)
             if isinstance(node, ast.Call)
-            and getattr(node.func, "attr", "") == "abandon_placement"
+            and getattr(node.func, "attr", "")
+            in {
+                "abandon_placement",
+                "_abandon_pre_dispatch",
+            }
         ]
         dispatch_lines = [
             node.lineno
@@ -390,7 +402,10 @@ class TestAbandonIsPreDispatchOnly:
                 if "abandon_placement(" in line:
                     call_sites.setdefault(path.name, []).append(number)
         assert set(call_sites) == {"gateway.py", "service.py"}, call_sites
-        # service.py holds the definition; gateway.py holds the one call.
+        # service.py holds the definition; gateway.py keeps exactly one direct
+        # call, inside `_abandon_pre_dispatch`, which every pre-send failure
+        # uses. The AST check above proves that helper is called before the
+        # frame send.
         assert len(call_sites["gateway.py"]) == 1
 
 
