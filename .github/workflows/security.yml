@@ -453,6 +453,10 @@ jobs:
         env:
           JWT_SECRET: "ci-test-secret-that-is-at-least-32-chars!!"
           APP_ENV: "development"
+          # The branch's AI tests are flag-on by design and self-skip only when
+          # the surface is off; run them, as the local full suite does, instead
+          # of silently skipping the feature.
+          ENABLE_TCDN_AI: "true"
 
   # ── Static audit (no infra required) ──
   static-audit:
