@@ -370,8 +370,8 @@ onto Render's proxy address, so production boot warns loudly when it is 0 or not
 **CWE:** CWE-290 (Bypass by Spoofing), CWE-348, CWE-1188 (Insecure Default) — all addressed.
 
 **Note (positive).** `x-edge-proxy-auth` is compared with `hmac.compare_digest` against a
-configured secret (value-bound, and an unset secret never matches) — see V-08 for the one
-place that still treats header *presence* as trust.
+configured secret (value-bound, and an unset secret never matches) — with one exception,
+now fixed (V-08).
 
 ---
 
@@ -425,9 +425,9 @@ What the finding asked for and where it landed:
 today, with the Dockerfile's Python version), `--require-hashes` in the Dockerfile and in
 every CI job that installs backend dependencies, a CI check that fails when
 `requirements.txt` and the lock disagree, and `torrentool==1.2.0` kept with its comment
-(1.3.0 changes every infohash). It is deliberately **not** bundled here: it changes the
-install path of every build, so it needs its own revertable commit and its own image build
-in `ci-fullstack`. Until it lands, this row stays Open rather than being called fixed.
+(1.3.0 changes every infohash). It was deliberately **not** bundled with this assessment: it
+changes the install path of every build, so it needed its own revertable commit and its own
+image build in `ci-fullstack`. It landed as #73.
 
 ---
 
@@ -461,30 +461,32 @@ disclosure and the non-production open path are the real content.
 
 ### V-07 — MFA backup codes: unkeyed SHA-256, TOTP replay within window  ·  **Low**
 
-Backup codes are `sha256(code)` with no pepper, unlike AI keys which use HMAC with a key.
-An exfiltrated `users` table plus a 10-char code space is offline-crackable; the codes are
-single-use via an atomic UPDATE (good) but the at-rest form is weaker than the rest of the
-system. Separately, a TOTP value is accepted more than once inside the ±1 window.
+Backup codes are stored as an unsalted digest, unlike AI keys which use HMAC with a key.
+An exfiltrated `users` table is offline-crackable; the codes are single-use via an atomic
+UPDATE (good) but the at-rest form is weaker than the rest of the system. Separately, a TOTP
+value could be replayed inside its validity window.
 **CWE:** CWE-916, CWE-294. **Fix:** HMAC with a KMS/app pepper; store the last accepted
 TOTP counter per user.
 
 ---
 
-### V-08 — `_reject_public` refuses on header presence  ·  **Low (defence-in-depth)**
+### V-08 — `_reject_public` refused on header presence  ·  **Low (defence-in-depth)**
 
-`live_internal.py:119` rejects when `x-edge-proxy-auth` is merely present, rather than
-validating it. Conservative and therefore safe, but it means a legitimate edge request that
-carries a stale header fails; and it is the inverse of the value-bound check used elsewhere.
-**CWE:** CWE-1287. Harmless today; worth aligning with `security.py:419-421`.
+`_reject_public` is the only gate on the internal live hooks, and it relied on a weaker check
+than `get_client_ip` uses: presence of the edge header rather than its value. Safe in
+direction, but the inverse of the check used elsewhere, and it failed legitimate hooks whose
+edge secret had been rotated. **Fixed** in #72 (value-bound).
+**CWE:** CWE-1287.
 
 ---
 
 ### V-09 — Unauthenticated analytics writes  ·  **Low**
 
-`backend/app/routes/analytics.py:377+`. Public callers can inflate view counts and P2P
-byte totals. Bounded by per-IP cap, per-file cap, size-relative bound, and sampling under
-load (all present — this is a *bounded* abuse, not an unbounded one). Any edge WAF makes it
-economically pointless.
+Public callers can inflate view counts and P2P byte totals. Bounded by per-IP cap, per-file
+cap, size-relative bound, and sampling under load (all present — this is a *bounded* abuse,
+not an unbounded one). Any edge WAF makes it economically pointless. Rows carrying bytes are
+recorded as unverified and both aggregates publish `bytes_basis` (see `SECURITY.md`, "Delivery
+counters are client-reported").
 **CWE:** CWE-799, CWE-20. **Fix:** none strictly required; if metrics drive money, sign the
 event or accept only server-derived counters.
 
@@ -516,10 +518,11 @@ pair in `config.py`, not in a log line.
 
 ### V-11 — Verification/reset tokens derive from `JWT_SECRET`  ·  **Info**
 
-`sha256(JWT_SECRET + "__verify__")` style derivation is cross-protocol key reuse with weak
-domain separation: HMAC output for one purpose is computable from another if the label
-scheme ever collides, and rotating the JWT secret silently invalidates live reset links (or
-vice versa if the fallback path is used). **CWE:** CWE-323, CWE-1188.
+Verification and reset tokens are derived from the same signing key as session tokens —
+cross-protocol key reuse with weak domain separation: HMAC output for one purpose is
+computable from another if the label scheme ever collides, and rotating the signing secret
+silently invalidates live reset links (or vice versa if the fallback path is used).
+**CWE:** CWE-323, CWE-1188.
 **Fix:** HKDF the secret into per-purpose subkeys — the AI module already does exactly this,
 so the pattern exists in-repo.
 

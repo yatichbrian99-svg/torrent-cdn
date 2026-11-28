@@ -131,16 +131,16 @@ anything. It is not a one-commit item.
 | Finding | Status | Evidence |
 |---|---|---|
 | V-01 admin dependency accepts CDN API keys | **fixed** | `require_admin_jwt` (`a427120`), tested `tests/test_admin_jwt_only.py` |
-| V-02 share quota non-atomic | **fixed** | `app/routes/files.py:754-762` |
+| V-02 share quota non-atomic | **fixed** | `app/routes/files.py` — one conditional `UPDATE … RETURNING` |
 | V-03 client IP from a client-supplied XFF entry | **fixed** | `850b434`; hop-count resolver, tests `tests/test_proxy_hops.py` |
-| V-04 dependencies not pinned/hashed | **open** | `backend/requirements.txt` has one `==` and no hashes; `constraints.txt` is floors only |
+| V-04 dependencies not pinned/hashed | **fixed** | hash-locked lockfiles, `--require-hashes` everywhere (#73), drift gate in `backend-lint` |
 | V-05 actions pinned by tag | **fixed** | `34a4a77`, `tests/test_workflow_pinning.py` |
-| V-06 hook secret: constant-time / query string / fail-open | **partial** | constant-time done (`0dca920`); still `?secret=` (A-06); fail-closed in production (`live_internal.py:123-131`) |
-| V-07 backup codes unkeyed SHA-256 | **fixed** | `86e0287` — HKDF-keyed HMAC, legacy hashes verify and upgrade; TOTP step claimed |
-| V-08 `_reject_public` refuses on header presence | **fixed** | `85d6ba6` — value-bound comparison; presence fallback only when no secret is set |
+| V-06 hook secret: constant-time / query string / fail-open | **partial** | constant-time done (`0dca920`); still `?secret=` (A-06); fail-closed in production (`live_internal.py`) |
+| V-07 backup codes stored as an unsalted digest | **fixed** | `86e0287` — HKDF-keyed HMAC, legacy hashes verify and upgrade; a replayed TOTP step is refused |
+| V-08 `_reject_public` refused on header presence | **fixed** | `85d6ba6`, completed in #72 — value-bound comparison; presence fallback only when no secret is set |
 | V-09 unauthenticated analytics writes | **accepted** | display-only counters, bounds tested in `tests/test_analytics.py`; reopens if they ever price anything |
 | V-10 `/auth/setup` self-promotion | **fixed** | token required (`a45e5f1`) + preview guard (`6fed27c`) |
-| V-11 verify/reset secrets derived from `JWT_SECRET` | **fixed** | `ef6393b` — HKDF per-purpose keys (`app/keyderivation.py`) |
+| V-11 verify/reset secrets derived from the signing key | **fixed** | `ef6393b` — HKDF per-purpose keys (`app/keyderivation.py`) |
 | V-12 in-process fallbacks | **open (info)** | now logged; see gap 5 |
 | V-13 audit archives in `dist/` | **fixed** | `1d52f5d` — `dist/` ignored, no zip tracked |
 | V-14 `minioadmin` default in compose | **fixed** | `cf2c79b` — `MINIO_ROOT_USER` required; the app-level default is still A-09 |
