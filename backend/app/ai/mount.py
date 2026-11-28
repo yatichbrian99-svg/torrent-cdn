@@ -134,7 +134,7 @@ def decide_ai_mount(
             detail=detail,
         )
 
-    if not settings.is_ai_enabled_for_host(host_env):
+    if not settings.is_ai_enabled_for_host(host_env, env=source):
         names = _unmet_mount_settings(settings, host_env)
         detail = (
             "TCDN-AI is enabled but this host cannot mount it, so the API stays "

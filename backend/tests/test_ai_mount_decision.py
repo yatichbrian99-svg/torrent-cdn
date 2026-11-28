@@ -67,13 +67,17 @@ class TestMatrix:
 
         with caplog.at_level(logging.WARNING):
             decision = decide_ai_mount(
-                "production", env={"ENABLE_TCDN_AI": ""}, settings_getter=must_not_be_called
+                "production",
+                env={"ENABLE_TCDN_AI": ""},
+                settings_getter=must_not_be_called,
             )
 
         assert decision.enabled is False
         assert decision.reason == "flag_off"
         assert decision.log_level == "none"
-        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert not [
+            record for record in caplog.records if record.levelno >= logging.WARNING
+        ]
         assert _cdn_routes_present()
 
     def test_production_flag_on_without_redis_or_opt_in_is_unmounted_with_an_error(

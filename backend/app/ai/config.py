@@ -469,7 +469,9 @@ class AISettings(BaseSettings):
                 )
         return self
 
-    def is_ai_enabled_for_host(self, host_env: str) -> bool:
+    def is_ai_enabled_for_host(
+        self, host_env: str, *, env: Mapping[str, str] | None = None
+    ) -> bool:
         """Feature-flag decision used by the host app (main.py).
 
         The gate is ENABLE_TCDN_AI (default off). When off, the host app does not
@@ -481,7 +483,7 @@ class AISettings(BaseSettings):
         production deployment and keeps AI routes off rather than silently falling
         back to development defaults.
         """
-        if not ai_flag_enabled():
+        if not ai_flag_enabled(env):
             return False
         if host_env == "production":
             if self.environment != "production":

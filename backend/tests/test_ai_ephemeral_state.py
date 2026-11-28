@@ -68,6 +68,12 @@ def _coordinator(settings: AISettings, *, redis_client=None) -> Coordinator:
 
 
 class TestProductionGate:
+    @pytest.fixture(autouse=True)
+    def _flag_on(self, monkeypatch):
+        # These rules bind only when the feature is on. Do not make the result
+        # depend on whether the developer/CI shell exported the flag.
+        monkeypatch.setenv("ENABLE_TCDN_AI", "true")
+
     def test_boot_is_refused_without_redis_or_opt_in(self, monkeypatch):
         monkeypatch.delenv("REDIS_URL", raising=False)
         with pytest.raises(ValueError) as excinfo:
@@ -135,9 +141,10 @@ class TestTheGateIsScopedToTheFeature:
 
         monkeypatch.setenv("ENABLE_TCDN_AI", "yes")
         assert ai_flag_enabled() is True
-        assert AISettings(environment="development").is_ai_enabled_for_host(
-            "production"
-        ) is False  # AI env is still development: production stays unmounted
+        assert (
+            AISettings(environment="development").is_ai_enabled_for_host("production")
+            is False
+        )  # AI env is still development: production stays unmounted
 
 
 class TestPosture:
