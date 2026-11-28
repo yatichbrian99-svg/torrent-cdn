@@ -106,9 +106,11 @@ formula changed twice: from `park_pool * workers + reserved` to
 `(park_pool + reserved) * workers` (the reserve is per process too), and then
 to `2 * park_pool * workers` after a real 40-park run showed that a smaller
 side pool starves the fleet (36 of 40 parks reached the nonce stage within the
-parks' own 10 s window). `TCDN_AI_REDIS_MAX_CONNECTIONS` defaulted to 50 before
-that measurement and is 100 now; a 50-connection plan needs
-`TCDN_AI_PULL_PARK_POOL_SIZE=25`.
+parks' own 10 s window), and finally to `2 * park_pool * workers + reserve`
+when the ruling restored the reserve to the formula. The defaults are sized to
+the plan production runs on: `TCDN_AI_PULL_PARK_POOL_SIZE=20` and
+`TCDN_AI_REDIS_MAX_CONNECTIONS=50`, so 2 × 20 × 1 worker + 10 reserve = 50,
+exactly the free plan's allowance.
 
 **Phase C5 measured (2026-11-28, this worktree).** Real Postgres 16.4 + Redis
 7.4.2, flag on: the AI subset (`tests/test_ai_*.py`, part3 coverage,

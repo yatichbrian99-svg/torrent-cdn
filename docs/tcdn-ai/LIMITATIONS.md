@@ -77,22 +77,23 @@ your deployment, the corresponding guarantee does not exist.
    Redis restart loses an in-flight completion (the job fails at the idle/start
    bound with no billing, and the worker re-parks). Nothing is re-offered.
    Redis connection budget: the free Render Key Value plan allows 50
-   connections; parks use a dedicated pool of 40, and parking is refused above
+   connections; parks use a dedicated pool of 20, and parking is refused above
    that cap before a connection is taken. **The budget is per process.** The
    Dockerfile starts `gunicorn --workers $WEB_CONCURRENCY`, and each worker builds
    its own pools on `TCDN_AI_REDIS_URL`, and both pools are the same size, so
-   the fleet's usage is `2 * TCDN_AI_PULL_PARK_POOL_SIZE * WEB_CONCURRENCY` —
-   80 per worker with the default pool of 40. When that exceeds
-   `TCDN_AI_REDIS_MAX_CONNECTIONS` (default 100 since C5) the mount decision
-   refuses the AI surface at boot with an ERROR naming the settings, rather than
-   mounting a deployment whose pools would starve each other. The side pool is
-   not smaller on purpose: with 40 parks and a 10-connection side pool only 36
-   of 40 parks reached the nonce stage inside the parks' own 10 s window, because
-   every park also uses the side pool before and after its blocking pop. A
-   50-connection plan (Render free Key Value) therefore needs
-   `TCDN_AI_PULL_PARK_POOL_SIZE=25` or less; `render.yaml` pins
-   `WEB_CONCURRENCY=1` and sets no pool size, so the shipped production shape is
-   one instance at 80 connections.
+   the fleet's usage is `2 * TCDN_AI_PULL_PARK_POOL_SIZE * WEB_CONCURRENCY +
+   TCDN_AI_REDIS_RESERVED_SHARED` — **50** in production's shape
+   (2 × 20 × 1 + 10). When that exceeds `TCDN_AI_REDIS_MAX_CONNECTIONS`
+   (default **50**, the free plan's limit) the mount decision refuses the AI
+   surface at boot with an ERROR naming the settings, rather than mounting a
+   deployment whose pools would starve each other. The side pool is not smaller
+   on purpose: with 40 parks and a 10-connection side pool only 36 of 40 parks
+   reached the nonce stage inside the parks' own 10 s window, because every park
+   also uses the side pool before and after its blocking pop. So the defaults fit
+   the free plan exactly, and anything larger needs a matching limit: two
+   workers need `TCDN_AI_REDIS_MAX_CONNECTIONS=90` (2 × 20 × 2 + 10), and a
+   4-worker fleet needs 170. `render.yaml` pins `WEB_CONCURRENCY=1` and sets no
+   pool size, so the shipped production shape is one instance at 50 connections.
    **Pull state is not in the CDN's Redis.** Parks, claims, queues, frame
    streams, strikes and pull nonces live on `TCDN_AI_REDIS_URL`, which must
    differ from `REDIS_URL` and must report `maxmemory-policy noeviction` at

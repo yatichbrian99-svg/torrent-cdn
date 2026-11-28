@@ -55,28 +55,29 @@ the staging Redis.
 `REDIS_URL` keeps pointing at `torrentcdn-staging-redis`: tickets, nonces and
 rate limits still live there, and the mount decision requires both.
 
-**1c. Shrink the pools, because the budget is per process per instance.** The
+**1c. Check the pools, because the budget is per process per instance.** The
 free Key Value plan allows **50 connections** (docs/tcdn-ai/LIMITATIONS.md).
 The store builds two pools of the same size on that URL (parks, and everything
 non-blocking), so the mount check is:
 
 ```
-2 * pull_park_pool_size * WEB_CONCURRENCY * instances
-  <=  TCDN_AI_REDIS_MAX_CONNECTIONS      # default 100
+2 * TCDN_AI_PULL_PARK_POOL_SIZE * WEB_CONCURRENCY + TCDN_AI_REDIS_RESERVED_SHARED
+  <=  TCDN_AI_REDIS_MAX_CONNECTIONS      # default 50
 ```
 
 | Shape | Arithmetic | Verdict |
 |---|---|---|
-| defaults, 1 instance | 2 × 40 × 1 × 1 = **80** | fits (production's shape) |
-| defaults, 50-connection plan | 2 × 40 × 1 = **80** | refused (80 > 50) |
-| park 25, 50-connection plan | 2 × 25 × 1 = **50** | fits |
-| park 12, 2 instances, 50 | 2 × 12 × 1 × 2 = **48** | fits, 12 parks per instance |
+| defaults, 1 instance | 2 × 20 × 1 + 10 = **50** | fits exactly (production's shape) |
+| defaults, 2 workers | 2 × 20 × 2 + 10 = **90** | refused (90 > 50) |
+| park 10, 2 workers | 2 × 10 × 2 + 10 = **50** | fits |
+| park 12, 2 instances, 1 worker each | 34 per instance, **68 total** | each instance passes its own check, the 50-connection plan does not |
 
-So a two-instance staging on the free plan needs
-`TCDN_AI_PULL_PARK_POOL_SIZE=12` (or less) — which also caps each instance at 12
-concurrent parks. A paid Key Value plan with a higher connection limit removes
-the constraint; **the connection allowance of Render's paid Key Value plans was
-not measured here (unknown).**
+The mount check is per instance, so a two-instance staging also has to fit the
+*sum*: on the free plan that means `TCDN_AI_PULL_PARK_POOL_SIZE=7` or less per
+instance (2 × 7 × 1 + 10 = 24 each, 48 together) — which also caps each
+instance at 7 concurrent parks. A paid Key Value plan with a higher connection
+limit removes the constraint; **the connection allowance of Render's paid Key
+Value plans was not measured here (unknown).**
 
 **1d. Two instances.** `numInstances: 2` on the web service is a paid-plan
 feature on Render. Staging's web service is `plan: free` today; **whether the

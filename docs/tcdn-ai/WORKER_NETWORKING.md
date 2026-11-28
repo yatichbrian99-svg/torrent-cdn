@@ -173,12 +173,13 @@ for push and for compatibility).
 A blocking pop holds one connection per parked worker. The plan in
 `render.yaml` is Render Key Value **free** (25 MB), whose documented limit is
 **50 connections** (`render.com/docs/compute-plans`, Key Value tab). C3 uses a
-**dedicated bounded pool** (`TCDN_AI_PULL_PARK_POOL_SIZE`, default **40**) and a
+**dedicated bounded pool** (`TCDN_AI_PULL_PARK_POOL_SIZE`, default **20**) and a
 per-instance parked cap (`TCDN_AI_PULL_MAX_PARKED_PER_INSTANCE`, default 200)
-that is lowered to the pool size, i.e. **40**. Above the cap, parking returns 503
-**before** a connection is taken. The remaining ~10 connections are for the
-shared client (tickets, nonces, rate limits); a live test holds all 40 park
-slots and proves the shared client still answers.
+that is lowered to the pool size, i.e. **20**. Above the cap, parking returns 503
+**before** a connection is taken. A second, non-blocking pool of the same size
+serves tickets, nonces and rate limits on the pull store, so one worker holds
+2 × 20 + 10 reserve = 50 connections — the whole free-plan budget. A live test
+holds every park slot and proves the shared client still answers.
 
 Privacy invariant: only ciphertext sealed to the node's session key may be
 written to a queue; plaintext must never touch Redis or Postgres, and no key is
@@ -299,11 +300,13 @@ This is the operational procedure for a worker with no reachable inbound port
    the start/idle bound with no billing. This is the intended at-most-once
    trade-off, not a retry queue.
 6. **Connection budget.** Parks and frame streams share the dedicated pull pool
-   (`TCDN_AI_PULL_PARK_POOL_SIZE`, default 40). Each gunicorn/uvicorn worker
-   process builds its own pool; the fleet uses
-   `pool * WEB_CONCURRENCY + TCDN_AI_REDIS_RESERVED_SHARED` connections against
-   `TCDN_AI_REDIS_MAX_CONNECTIONS` (free Render Key Value: 50). The mount
-   decision refuses to boot when that sum is over budget.
+   (`TCDN_AI_PULL_PARK_POOL_SIZE`, default 20) and the non-blocking side pool,
+   which is sized to the same number. Each gunicorn/uvicorn worker process
+   builds both pools; the fleet uses
+   `2 * pool * WEB_CONCURRENCY + TCDN_AI_REDIS_RESERVED_SHARED` connections
+   against `TCDN_AI_REDIS_MAX_CONNECTIONS` (default 50, the free Render Key
+   Value limit). The mount decision refuses to boot when that sum is over
+   budget — production's shape is 2 × 20 × 1 + 10 = 50.
 7. **Verify.** Watch `GET /api/ai/v1/admin/workers` → `pull_runtime`: `parked`
    should be 1 per idle worker, `frames_in_flight` should return to 0 after each
    job, and `dispatch.idle_timeouts` / `backpressure_aborts` should stay flat.

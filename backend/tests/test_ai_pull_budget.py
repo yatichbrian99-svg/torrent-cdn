@@ -51,12 +51,21 @@ def test_the_documented_transport_switch_is_read(monkeypatch):
 
 def test_budget_property_multiplies_both_pools_by_the_worker_count():
     settings = _mountable(AISettings())
-    # Both pools live in each process and are the same size (C5/L4 measured that
-    # a smaller non-blocking pool starves the park fleet), so 80 per worker.
-    assert settings.pull_redis_budget(1) == 80
-    assert settings.pull_redis_budget(2) == 160
-    assert settings.redis_max_connections == 100
+    # 2 * pool * workers + reserve. Both pools live in each process and are the
+    # same size (C5 measured that a smaller non-blocking pool starves the park
+    # fleet), so the default 20-park pool is 40 per worker plus 10 reserve.
+    assert settings.pull_park_pool_size == 20
+    assert settings.pull_redis_budget(1) == 50
+    assert settings.pull_redis_budget(2) == 90
+    assert settings.redis_max_connections == 50
     assert settings.redis_reserved_shared == 10
+
+
+def test_production_one_worker_fits_the_free_plan_exactly():
+    """The defaults must fit the plan production runs on: 50 == 50."""
+    settings = _mountable(AISettings())
+    assert settings.pull_redis_budget(1) == 50
+    assert settings.pull_redis_budget_problem(1) is None
 
 
 def test_default_pool_fits_one_worker_and_mounts():
@@ -81,25 +90,26 @@ def test_two_workers_with_the_default_pool_is_refused_by_name(caplog):
     assert "WEB_CONCURRENCY" in errors[0].getMessage()
 
 
-def test_a_smaller_pool_fits_the_same_fleet():
-    # (20 park + 20 side) x 2 workers = 80 <= 100.
-    settings = _mountable(AISettings(pull_park_pool_size=20))
+def test_a_smaller_pool_fits_the_same_fleet_on_a_bigger_plan():
+    # 2 x 20 x 2 workers + 10 reserve = 90, which fits a 90-connection plan and
+    # not the default 50.
+    settings = _mountable(AISettings(pull_park_pool_size=20, redis_max_connections=90))
     decision = _decide(settings, workers="2")
     assert decision.enabled is True
 
 
 def test_a_connection_budget_below_two_pools_is_refused():
-    # A 50-connection plan (Render free Key Value) with the default 40-park pool
-    # needs 80; the deployment must be told to shrink the pool instead.
-    settings = _mountable(AISettings(redis_max_connections=50))
+    # A 40-park pool on the 50-connection plan needs 90; the deployment must be
+    # told to shrink the pool instead.
+    settings = _mountable(AISettings(pull_park_pool_size=40, redis_max_connections=50))
     decision = _decide(settings, workers="1")
     assert decision.enabled is False
     assert "TCDN_AI_REDIS_RESERVED_SHARED" in decision.settings
 
 
 def test_a_larger_max_connection_budget_accepts_more_workers():
-    # 4 workers x (40 park + 40 side) = 320, so the budget has to say 320.
-    settings = _mountable(AISettings(redis_max_connections=320))
+    # 2 x 20 x 4 workers + 10 reserve = 170, so the budget has to say 170.
+    settings = _mountable(AISettings(redis_max_connections=170))
     decision = _decide(settings, workers="4")
     assert decision.enabled is True
 

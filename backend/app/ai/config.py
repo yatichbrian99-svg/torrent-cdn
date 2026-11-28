@@ -213,8 +213,10 @@ class AISettings(BaseSettings):
     )
     #: Dedicated connection pool for blocking parks. A parked worker holds one
     #: connection for the whole long-poll, so this pool is separate from the
-    #: client every ticket/nonce/rate-limit path uses.
-    pull_park_pool_size: int = Field(default=40, ge=1, le=500)
+    #: client every ticket/nonce/rate-limit path uses. Default 20: the smallest
+    #: value that still parks a useful fleet on the 50-connection Render Key
+    #: Value plan, whose arithmetic is 2 x 20 x 1 worker + 10 reserve = 50.
+    pull_park_pool_size: int = Field(default=20, ge=1, le=500)
     #: Per-instance parked cap. The effective cap is the smaller of this and
     #: ``pull_park_pool_size``: a park above the pool size would wait for a
     #: connection instead of being refused, which is not a park.
@@ -251,11 +253,11 @@ class AISettings(BaseSettings):
     # needs, would exceed the instance's cap: the first casualty of exhaustion
     # is ticket/nonce/rate-limit traffic, not parking. The Render Key Value
     # free plan allows 50 connections (docs/tcdn-ai/LIMITATIONS.md).
-    #: Default raised from 50 in C5 after measuring that the non-blocking pool
-    #: must be as large as the park pool (see ``pull_shared_pool_size``). A
-    #: 50-connection plan (Render free Key Value) still works: set
-    #: ``TCDN_AI_PULL_PARK_POOL_SIZE`` to 25 or less so 2 x pool <= 50.
-    redis_max_connections: int = Field(default=100, ge=1)
+    #: Default 50 matches the Render Key Value free plan, so the defaults fit
+    #: the plan this service actually runs on: 2 x 20 park/side connections x 1
+    #: worker + 10 reserve = 50. A bigger plan raises this; more workers or a
+    #: bigger pool must raise it too, or the mount decision refuses the surface.
+    redis_max_connections: int = Field(default=50, ge=1)
     #: Kept for the mount message and for operators who want a smaller side
     #: pool than the park pool. It no longer caps the side pool's size: a
     #: smaller side pool is what starved 40 parks in the measurement above.
@@ -549,13 +551,16 @@ class AISettings(BaseSettings):
     def pull_redis_budget(self, web_concurrency: int) -> int:
         """Connections the pull store holds with every worker's pools full.
 
-        Both pools are per process, so both scale with WEB_CONCURRENCY. The
-        earlier formula counted the shared pool once for the whole fleet, which
-        understated a multi-worker deployment: two workers held 2 x reserve but
-        the check only budgeted one.
+        The ruled formula: ``2 * pool * WEB_CONCURRENCY + reserve``. Both pools
+        are per process (the park pool and the non-blocking side pool, which is
+        sized to the park pool because a smaller one starves the parks), so both
+        scale with the worker count; the reserve covers connections that are not
+        part of either pool.
+
+        Production arithmetic (one worker, defaults): 2 x 20 x 1 + 10 = 50.
         """
         per_process = self.pull_park_pool_size + self.pull_shared_pool_size
-        return per_process * max(1, web_concurrency)
+        return per_process * max(1, web_concurrency) + self.redis_reserved_shared
 
     def pull_redis_budget_problem(self, web_concurrency: int) -> str | None:
         """Why the fleet's pull budget does not fit, or None when it does."""
@@ -563,8 +568,9 @@ class AISettings(BaseSettings):
         if used <= self.redis_max_connections:
             return None
         return (
-            "(TCDN_AI_PULL_PARK_POOL_SIZE + TCDN_AI_REDIS_RESERVED_SHARED) * "
-            "WEB_CONCURRENCY exceeds TCDN_AI_REDIS_MAX_CONNECTIONS "
+            "2 * TCDN_AI_PULL_PARK_POOL_SIZE * WEB_CONCURRENCY + "
+            "TCDN_AI_REDIS_RESERVED_SHARED exceeds "
+            "TCDN_AI_REDIS_MAX_CONNECTIONS "
             f"({used} > {self.redis_max_connections}). Lower "
             "TCDN_AI_PULL_PARK_POOL_SIZE or raise "
             "TCDN_AI_REDIS_MAX_CONNECTIONS"
