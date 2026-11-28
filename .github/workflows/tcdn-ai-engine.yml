@@ -95,6 +95,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install --require-hashes -r requirements.lock
           pip install --require-hashes -r requirements-dev.lock
+          # Real-engine counting needs the pinned tokenizer as well.
+          pip install --require-hashes --no-deps -r requirements-tokenizers.lock
 
       # Pinned to a concrete upstream tag (the release asset is .tar.zst; the
       # newer `ollama.com/download/...tgz` path 404s). Bumping this is a

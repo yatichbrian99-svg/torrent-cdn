@@ -433,6 +433,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install --require-hashes -r requirements.lock
           pip install --require-hashes -r requirements-dev.lock
+          # The tokenizer is a runtime-only, isolated lock; without it the AI
+          # mount refuses and every shadow/admin test errors at setup.
+          pip install --require-hashes --no-deps -r requirements-tokenizers.lock
 
       # Fails if the backend SOURCE or IaC references the dead
       # api.torrentcdn.store host (no DNS record — the docs BASE_URL once
