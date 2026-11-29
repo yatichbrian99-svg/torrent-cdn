@@ -39,8 +39,12 @@ class _Settings:
 
 
 @pytest.mark.asyncio
-async def test_a_saturated_pool_on_a_frame_read_is_a_stable_code():
+async def test_a_burst_of_pool_waits_polls_instead_of_killing_the_stream():
+    # A poll with no free connection is "no frames this tick"; the gateway polls
+    # again. Only a run of failures is a store outage.
     stream = PullFrameStream(_Exhausted(), _Settings())
+    for _ in range(stream.MAX_READ_FAILURES):
+        assert await stream.read("job", "0-0") == []
     with pytest.raises(UnavailableError) as caught:
         await stream.read("job", "0-0")
     assert caught.value.code == "pull_frame_store_unavailable"

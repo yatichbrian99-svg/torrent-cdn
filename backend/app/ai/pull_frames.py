@@ -28,10 +28,16 @@ FIELD = b"frame"
 class PullFrameStream:
     """A bounded, expiring stream per job, with a consumer-progress marker."""
 
+    #: Consecutive failed polls tolerated before the stream is declared broken.
+    #: At the default 50 ms poll that is one second of "no connection right
+    #: now", which a burst can produce; a real outage outlives it.
+    MAX_READ_FAILURES = 20
+
     def __init__(self, redis: Any, settings: Any, *, clock=time.time) -> None:
         self.redis = redis
         self.settings = settings
         self._clock = clock
+        self._read_failures = 0
 
     @staticmethod
     def _key(job_id: str) -> str:
@@ -126,11 +132,19 @@ class PullFrameStream:
             )
         except Exception as exc:
             note_redis_failure("pull_frame_read", job_id, exc)
+            # A poll that cannot get a connection is not a broken stream yet:
+            # it is the same answer as "no frames this tick", and the gateway
+            # polls again. Only a run of failures (a real outage) ends the
+            # stream, with the stable code the upload path uses.
+            self._read_failures += 1
+            if self._read_failures <= self.MAX_READ_FAILURES:
+                return []
             raise UnavailableError(
                 "the pull frame store is unavailable",
                 code="pull_frame_store_unavailable",
                 details={"retry_after": 1},
             ) from exc
+        self._read_failures = 0
         if not response:
             return []
         await self.mark_consumer(job_id)
