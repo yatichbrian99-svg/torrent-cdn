@@ -12,6 +12,7 @@ this test starts a worker listener.
 from __future__ import annotations
 
 import asyncio
+import pathlib
 import os
 import time
 from types import SimpleNamespace
@@ -110,17 +111,26 @@ async def _wait_parked(env, node_id: str, timeout=10.0) -> None:
     # fixture exposes it as ``pull_redis`` and older doubles keep ``redis``.
     client = getattr(env, "pull_redis", None) or env.redis
     deadline = time.monotonic() + timeout
+    last_error = "none"
     while time.monotonic() < deadline:
         try:
             if await client.exists(f"ai:pull:park:{node_id}"):
                 return
-        except Exception:
+            last_error = "key absent"
+        except Exception as exc:
             # A client whose pool still holds a connection to a Redis that was
             # just restarted raises here; that is "not parked yet", not a
             # verdict about the worker.
-            pass
+            last_error = type(exc).__name__
         await asyncio.sleep(0.05)
-    raise AssertionError("worker never parked")
+    tails = []
+    for index, proc in enumerate(getattr(env, "procs", []) or []):
+        path = getattr(proc, "log_path", None)
+        if path:
+            tails.append(f"--- app {index} ({path}) ---\n" + pathlib.Path(path).read_text(errors="replace")[-3000:])
+    raise AssertionError(
+        f"worker never parked (last check: {last_error})\n" + "\n".join(tails)
+    )
 
 
 async def _completion(env, prompt: str):

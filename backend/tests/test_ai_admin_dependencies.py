@@ -60,6 +60,8 @@ ADMIN_CALLS: list[tuple[str, str, dict | None]] = [
     ("GET", "/api/ai/v1/admin/kill-switch", None),
     # Ephemeral-store posture (C4): admin-only, authenticated like the rest.
     ("GET", "/api/ai/v1/admin/stores", None),
+    # Verification coverage (C6b/Part 3): sampled, completed, lost-by-reason.
+    ("GET", "/api/ai/v1/admin/verification-coverage", None),
     # Canonical-count shadow aggregates (B2): read-only, admin-only.
     ("GET", "/api/ai/v1/admin/tokenizer-shadow", None),
     # Push/pull worker health (C2/P4): admin-only, public status keeps its keys.

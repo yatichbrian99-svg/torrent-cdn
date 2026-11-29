@@ -124,7 +124,13 @@ def _start(
     idle_seconds: float = 1.0,
     overrides: dict[str, str] | None = None,
 ) -> subprocess.Popen:
-    return subprocess.Popen(
+    # A PIPE nobody reads is a deadlock: the app blocks on its 64 KB buffer
+    # once an outage makes it log a few hundred lines, and then it stops
+    # answering the very request the test is waiting for ("worker never
+    # parked" after a Redis restart). A file keeps every line for the
+    # early-exit message and never fills.
+    handle, log_path = tempfile.mkstemp(prefix="tcdn-app-", suffix=".log")
+    process = subprocess.Popen(
         [
             sys.executable,
             "-m",
@@ -147,10 +153,13 @@ def _start(
             idle_seconds=idle_seconds,
             overrides=overrides,
         ),
-        stdout=subprocess.PIPE,
+        stdout=handle,
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
+    os.close(handle)
+    process.log_path = log_path  # type: ignore[attr-defined]
+    return process
 
 
 def _stop(process: subprocess.Popen) -> None:
@@ -169,7 +178,7 @@ async def _ready(port: int, process: subprocess.Popen, timeout=40.0) -> None:
     async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
         while time.monotonic() < deadline:
             if process.poll() is not None:
-                out = process.stdout.read().decode() if process.stdout else ""
+                out = Path(process.log_path).read_text(errors="replace")
                 raise AssertionError(f"app exited:\n{out}")
             try:
                 response = await client.get("/api/ai/v1/status")

@@ -345,23 +345,36 @@ class TestRedisFailOpen:
         database = importlib.reload(database)
         monkeypatch.setattr(database, "redis_client", None)
 
-        captured = {}
+        captured: dict = {}
+
+        class _FakePool:
+            pass
 
         class _FakeClient:
+            def __init__(self, connection_pool=None):
+                captured["pool"] = connection_pool
+
             async def ping(self):
                 return True
 
             async def aclose(self):
                 pass
 
-        async def _fake_from_url(url, **kwargs):
+        def _fake_from_url(url, **kwargs):
             captured["kwargs"] = kwargs
-            return _FakeClient()
+            return _FakePool()
 
-        monkeypatch.setattr(database.Redis, "from_url", _fake_from_url)
+        # C6b/A2: the app pool is a BlockingConnectionPool (a burst WAITS for a
+        # connection instead of opening a new one), so the hardening lives on
+        # the pool and the client is built from it.
+        monkeypatch.setattr(
+            database.BlockingConnectionPool, "from_url", _fake_from_url
+        )
+        monkeypatch.setattr(database, "Redis", _FakeClient)
 
         asyncio.run(database.get_redis())
 
+        assert isinstance(captured["pool"], _FakePool)
         kwargs = captured["kwargs"]
         assert kwargs.get("decode_responses") is True
         # socket timeouts bound every connect + command (redis-py defaults to
@@ -408,11 +421,19 @@ class TestRedisFailOpen:
             async def aclose(self):
                 self.closed = True
 
-        async def _fake_from_url(url, **kwargs):
-            connect_count["n"] += 1
-            return _DeadAfterFirstPing()
+        class _FakePool:
+            pass
 
-        monkeypatch.setattr(database.Redis, "from_url", _fake_from_url)
+        def _fake_from_url(url, **kwargs):
+            connect_count["n"] += 1
+            return _FakePool()
+
+        monkeypatch.setattr(
+            database.BlockingConnectionPool, "from_url", _fake_from_url
+        )
+        monkeypatch.setattr(
+            database, "Redis", lambda connection_pool=None: _DeadAfterFirstPing()
+        )
 
         # First call: connect + ping OK → client cached.
         first = asyncio.run(database.get_redis())
