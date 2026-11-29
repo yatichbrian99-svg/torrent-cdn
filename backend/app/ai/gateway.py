@@ -227,6 +227,17 @@ def parse_chat_request(body: Any, settings: AISettings) -> ChatRequest:
     model = body.get("model")
     if not isinstance(model, str) or not model:
         raise _invalid("model is required", param="model")
+    # A name outside the allowlist is refused here, not left to the placement
+    # model: that raises pydantic's ValidationError, which is not an AIError, so
+    # the request used to answer 500 for input no client should be able to send.
+    from .models import MODEL_NAME_RE
+
+    if not MODEL_NAME_RE.match(model):
+        raise _invalid(
+            "model name must match the allowlist pattern",
+            param="model",
+            code="invalid_model",
+        )
 
     messages = _check_messages(body.get("messages"), settings)
 
