@@ -347,8 +347,7 @@ def test_capacity_is_the_smaller_of_the_cap_and_the_pool(ai_env):
     assert store.metrics.snapshot()["skipped_parks"] == 1
 
 
-def test_pull_verification_is_excluded_and_parked_is_selectable():
-    from app.ai.errors import NoEligibleWorker
+def test_parked_pull_node_is_selectable_including_for_verification():
     from app.ai.models import Confidentiality, NodeType
     from app.ai.scheduler import Requirements, WorkerCandidate, select_worker
 
@@ -377,13 +376,16 @@ def test_pull_verification_is_excluded_and_parked_is_selectable():
         ).worker.node_id
         == "node_pull"
     )
-    with pytest.raises(NoEligibleWorker) as caught:
+    # V2: a verification run travels the pull transport too, so a parked pull
+    # node is a valid verification executor.
+    assert (
         select_worker(
             [node],
             Requirements(model="m", via_gateway=True, verification=True),
             now=1000,
-        )
-    assert caught.value.details["rejected"] == {"pull_unverified": 1}
+        ).worker.node_id
+        == "node_pull"
+    )
 
 
 @pytest.mark.asyncio
@@ -396,7 +398,7 @@ async def test_admin_reports_pull_runtime_and_unverified(pull_env):
     from app.ai.status import admin_worker_health
 
     report = await admin_worker_health(env.ai.coordinator)
-    assert report["pull_unverified"] == 1
+    assert report["pull_unverified"] == 0
     assert report["pull_runtime"]["parked"] == 1
     assert report["pull_runtime"]["capacity"] == 4
     assert report["pull_runtime"]["frames_in_flight"] == 0

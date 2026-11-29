@@ -188,10 +188,10 @@ async def admin_worker_health(
         "transports": counts,
         "health_source": "heartbeat_age",
         "heartbeat_timeout_seconds": HEARTBEAT_TIMEOUT_SECONDS,
-        # Pull nodes cannot carry a verification run until C4, so every
-        # registered pull node is reported as unverified rather than silently
-        # sampled and failed.
-        "pull_unverified": counts["pull"]["registered"],
+        # Retained for dashboards that read it: since V2 a pull node carries a
+        # verification run over the pull transport exactly like a push node, so
+        # no registered pull node is unverifiable.
+        "pull_unverified": 0,
         "pull_runtime": pull_runtime,
     }
 

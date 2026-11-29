@@ -73,8 +73,9 @@ class Requirements:
     #: through the parked-request path. False for SDK/direct placements: the
     #: client dials the worker itself, which cannot work for a pull node.
     via_gateway: bool = False
-    #: True for the redundant-execution placement. Pull nodes are excluded until
-    #: C4 gives verification a pull path.
+    #: True for the redundant-execution placement. A pull node carries one over
+    #: the pull transport exactly like any other job (V2), so this no longer
+    #: excludes a transport.
     verification: bool = False
 
 
@@ -84,6 +85,10 @@ class Selection:
     score: float
     considered: int
     rejected: dict[str, int] = field(default_factory=dict)
+    #: True when a candidate with no ``owner_id`` was eligible while owners were
+    #: being excluded: the exclusion fell back to node ids only for that node,
+    #: and the verification record has to say so.
+    owner_unknown: bool = False
 
 
 def _reject_reason(node: WorkerCandidate, req: Requirements, now: int) -> str | None:
@@ -99,8 +104,6 @@ def _reject_reason(node: WorkerCandidate, req: Requirements, now: int) -> str | 
     # these here means the gateway's `no_worker_endpoint` is a defence in depth
     # rather than the first place a missing endpoint is noticed.
     if node.transport == "pull":
-        if req.verification:
-            return "pull_unverified"
         if not req.via_gateway:
             return "pull_requires_gateway"
         if not node.parked:
@@ -169,24 +172,35 @@ def select_worker(
     now: int | None = None,
     rng: random.Random | None = None,
     exclude: frozenset[str] = frozenset(),
+    exclude_owners: frozenset[str] = frozenset(),
 ) -> Selection:
     """Pick the best eligible worker.
 
-    ``exclude`` exists for redundant execution: the verification run must land
-    on a *different operator*, and filtering after selection would silently
-    fall back to the same node when it is the only one.
+    ``exclude`` and ``exclude_owners`` exist for redundant execution: a
+    verification run must land on a different *operator*, and filtering after
+    selection would silently fall back to the same one when it is the only
+    candidate. A node whose ``owner_id`` is unknown (NULL) cannot be matched
+    against the owner set; it is excluded only by node id and the selection is
+    flagged ``owner_unknown`` so the caller can record that the pairing was
+    weaker than it looks.
     """
     now_ts = int(now if now is not None else now_unix())
     rng = rng or random.SystemRandom()
 
     eligible: list[WorkerCandidate] = []
     rejected: dict[str, int] = {}
+    owner_unknown = False
     for node in candidates:
         if node.node_id in exclude:
             rejected["excluded"] = rejected.get("excluded", 0) + 1
             continue
+        if node.owner_id and node.owner_id in exclude_owners:
+            rejected["same_owner"] = rejected.get("same_owner", 0) + 1
+            continue
         reason = _reject_reason(node, req, now_ts)
         if reason is None:
+            if exclude_owners and not node.owner_id:
+                owner_unknown = True
             eligible.append(node)
         else:
             rejected[reason] = rejected.get(reason, 0) + 1
@@ -207,4 +221,7 @@ def select_worker(
         score=best_score,
         considered=len(candidates),
         rejected=rejected,
+        # Only meaningful for the node actually chosen: the flag is about the
+        # pairing, not about some other candidate that was considered.
+        owner_unknown=owner_unknown and not best.owner_id,
     )

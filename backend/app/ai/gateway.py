@@ -62,6 +62,12 @@ from .tokenizer_profiles import TokenProfile, select_profile
 
 logger = logging.getLogger(__name__)
 
+#: How long the verification task waits for the primary receipt before giving
+#: up on escalating a disagreement. Bounded on purpose: it holds one request's
+#: plaintext, and a worker that never reports must not pin it. Tests set this
+#: directly.
+VERIFICATION_PRIMARY_WAIT_SECONDS = 10.0
+
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 #: OpenAI parameters this endpoint deliberately does not implement yet
@@ -467,6 +473,10 @@ class Gateway:
             # path (C3); a direct/SDK placement cannot, so the scheduler must
             # know which one this is.
             via_gateway=True,
+            # Only an exact-reproduction request can be verified: the second
+            # run must be able to produce the same bytes. ``seed`` is refused by
+            # the gateway, so temperature 0 is the only marker a caller can set.
+            sampling_deterministic=request.temperature == 0.0,
         )
 
         # Everything between placement and the first byte sent to the worker can
@@ -670,113 +680,254 @@ class Gateway:
     async def _collect_verification(
         self, job_id: str, request: ChatRequest, request_plaintext: bytes
     ) -> dict[str, Any] | None:
-        """Fetch a verification assignment and build its encrypted request.
+        """Fetch a verification assignment worth dispatching.
 
         The second run is a normal encrypted job for a different operator: it
         has its own job id and its own placement ticket, and reuses the same
-        request plaintext. Any failure here is logged and dropped — a sampled
-        verification must never fail the customer's completion.
+        request plaintext. The plaintext is kept on the pending record rather
+        than encrypted here, because a disagreement needs a *third* run later
+        and that run encrypts exactly the same thing. Any failure here is logged
+        and dropped — a sampled verification must never fail the customer's
+        completion.
         """
         try:
             assignment = await self.coordinator.verification_assignment(job_id)
             if not assignment:
                 return None
-            ticket = self.coordinator.tickets.verify(
-                assignment["ticket"],
-                expected_job_id=assignment["verification_job_id"],
-                expected_node_id=assignment["node_id"],
-                claim_replay=False,
-                now=int(self._clock()),
-            )
-            ticket_digest = crypto.sha256_hex(canonical_json(assignment["ticket"]))
-            ephemeral = crypto.generate_x25519()
-            salt = os.urandom(32)
-            shared = crypto.x25519_shared_secret(
-                ephemeral["private_key"], ticket.worker_public_key
-            )
-            c2w, w2c = crypto.derive_session_keys(
-                shared,
-                salt=salt,
-                context=session_context(assignment["verification_job_id"]),
-            )
-            ciphertext = crypto.aead_encrypt(
-                c2w,
-                request_plaintext,
-                request_aad(assignment["verification_job_id"], ticket_digest),
-            )
-            payload = {
-                "job_id": assignment["verification_job_id"],
-                "ticket": assignment["ticket"],
-                "client_public_key": ephemeral["public_key"],
-                "salt": crypto.b64e(salt),
-                "ciphertext": crypto.b64e(ciphertext),
-            }
         except Exception:
-            logger.warning("verification assignment for %s could not be built", job_id)
-            await self.coordinator.fail_verification(job_id, "assignment_build_failed")
+            logger.warning(
+                "verification assignment for %s could not be fetched", job_id
+            )
+            await self.coordinator.fail_verification(job_id, "assignment_fetch_failed")
             return None
         return {
             "job_id": job_id,
-            "verification_job_id": assignment["verification_job_id"],
-            "endpoint": assignment["endpoint"],
-            "payload": payload,
-            "w2c": w2c,
+            "assignment": assignment,
+            "plaintext": request_plaintext,
         }
 
-    async def run_verification(self, pending: dict[str, Any]) -> None:
-        """Send the verification run, collect its receipt and report it.
+    def _verification_payload(
+        self, assignment: dict[str, Any], request_plaintext: bytes
+    ) -> tuple[dict[str, Any], bytes]:
+        """Seal the request for a verification run, exactly as for a job.
 
-        Only the final frame matters: the second completion is never billed,
-        forwarded to the customer, or logged. Its receipt's ``output_sha256`` is
-        what the fault-attribution comparison consumes.
+        Nothing identifies the run as a verification: the session context, the
+        AAD and the job id all look like any customer job's, so a node cannot
+        tell from what it receives that it is checking someone.
         """
-        receipt: dict[str, Any] | None = None
-        try:
-            buffer = b""
-            sequence = 0
-            async for chunk in self._transport(pending["endpoint"], pending["payload"]):
-                buffer += chunk
-                frames, buffer = decode_frames(buffer)
-                for frame in frames:
-                    if frame.kind == TOKEN_FRAME:
-                        # Decrypted only to keep the AEAD sequence in step; the
-                        # plaintext is discarded, never persisted.
-                        crypto.aead_decrypt(
-                            pending["w2c"],
-                            frame.body,
-                            stream_aad(pending["verification_job_id"], sequence),
-                        )
-                        sequence += 1
-                    elif frame.kind == FINAL_FRAME:
-                        receipt = json.loads(frame.body.decode("utf-8"))
-        except Exception:
-            logger.warning(
-                "verification run for %s did not complete", pending["job_id"]
-            )
-            await self.coordinator.fail_verification(
-                pending["job_id"], "verification_transport_failed"
-            )
+        verification_job_id = assignment["verification_job_id"]
+        ticket = self.coordinator.tickets.verify(
+            assignment["ticket"],
+            expected_job_id=verification_job_id,
+            expected_node_id=assignment["node_id"],
+            claim_replay=False,
+            now=int(self._clock()),
+        )
+        ticket_digest = crypto.sha256_hex(canonical_json(assignment["ticket"]))
+        ephemeral = crypto.generate_x25519()
+        salt = os.urandom(32)
+        shared = crypto.x25519_shared_secret(
+            ephemeral["private_key"], ticket.worker_public_key
+        )
+        c2w, w2c = crypto.derive_session_keys(
+            shared,
+            salt=salt,
+            context=session_context(verification_job_id),
+        )
+        ciphertext = crypto.aead_encrypt(
+            c2w,
+            request_plaintext,
+            request_aad(verification_job_id, ticket_digest),
+        )
+        payload = {
+            "job_id": verification_job_id,
+            "ticket": assignment["ticket"],
+            "client_public_key": ephemeral["public_key"],
+            "salt": crypto.b64e(salt),
+            "ciphertext": crypto.b64e(ciphertext),
+        }
+        return payload, w2c
+
+    async def _verification_frames(
+        self,
+        assignment: dict[str, Any],
+        payload: dict[str, Any],
+        w2c: bytes,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """The verification run's frames, over whichever transport it uses.
+
+        Yields only the final-frame receipt. Token frames are decrypted to keep
+        the AEAD sequence in step; the plaintext is discarded and never logged,
+        because the second completion is not the customer's answer.
+        """
+        verification_job_id = assignment["verification_job_id"]
+        if assignment.get("transport") == "pull":
+            if not await self.coordinator.claim_pull_job(
+                assignment["node_id"],
+                verification_job_id,
+                payload,
+                verification=True,
+            ):
+                raise UnavailableError(
+                    "the parked verification node could not be handed this job",
+                    code="pull_handoff_failed",
+                )
+            async for receipt in self._verification_pull_frames(
+                verification_job_id, w2c
+            ):
+                yield receipt
             return
-        if not receipt:
-            await self.coordinator.fail_verification(
-                pending["job_id"], "verification_receipt_missing"
+        buffer = b""
+        sequence = 0
+        async for chunk in self._transport(assignment["endpoint"], payload):
+            buffer += chunk
+            frames, buffer = decode_frames(buffer)
+            for frame in frames:
+                if frame.kind == TOKEN_FRAME:
+                    crypto.aead_decrypt(
+                        w2c,
+                        frame.body,
+                        stream_aad(verification_job_id, sequence),
+                    )
+                    sequence += 1
+                elif frame.kind == FINAL_FRAME:
+                    yield json.loads(frame.body.decode("utf-8"))
+                    return
+
+    async def _verification_pull_frames(
+        self, verification_job_id: str, w2c: bytes
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Read a verification run's frames from the pull store.
+
+        Same envelope, same stream, same idle semantics as a customer job; the
+        stream is deleted on the way out either way.
+        """
+        frames_store = self.coordinator.pull_frames
+        if frames_store is None:
+            raise UnavailableError(
+                "pull frame transport is not configured",
+                code="pull_store_unavailable",
             )
-            return
+        idle = float(self.settings.pull_gateway_idle_timeout_seconds)
+        block_ms = max(50, min(1000, int(idle * 1000)))
+        last_id = "0-0"
+        buffer = b""
+        sequence = 0
+        last_progress = time.monotonic()
         try:
-            envelope = SignedEnvelope(
-                payload=receipt.get("payload", {}),
-                key_id=receipt.get("key_id", ""),
-                alg=receipt.get("alg", "Ed25519"),
-                sig=receipt.get("sig", ""),
-            )
-            await self.coordinator.submit_verification_receipt(envelope)
-        except Exception:
-            logger.warning(
-                "verification receipt for %s was rejected", pending["job_id"]
-            )
-            await self.coordinator.fail_verification(
-                pending["job_id"], "verification_receipt_rejected"
-            )
+            while True:
+                entries = await frames_store.read(
+                    verification_job_id, last_id, block_ms=block_ms
+                )
+                now = time.monotonic()
+                if entries:
+                    last_progress = now
+                    for entry_id, raw in entries:
+                        last_id = entry_id
+                        buffer += raw
+                        decoded, buffer = decode_frames(buffer)
+                        for frame in decoded:
+                            if frame.kind == TOKEN_FRAME:
+                                crypto.aead_decrypt(
+                                    w2c,
+                                    frame.body,
+                                    stream_aad(verification_job_id, sequence),
+                                )
+                                sequence += 1
+                            elif frame.kind == FINAL_FRAME:
+                                yield json.loads(frame.body.decode("utf-8"))
+                                return
+                elif now - last_progress >= idle:
+                    raise UnavailableError(
+                        "verification frame stream went idle",
+                        code="worker_stream_incomplete",
+                    )
+        finally:
+            await frames_store.delete(verification_job_id)
+
+    async def run_verification(self, pending: dict[str, Any]) -> None:
+        """Run the verification, collect each receipt and report it.
+
+        A disagreement returns the *third* assignment from the coordinator, so
+        this loop is what makes escalation work: the same gateway task still
+        holds the plaintext and dispatches the tie-breaker over the transport
+        its node uses. Only final frames matter, and nothing here is ever billed
+        or forwarded to the customer.
+        """
+        job_id = pending["job_id"]
+        assignment = pending.get("assignment")
+        plaintext = pending["plaintext"]
+        while assignment is not None:
+            try:
+                payload, w2c = self._verification_payload(assignment, plaintext)
+            except Exception:
+                logger.warning("verification run for %s could not be sealed", job_id)
+                await self.coordinator.fail_verification(
+                    job_id, "assignment_build_failed"
+                )
+                return
+            receipt: dict[str, Any] | None = None
+            try:
+                async for final in self._verification_frames(assignment, payload, w2c):
+                    receipt = final
+            except Exception:
+                logger.warning(
+                    "verification run for %s did not complete", job_id, exc_info=True
+                )
+                await self.coordinator.fail_verification(
+                    job_id, "verification_transport_failed"
+                )
+                return
+            if not receipt:
+                await self.coordinator.fail_verification(
+                    job_id, "verification_receipt_missing"
+                )
+                return
+            try:
+                envelope = SignedEnvelope(
+                    payload=receipt.get("payload", {}),
+                    key_id=receipt.get("key_id", ""),
+                    alg=receipt.get("alg", "Ed25519"),
+                    sig=receipt.get("sig", ""),
+                )
+                await self.coordinator.submit_verification_receipt(envelope)
+            except Exception:
+                logger.warning("verification receipt for %s was rejected", job_id)
+                await self.coordinator.fail_verification(
+                    job_id, "verification_receipt_rejected"
+                )
+                return
+            assignment = await self._next_verification_assignment(job_id)
+
+    async def _next_verification_assignment(self, job_id: str) -> dict[str, Any] | None:
+        """The tie-breaker to run next, if the pair disagreed.
+
+        A mismatch is only known once both receipts are in, and the primary's
+        arrives on a different request — so this waits briefly for it. This task
+        is the one party still holding the plaintext, which is why waiting here
+        (instead of reporting a terminal result) is what makes escalation
+        possible at all. The wait is bounded: a primary that never reports must
+        not keep a completion's plaintext alive, and the record stays
+        ``awaiting_primary`` for the sweep and the operator.
+        """
+        deadline = time.monotonic() + VERIFICATION_PRIMARY_WAIT_SECONDS
+        while True:
+            assignment = await self.coordinator.take_tertiary_assignment(job_id)
+            if assignment is not None:
+                return assignment
+            record = await self.coordinator.store.get_verification(job_id)
+            if record is None or record.status in {
+                "completed",
+                "dispatch_failed",
+                "no_alternate_node",
+                "no_alternate_endpoint",
+                "daily_cap_reached",
+                "skipped_nondeterministic",
+            }:
+                return None
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.02)
 
     async def _decrypt_frames(
         self,

@@ -303,6 +303,22 @@ CREATE TABLE IF NOT EXISTS ai_verifications (
 -- (idempotent, and cheap enough to run on every start).
 ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS ticket JSONB;
 ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS shadow_output_sha256 CHAR(64);
+-- V2: a disagreement between the primary and the verifier escalates to a third
+-- execution on a node distinct by node id AND owner. Kept beside the second
+-- run so the comparison reads one row, and nullable because a job that agrees
+-- (or has no eligible third node) never has one.
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS tertiary_job_id VARCHAR(64);
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS tertiary_node_id VARCHAR(64);
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS tertiary_ticket JSONB;
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS tertiary_output_sha256 CHAR(64);
+--: Why the record ended the way it did (inconclusive reason, or the skip
+--: reason for a non-deterministic request). NULL on the ordinary paths.
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS reason VARCHAR(48);
+--: True when pairing had to exclude by node id only because a chosen node has
+--: no owner_id. Recorded rather than assumed away.
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS owner_unknown BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_verifications_tertiary
+    ON ai_verifications (tertiary_job_id) WHERE tertiary_job_id IS NOT NULL;
 
 -- Billing-integrity columns on ai_nodes (node overclaim review). A database
 -- created before them keeps its rows and gains the columns empty.
@@ -498,6 +514,15 @@ class VerificationRecord:
     #: Output hash the verification node reported. Stored as soon as it arrives
     #: so the comparison does not depend on which of the two runs finishes first.
     shadow_output_sha256: str | None = None
+    #: The third execution, scheduled only when the first two disagree.
+    tertiary_job_id: str | None = None
+    tertiary_node_id: str | None = None
+    tertiary_ticket: dict[str, Any] | None = None
+    tertiary_output_sha256: str | None = None
+    #: Why this record is inconclusive, or why a sampled job was not run.
+    reason: str | None = None
+    #: Pairing fell back to node-id-only exclusion because a node had no owner.
+    owner_unknown: bool = False
 
 
 @dataclass
@@ -995,7 +1020,10 @@ class MemoryStore:
         self, verification_job_id: str
     ) -> VerificationRecord | None:
         for record in self.verifications.values():
-            if record.verification_job_id == verification_job_id:
+            if verification_job_id in (
+                record.verification_job_id,
+                record.tertiary_job_id,
+            ):
                 return record
         return None
 
@@ -1422,6 +1450,16 @@ def _row_to_verification(row: Any) -> VerificationRecord:
             else row["ticket"]
         ),
         shadow_output_sha256=row["shadow_output_sha256"],
+        tertiary_job_id=row["tertiary_job_id"],
+        tertiary_node_id=row["tertiary_node_id"],
+        tertiary_ticket=(
+            json.loads(row["tertiary_ticket"])
+            if isinstance(row["tertiary_ticket"], str)
+            else row["tertiary_ticket"]
+        ),
+        tertiary_output_sha256=row["tertiary_output_sha256"],
+        reason=row["reason"],
+        owner_unknown=bool(row["owner_unknown"]),
         created_at=(
             int(row["created_at"].timestamp()) if row["created_at"] is not None else 0
         ),
@@ -1936,8 +1974,13 @@ class PostgresStore:
                 INSERT INTO ai_verifications (
                     job_id, account_id, primary_node_id, verification_job_id,
                     verification_node_id, status, outcome, faulty_node_id,
-                    ticket, shadow_output_sha256, created_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,to_timestamp($11))
+                    ticket, shadow_output_sha256, created_at,
+                    tertiary_job_id, tertiary_node_id, tertiary_ticket,
+                    tertiary_output_sha256, reason, owner_unknown
+                ) VALUES (
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,to_timestamp($11),
+                    $12,$13,$14::jsonb,$15,$16,$17
+                )
                 """,
                 record.job_id,
                 _uuid(record.account_id),
@@ -1950,6 +1993,16 @@ class PostgresStore:
                 (json.dumps(record.ticket) if record.ticket is not None else None),
                 record.shadow_output_sha256,
                 record.created_at,
+                record.tertiary_job_id,
+                record.tertiary_node_id,
+                (
+                    json.dumps(record.tertiary_ticket)
+                    if record.tertiary_ticket is not None
+                    else None
+                ),
+                record.tertiary_output_sha256,
+                record.reason,
+                record.owner_unknown,
             )
 
     async def get_verification(self, job_id: str) -> VerificationRecord | None:
@@ -1964,7 +2017,8 @@ class PostgresStore:
     ) -> VerificationRecord | None:
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM ai_verifications WHERE verification_job_id = $1",
+                """SELECT * FROM ai_verifications
+                   WHERE verification_job_id = $1 OR tertiary_job_id = $1""",
                 verification_job_id,
             )
         return _row_to_verification(row) if row else None
@@ -1976,6 +2030,12 @@ class PostgresStore:
             "faulty_node_id",
             "completed_at",
             "shadow_output_sha256",
+            "tertiary_job_id",
+            "tertiary_node_id",
+            "tertiary_ticket",
+            "tertiary_output_sha256",
+            "reason",
+            "owner_unknown",
         }
         unknown = set(fields) - allowed
         if unknown:
@@ -1996,7 +2056,13 @@ class PostgresStore:
                     outcome = COALESCE($3, outcome),
                     faulty_node_id = COALESCE($4, faulty_node_id),
                     completed_at = COALESCE(to_timestamp($5), completed_at),
-                    shadow_output_sha256 = COALESCE($6, shadow_output_sha256)
+                    shadow_output_sha256 = COALESCE($6, shadow_output_sha256),
+                    tertiary_job_id = COALESCE($7, tertiary_job_id),
+                    tertiary_node_id = COALESCE($8, tertiary_node_id),
+                    tertiary_ticket = COALESCE($9::jsonb, tertiary_ticket),
+                    tertiary_output_sha256 = COALESCE($10, tertiary_output_sha256),
+                    reason = COALESCE($11, reason),
+                    owner_unknown = COALESCE($12, owner_unknown)
                 WHERE job_id = $1
                 """,
                 job_id,
@@ -2005,6 +2071,16 @@ class PostgresStore:
                 fields.get("faulty_node_id"),
                 fields.get("completed_at"),
                 fields.get("shadow_output_sha256"),
+                fields.get("tertiary_job_id"),
+                fields.get("tertiary_node_id"),
+                (
+                    json.dumps(fields["tertiary_ticket"])
+                    if fields.get("tertiary_ticket") is not None
+                    else None
+                ),
+                fields.get("tertiary_output_sha256"),
+                fields.get("reason"),
+                fields.get("owner_unknown"),
             )
 
     async def expire_stale_jobs(self, ttl_seconds: int) -> list[str]:
