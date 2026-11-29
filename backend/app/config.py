@@ -117,6 +117,37 @@ class Settings(BaseSettings):
     # (Render dashboard) without a deploy.
     resend_from: str = "TorrentCDN <notifications@torrentcdn.store>"
 
+    # ── Mail infrastructure (Posta) ────────────────────────────────────────
+    # Posta is a SEPARATE self-hosted service (deploy/posta/) — TorrentCDN
+    # talks to it over its HTTP API only, through app/mail/. Nothing in the
+    # product imports Posta directly, so the provider stays replaceable.
+    #
+    # Provider selection: "" / "auto" = Posta when configured, else the legacy
+    # Resend path, else send nothing. "posta" / "resend" pin one explicitly
+    # (and fail at startup in production if its credentials are missing).
+    mail_provider: str = ""
+    posta_base_url: str = ""
+    posta_api_key: str = ""
+    # Workspace-scoped API keys already imply the workspace; only needed for
+    # JWT/management calls. Kept for the operator's convenience.
+    posta_workspace_id: str = ""
+    posta_timeout_seconds: float = 10.0
+    posta_max_attempts: int = 3
+    # Secret Posta uses to sign its `email.inbound` webhook TO us
+    # (X-Posta-Signature, HMAC-SHA256 over the raw body). Empty = inbound
+    # stays closed; the webhook route then answers 503 rather than trusting
+    # unverified payloads.
+    #
+    # NOTE: POSTA_INBOUND_WEBHOOK_SECRET (Posta's own env) is a DIFFERENT
+    # secret — it authenticates mail being ingested INTO Posta. Keeping them
+    # separate means one leaked value cannot forge traffic in both directions.
+    mail_inbound_signing_secret: str = ""
+    mail_inbound_enabled: bool = True
+    # Sender identity for the mail abstraction. Empty falls back to RESEND_FROM
+    # / the shared notifications@ default, so there is one sending identity.
+    mail_from: str = ""
+    mail_reply_to: str = ""
+
     # CSP
     csp_report_url: str = "/csp-report"
     csp_report_only: bool = False  # If True, use Content-Security-Policy-Report-Only instead of enforcing
@@ -611,6 +642,15 @@ def get_settings() -> Settings:
                 "refusing to start with an unsafe production configuration:\n  - "
                 + "\n  - ".join(unsafe)
             )
+
+    # Mail configuration gate (app/mail/service.py). Runs in every environment
+    # because a typo'd MAIL_PROVIDER is a bug everywhere; it only RAISES in
+    # production, and only when a provider is explicitly pinned without its
+    # credentials. Default auto mode never raises, so a local checkout and the
+    # current Resend-only deployment keep working untouched.
+    from .mail.service import validate_mail_configuration
+
+    validate_mail_configuration(settings)
     return settings
 
 

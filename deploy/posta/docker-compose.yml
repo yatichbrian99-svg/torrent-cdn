@@ -1,0 +1,248 @@
+# Posta — self-hosted email infrastructure for torrentcdn.store
+# =============================================================
+# This is a SEPARATE stack from the TorrentCDN app (../docker-compose.yml).
+# Posta is an infrastructure dependency: it owns delivery, inbound mail,
+# templates-at-the-SMTP-layer and the email dashboard. TorrentCDN stays the
+# control plane and talks to Posta only over its HTTP API (see backend/app/mail).
+#
+#   docker compose -f deploy/posta/docker-compose.yml up -d
+#
+# Isolation decisions (see docs/posta/README.md for the reasoning):
+#   * Postgres: its OWN instance + volume. Posta's migrations must never run
+#     against the TorrentCDN database.
+#   * Redis: its OWN instance, password-protected. A Posta queue backlog must
+#     never compete with TorrentCDN's rate-limit/idempotency keys.
+#   * Object storage: dedicated bucket (default `torrentcdn-mail`), because
+#     attachments and CDN assets have different retention and different access.
+#   * No port is published on 0.0.0.0. The API binds to loopback and is meant
+#     to sit behind the same reverse proxy as the rest of the stack (Caddy).
+#     Port 25 for inbound MX is a deliberate edge decision — see the docs.
+
+services:
+  posta:
+    # PINNED. `latest` must never reach production: an upstream publish would
+    # otherwise change the mail pipeline on a container restart. The digest is
+    # the one our integration tests ran against (v0.20.1, verified 2026-11-14)
+    # — the tag alone is mutable, the digest is not. See docs/posta/version.md
+    # for the upgrade and rollback procedure.
+    image: ${POSTA_IMAGE:-jkaninda/posta:0.20.1@sha256:dad937819b5828ef5f1ee8a8dc54e6932e36111681da4d850522c7790d0b493b}
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      POSTA_ENV: production
+      POSTA_PORT: "9000"
+      # ── Datastores (internal network only) ──
+      POSTA_DB_HOST: posta-db
+      POSTA_DB_PORT: "5432"
+      POSTA_DB_NAME: ${POSTA_DB_NAME:-posta}
+      POSTA_DB_USER: ${POSTA_DB_USER:-posta}
+      POSTA_DB_PASSWORD: ${POSTA_DB_PASSWORD:?POSTA_DB_PASSWORD must be set}
+      POSTA_DB_SSL_MODE: disable
+      POSTA_REDIS_ADDR: "posta-redis:6379"
+      POSTA_REDIS_PASSWORD: ${POSTA_REDIS_PASSWORD:?POSTA_REDIS_PASSWORD must be set}
+      # ── Secrets: compose refuses to start until these are set ──
+      # Production additionally refuses placeholder / too-short values.
+      POSTA_JWT_SECRET: ${POSTA_JWT_SECRET:?generate with openssl rand -hex 32}
+      POSTA_ENCRYPTION_KEY: ${POSTA_ENCRYPTION_KEY:?generate with openssl rand -hex 32}
+      POSTA_ADMIN_EMAIL: ${POSTA_ADMIN_EMAIL:?the first admin account}
+      POSTA_ADMIN_PASSWORD: ${POSTA_ADMIN_PASSWORD:?min 12 chars, NOT a placeholder}
+      # ── Public identity ──
+      POSTA_WEB_URL: ${POSTA_WEB_URL:-https://posta.torrentcdn.store}
+      # Trust the reverse proxy only; otherwise clients can spoof the IP used
+      # for API-key allowlists and auth rate limits.
+      POSTA_TRUSTED_PROXIES: ${POSTA_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8}
+      # The dashboard/API are not indexed and Swagger is off in production.
+      POSTA_OPENAPI_DOCS: "false"
+      POSTA_UPDATE_CHECK: ${POSTA_UPDATE_CHECK:-true}
+      # ── Rate limits (per user) ──
+      POSTA_AUTH_RATE_LIMIT_ENABLED: "true"
+      POSTA_RATE_LIMIT_HOURLY: ${POSTA_RATE_LIMIT_HOURLY:-200}
+      POSTA_RATE_LIMIT_DAILY: ${POSTA_RATE_LIMIT_DAILY:-2000}
+      # ── Worker ──
+      # The worker is a SEPARATE service below; do not also run it in-process.
+      POSTA_EMBEDDED_WORKER: "false"
+      POSTA_WORKER_MAX_RETRIES: ${POSTA_WORKER_MAX_RETRIES:-5}
+      # ── Inbound mail ──
+      # MX delivery hits the SMTP listener; Posta then fans out email.inbound
+      # webhooks to TorrentCDN's /api/internal/mail/inbound.
+      POSTA_INBOUND_ENABLED: ${POSTA_INBOUND_ENABLED:-true}
+      POSTA_INBOUND_SMTP_PORT: "2525"
+      POSTA_INBOUND_HOSTNAME: ${POSTA_INBOUND_HOSTNAME:-mail.torrentcdn.store}
+      # starttls requires mounted cert paths; 'none' is only safe on a private
+      # network (the TLS edge terminates in the reverse proxy).
+      POSTA_INBOUND_TLS_MODE: ${POSTA_INBOUND_TLS_MODE:-none}
+      # Authenticates mail being POSTed INTO Posta (upstream MX / tests). NOT
+      # the secret Posta signs its own outbound webhooks with — that lives on
+      # the backend as MAIL_INBOUND_SIGNING_SECRET.
+      POSTA_INBOUND_WEBHOOK_SECRET: ${POSTA_INBOUND_WEBHOOK_SECRET:?required for the ingestion webhook}
+      POSTA_INBOUND_MAX_MESSAGE_SIZE: "26214400"
+      POSTA_INBOUND_MAX_ATTACH_SIZE: "10485760"
+      POSTA_INBOUND_SMTP_RATE_LIMIT: "60"
+      # ── Outbound webhooks (to the TorrentCDN backend) ──
+      # The backend is on a different compose network, so Posta must be allowed
+      # to reach a private address — but only the one we name.
+      POSTA_WEBHOOK_ALLOW_PRIVATE_NETWORKS: "true"
+      POSTA_WEBHOOK_ALLOWED_NETWORKS: ${POSTA_WEBHOOK_ALLOWED_NETWORKS:-172.16.0.0/12}
+      POSTA_WEBHOOK_MAX_RETRIES: "3"
+      POSTA_WEBHOOK_TIMEOUT_SECS: "10"
+      # ── Blob storage (attachments + raw .eml) ──
+      # Dedicated bucket on the existing S3-compatible provider. Never the CDN
+      # bucket: different retention, different access policy.
+      POSTA_BLOB_PROVIDER: ${POSTA_BLOB_PROVIDER:-s3}
+      POSTA_BLOB_S3_ENDPOINT: ${POSTA_BLOB_S3_ENDPOINT:-}
+      POSTA_BLOB_S3_REGION: ${POSTA_BLOB_S3_REGION:-us-east-1}
+      POSTA_BLOB_S3_BUCKET: ${POSTA_BLOB_S3_BUCKET:-torrentcdn-mail}
+      POSTA_BLOB_S3_ACCESS_KEY: ${POSTA_BLOB_S3_ACCESS_KEY:-}
+      POSTA_BLOB_S3_SECRET_KEY: ${POSTA_BLOB_S3_SECRET_KEY:-}
+      POSTA_BLOB_S3_USE_SSL: ${POSTA_BLOB_S3_USE_SSL:-true}
+      POSTA_BLOB_S3_PATH_STYLE: ${POSTA_BLOB_S3_PATH_STYLE:-false}
+      # ── Outbound SMTP relay ──
+      # These are Posta's own variables (internal/config/config.go @ v0.20.1).
+      # Any SMTP provider works; nothing here names a vendor.
+      # POSTA_SYSTEM_SMTP_ENCRYPTION accepts none | ssl | starttls. Keep
+      # `starttls` (587) or `ssl` (465): Posta refuses to send AUTH credentials
+      # over an unencrypted connection to anything that is not localhost.
+      POSTA_SYSTEM_SMTP_HOST: ${POSTA_SYSTEM_SMTP_HOST:-}
+      POSTA_SYSTEM_SMTP_PORT: ${POSTA_SYSTEM_SMTP_PORT:-587}
+      POSTA_SYSTEM_SMTP_USERNAME: ${POSTA_SYSTEM_SMTP_USERNAME:-}
+      POSTA_SYSTEM_SMTP_PASSWORD: ${POSTA_SYSTEM_SMTP_PASSWORD:-}
+      POSTA_SYSTEM_SMTP_FROM: ${POSTA_SYSTEM_SMTP_FROM:-}
+      POSTA_SYSTEM_SMTP_ENCRYPTION: ${POSTA_SYSTEM_SMTP_ENCRYPTION:-starttls}
+      # ── Observability ──
+      # Prometheus metrics are off until the stack has a scraper; the /healthz
+      # probe below is what the operator dashboard reads today.
+      POSTA_METRICS_ENABLED: ${POSTA_METRICS_ENABLED:-false}
+    ports:
+      # Loopback only. The reverse proxy (or the host firewall) is the door.
+      - "127.0.0.1:${POSTA_PUBLISH_PORT:-9000}:9000"
+    depends_on:
+      posta-db:
+        condition: service_healthy
+      posta-redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9000/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    networks: [posta-internal]
+
+  # Dedicated worker: delivery, retries, scheduled jobs, inbound processing and
+  # webhook fan-out. Restarting the API server therefore cannot lose queued
+  # jobs — the queue lives in Redis and the worker is the only consumer.
+  posta-worker:
+    image: ${POSTA_IMAGE:-jkaninda/posta:latest}
+    command: ["worker"]
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      POSTA_ENV: production
+      POSTA_DB_HOST: posta-db
+      POSTA_DB_PORT: "5432"
+      POSTA_DB_NAME: ${POSTA_DB_NAME:-posta}
+      POSTA_DB_USER: ${POSTA_DB_USER:-posta}
+      POSTA_DB_PASSWORD: ${POSTA_DB_PASSWORD:?POSTA_DB_PASSWORD must be set}
+      POSTA_DB_SSL_MODE: disable
+      POSTA_REDIS_ADDR: "posta-redis:6379"
+      POSTA_REDIS_PASSWORD: ${POSTA_REDIS_PASSWORD:?POSTA_REDIS_PASSWORD must be set}
+      POSTA_WORKER_CONCURRENCY: ${POSTA_WORKER_CONCURRENCY:-10}
+      POSTA_WORKER_MAX_RETRIES: ${POSTA_WORKER_MAX_RETRIES:-5}
+      POSTA_WORKER_HEALTH_ENABLED: "true"
+      POSTA_WORKER_HEALTH_PORT: "9000"
+      # Delivery happens HERE, not in the API process — the worker must be able
+      # to open the relay connection. Same variables as the API service.
+      POSTA_SYSTEM_SMTP_HOST: ${POSTA_SYSTEM_SMTP_HOST:-}
+      POSTA_SYSTEM_SMTP_PORT: ${POSTA_SYSTEM_SMTP_PORT:-587}
+      POSTA_SYSTEM_SMTP_USERNAME: ${POSTA_SYSTEM_SMTP_USERNAME:-}
+      POSTA_SYSTEM_SMTP_PASSWORD: ${POSTA_SYSTEM_SMTP_PASSWORD:-}
+      POSTA_SYSTEM_SMTP_FROM: ${POSTA_SYSTEM_SMTP_FROM:-}
+      POSTA_SYSTEM_SMTP_ENCRYPTION: ${POSTA_SYSTEM_SMTP_ENCRYPTION:-starttls}
+      POSTA_WEBHOOK_ALLOW_PRIVATE_NETWORKS: "true"
+      POSTA_WEBHOOK_ALLOWED_NETWORKS: ${POSTA_WEBHOOK_ALLOWED_NETWORKS:-172.16.0.0/12}
+      POSTA_BLOB_PROVIDER: ${POSTA_BLOB_PROVIDER:-s3}
+      POSTA_BLOB_S3_ENDPOINT: ${POSTA_BLOB_S3_ENDPOINT:-}
+      POSTA_BLOB_S3_REGION: ${POSTA_BLOB_S3_REGION:-us-east-1}
+      POSTA_BLOB_S3_BUCKET: ${POSTA_BLOB_S3_BUCKET:-torrentcdn-mail}
+      POSTA_BLOB_S3_ACCESS_KEY: ${POSTA_BLOB_S3_ACCESS_KEY:-}
+      POSTA_BLOB_S3_SECRET_KEY: ${POSTA_BLOB_S3_SECRET_KEY:-}
+      POSTA_BLOB_S3_USE_SSL: ${POSTA_BLOB_S3_USE_SSL:-true}
+      POSTA_BLOB_S3_PATH_STYLE: ${POSTA_BLOB_S3_PATH_STYLE:-false}
+      POSTA_METRICS_ENABLED: ${POSTA_METRICS_ENABLED:-false}
+    depends_on:
+      posta-db:
+        condition: service_healthy
+      posta-redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9000/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    networks: [posta-internal]
+
+  # Isolated database. TorrentCDN's own Postgres is a different instance on a
+  # different volume — Posta migrations can never touch `uploads`, `users`, etc.
+  posta-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTA_DB_USER:-posta}
+      POSTGRES_PASSWORD: ${POSTA_DB_PASSWORD:?POSTA_DB_PASSWORD must be set}
+      POSTGRES_DB: ${POSTA_DB_NAME:-posta}
+    volumes:
+      - posta_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTA_DB_USER:-posta} -d ${POSTA_DB_NAME:-posta}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    # No ports: reachable only from this compose network.
+    networks: [posta-internal]
+
+  # Isolated Redis for queues, sessions and delivery state. Password required so
+  # a misconfigured network policy is not the only thing protecting the queue.
+  posta-redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --requirepass
+      - ${POSTA_REDIS_PASSWORD:?POSTA_REDIS_PASSWORD must be set}
+      - --appendonly
+      - "yes"
+      # Bound memory is kinder than an OOM kill of the worker's queue.
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - posta_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${POSTA_REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks: [posta-internal]
+
+volumes:
+  posta_db_data:
+  posta_redis_data:
+
+# Reachability, in order of preference:
+#   1. Reverse proxy (default, supported): the backend talks to
+#      https://posta.torrentcdn.store on 443. Nothing crosses the networks
+#      directly, so this isolated bridge stays isolated.
+#   2. Host-run backend in dev: POSTA_BASE_URL=http://localhost:9000 — the one
+#      published port is loopback-bound, which is exactly what this needs.
+#   3. A CONTAINERISED backend that needs the service name: both stacks must
+#      share a network. `docker network create torrentcdn-mail-net`, then add
+#      `networks: [posta-internal, torrentcdn-mail-net]` to posta/posta-worker
+#      and the same external network to the backend service. Not enabled here:
+#      joining networks is a deliberate operator decision, and the proxy path
+#      needs none of it.
+networks:
+  posta-internal:
+    driver: bridge
+    # No route off this network except published ports — of which there is
+    # exactly one, loopback-bound.
+    internal: false

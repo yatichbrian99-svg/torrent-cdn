@@ -1,0 +1,55 @@
+# TEST HARNESS ONLY — never part of a production bring-up.
+#
+# Proves that Posta actually performs an SMTP conversation, as opposed to
+# accepting a message and marking it `sent` (which is what POSTA_DEV_MODE does:
+# "dev mode: email stored but not sent"). It stands up a local sink (Mailpit),
+# points Posta's system relay at it over STARTTLS, and lets you read the raw
+# message that arrived.
+#
+#   docker compose -f deploy/posta/docker-compose.yml \
+#                  -f deploy/posta/compose.test.yml up -d
+#
+# The self-signed cert in deploy/posta/test/ is generated locally and trusted
+# ONLY inside these containers via SSL_CERT_FILE — it is not installed anywhere
+# on the host and is git-ignored. Nothing here talks to the internet.
+#
+# No credentials are real: Mailpit accepts any username/password by design.
+
+services:
+  mailpit:
+    image: axllent/mailpit:v1.27
+    restart: "no"
+    command:
+      - --smtp-tls-cert=/certs/cert.pem
+      - --smtp-tls-key=/certs/key.pem
+      - --smtp-auth-accept-any
+      - --smtp-auth-allow-insecure
+    volumes:
+      - ./test:/certs:ro
+    networks: [posta-internal]
+
+  posta:
+    environment:
+      # Posta's REAL system-relay variables. The host is the sink's service name.
+      POSTA_SYSTEM_SMTP_HOST: mailpit
+      POSTA_SYSTEM_SMTP_PORT: "1025"
+      POSTA_SYSTEM_SMTP_USERNAME: test-user
+      POSTA_SYSTEM_SMTP_PASSWORD: test-password
+      POSTA_SYSTEM_SMTP_FROM: "TorrentCDN <support@torrentcdn.store>"
+      POSTA_SYSTEM_SMTP_ENCRYPTION: starttls
+      # Trust the harness CA. Go reads SSL_CERT_FILE; scoped to this container.
+      SSL_CERT_FILE: /certs/cert.pem
+    volumes:
+      - ./test:/certs:ro
+
+  posta-worker:
+    environment:
+      POSTA_SYSTEM_SMTP_HOST: mailpit
+      POSTA_SYSTEM_SMTP_PORT: "1025"
+      POSTA_SYSTEM_SMTP_USERNAME: test-user
+      POSTA_SYSTEM_SMTP_PASSWORD: test-password
+      POSTA_SYSTEM_SMTP_FROM: "TorrentCDN <support@torrentcdn.store>"
+      POSTA_SYSTEM_SMTP_ENCRYPTION: starttls
+      SSL_CERT_FILE: /certs/cert.pem
+    volumes:
+      - ./test:/certs:ro

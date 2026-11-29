@@ -45,6 +45,7 @@ from .routes import (
     files,
     live,
     live_internal,
+    mail,
     notifications,
     payouts,
     upload,
@@ -1036,6 +1037,9 @@ app.include_router(verification.router)
 app.include_router(notifications.router)
 app.include_router(live.router)
 app.include_router(live_internal.router)
+# Posta inbound webhook + mail health. The webhook is HMAC-authenticated and
+# closed unless MAIL_INBOUND_SIGNING_SECRET is set (see routes/mail.py).
+app.include_router(mail.router)
 if _ai_enabled:
     # TCDN-AI coordinator API + its separate admin surface. Mounted only when the
     # feature flag is on, so a deployment without AI config can still import and

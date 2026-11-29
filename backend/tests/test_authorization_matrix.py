@@ -67,6 +67,17 @@ PUBLIC_ROUTES: list[tuple[str, str]] = [
     (r"^/api/ai/v1/jobs/\{job_id\}/receipt$", "worker receipt (signature is the auth)"),
     (r"^/api/ai/v1/nodes/heartbeat$", "worker heartbeat (signature is the auth)"),
     (r"^/api/ai/v1/attestations$", "attestation submission (signature is the auth)"),
+    (
+        r"^/api/internal/mail/inbound$",
+        (
+            "Posta inbound webhook (HMAC-SHA256 over the raw body is the auth; "
+            "503 while the shared secret is unset, 401 on a bad signature)"
+        ),
+    ),
+    (
+        r"^/api/internal/mail/health$",
+        "mail liveness probe: provider name and a boolean only, no credentials",
+    ),
     (r"^/metrics$", "Prometheus scrape (deployment-gated)"),
     (r"^/webhooks?/.*$", "signed third-party callbacks"),
 ]

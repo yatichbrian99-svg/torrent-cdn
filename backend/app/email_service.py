@@ -49,14 +49,21 @@ def transactional_from_address() -> str:
 
 
 def is_email_service_configured() -> bool:
-    """True when a usable Resend API key is present, regardless of whether a
-    specific send succeeds.
+    """True when ANY usable email provider is present (Posta or Resend),
+    regardless of whether a specific send succeeds.
 
     Auto-verify fallbacks must key off THIS, not off a single send result: a
     configured-but-flaky provider must never silently mark accounts verified
     (that would reopen the unverified-access hole for the price of an email
     outage). Only a genuinely absent provider — where verification is
     impossible — may auto-verify."""
+    try:
+        from .mail import get_email_service
+
+        if get_email_service().config.resolve_provider() != "none":
+            return True
+    except Exception as e:  # pragma: no cover - never break the gate on config
+        logger.warning("Mail provider resolution failed in the email gate: %s", e)
     return _get_resend() is not None
 
 
@@ -79,6 +86,26 @@ def _reset_secret() -> str:
     if configured:
         return configured
     return derive_purpose_key(settings.jwt_secret, "password-reset").hex()
+
+
+async def _send_via_posta_if_primary(
+    *, to: str, subject: str, html: str, category: str
+) -> "object | None":
+    """Send through the mail abstraction when Posta is the active provider.
+
+    Returns a SendResult when Posta handled (or failed) the message, and None
+    when Posta is not primary — in which case the caller falls through to the
+    original Resend code path unchanged. Keeping the fall-through explicit is
+    what lets this integration ship without altering today's working email.
+    """
+    from .mail import EmailMessage, get_email_service
+
+    service = get_email_service()
+    if service.config.resolve_provider() != "posta":
+        return None
+    return await service.send(
+        EmailMessage(to=(to,), subject=subject, html=html, category=category)
+    )
 
 
 def create_verification_token(user_id: UUID) -> str:
@@ -282,6 +309,19 @@ async def send_password_reset_email(email: str, user_id: UUID) -> bool:
         except Exception as e:
             logger.warning("DB fallback for reset token failed for %s: %s", user_id, e)
 
+    reset_url = build_reset_url(token)
+    html = build_reset_email_html(email, reset_url)
+
+    posta_result = await _send_via_posta_if_primary(
+        to=email,
+        subject="Reset your TorrentCDN password",
+        html=html,
+        category="password_reset",
+    )
+    if posta_result is not None:
+        logger.info("Password reset email via %s to %s (ok=%s)", posta_result.provider, email, posta_result.ok)
+        return posta_result.ok
+
     # Try to send the email
     resend = _get_resend()
     if resend is None:
@@ -298,9 +338,6 @@ async def send_password_reset_email(email: str, user_id: UUID) -> bool:
             # links — this must be visible in logs, not lost among info noise.
             logger.warning("Resend not configured — password reset for %s. Token valid for 1 hour.", email)
         return False
-
-    reset_url = build_reset_url(token)
-    html = build_reset_email_html(email, reset_url)
 
     from_email = transactional_from_address()
     try:
@@ -340,6 +377,16 @@ async def send_mfa_enabled_email(email: str) -> bool:
 
     dashboard_url = settings.app_url.rstrip("/") + "/dashboard"
     html = build_mfa_enabled_email_html(email, dashboard_url)
+
+    posta_result = await _send_via_posta_if_primary(
+        to=email,
+        subject="Two-factor authentication enabled on your TorrentCDN account",
+        html=html,
+        category="security",
+    )
+    if posta_result is not None:
+        logger.info("MFA-enabled notification via %s to %s (ok=%s)", posta_result.provider, email, posta_result.ok)
+        return posta_result.ok
 
     from_email = transactional_from_address()
     try:
@@ -382,6 +429,18 @@ async def send_verification_email(email: str, user_id: UUID) -> bool:
         return False
 
     html = build_verification_email_html(email, verify_url)
+
+    posta_result = await _send_via_posta_if_primary(
+        to=email,
+        subject="Verify your email address",
+        html=html,
+        category="account_verification",
+    )
+    if posta_result is not None:
+        logger.info("Verification email via %s to %s (ok=%s)", posta_result.provider, email, posta_result.ok)
+        if not posta_result.ok and settings.app_env != "production":
+            print(f"\n\n VERIFICATION LINK (email delivery failed): {verify_url}\n\n")
+        return posta_result.ok
 
     # Default to Resend's pre-verified test sender until the user configures their domain
     from_email = transactional_from_address()

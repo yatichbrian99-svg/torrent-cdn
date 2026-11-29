@@ -21,12 +21,6 @@ async def send_welcome_email(email: str, name: str) -> bool:
     Returns True if the email was accepted by Resend, False otherwise
     (missing API key, network error, or API rejection).
     """
-    settings = get_settings()
-    api_key = settings.resend_api_key
-    if not api_key:
-        logger.info("RESEND_API_KEY not configured — skipping welcome email for %s", email)
-        return False
-
     html = """
     <div style='font-family:monospace;background:#000;color:#fff;padding:40px;'>
       <h1 style='font-size:20px;'>Welcome to TorrentCDN</h1>
@@ -44,6 +38,30 @@ async def send_welcome_email(email: str, name: str) -> bool:
       </a>
     </div>
     """
+
+    # When Posta is the active provider, the mail abstraction owns delivery —
+    # this keeps one Posta code path (app/mail/) instead of a second one here.
+    from ..mail import EmailMessage, get_email_service
+
+    service = get_email_service()
+    if service.config.resolve_provider() == "posta":
+        result = await service.send(
+            EmailMessage(
+                to=(email,),
+                subject="Welcome to TorrentCDN",
+                html=html,
+                text=None,
+                category="system",
+            )
+        )
+        logger.info("Welcome email via %s to %s (ok=%s)", result.provider, email, result.ok)
+        return result.ok
+
+    settings = get_settings()
+    api_key = settings.resend_api_key
+    if not api_key:
+        logger.info("RESEND_API_KEY not configured — skipping welcome email for %s", email)
+        return False
 
     try:
         async with httpx.AsyncClient(timeout=15) as client:
