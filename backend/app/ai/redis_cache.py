@@ -196,7 +196,12 @@ def _blocking_twin(client: Any) -> Any | None:
     allowed["client_name"] = f"{allowed.get('client_name') or 'app-cdn'}:twin"
     try:
         allowed["db"] = int(allowed.get("db") or 0)
-        return blocking_redis.Redis(**allowed)
+        # A busy twin must wait, not fail. The cap of 2 is small on purpose
+        # (the pull budget counts it), so two concurrent claims on a third
+        # thread used to raise MaxConnectionsError and fail the nonce closed —
+        # which the live two-instance test saw as nonce_store_unavailable.
+        pool = blocking_redis.BlockingConnectionPool(timeout=2.0, **allowed)
+        return blocking_redis.Redis(connection_pool=pool)
     except Exception:  # pragma: no cover - malformed pool settings
         return None
 
