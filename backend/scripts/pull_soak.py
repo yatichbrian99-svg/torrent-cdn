@@ -83,11 +83,19 @@ class SoakPullWorker(PullWorker):
             code = ""
             if body:
                 try:
-                    code = str(json.loads(body).get("error", {}).get("code", ""))
+                    payload = json.loads(body)
+                    code = str(payload.get("error", {}).get("code", ""))
+                    if not code:
+                        # A plain 404 body is ``{"detail": "Not Found"}``: no
+                        # AI error code at all, which is itself the finding.
+                        code = f"detail={str(payload.get('detail', ''))[:40]}"
                 except ValueError:
                     code = body.strip()[:40]
+            url = getattr(getattr(exc, "request", None), "url", "")
+            path = url.path if url != "" else ""
             PARK_ERRORS[
-                f"{type(exc).__name__} {getattr(response, 'status_code', '')} {code}"
+                f"{type(exc).__name__} {getattr(response, 'status_code', '')} "
+                f"{code} {path}"
             ] += 1
             raise
 
