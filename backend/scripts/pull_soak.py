@@ -762,7 +762,10 @@ async def _chaos(
     logs: ProcLogs,
 ) -> None:
     rng = random.Random(4242)
-    next_kill = started + args.kill_interval
+    # S-c wants a quiet half before the same chaos: the delay is a schedule
+    # offset, not a different chaos profile.
+    chaos_start = started + args.chaos_after
+    next_kill = max(started + args.kill_interval, chaos_start + args.kill_interval)
     coordinator_done = False
     redis_done = False
     while not stop.is_set():
@@ -771,14 +774,15 @@ async def _chaos(
         if (
             args.redis_restart_at
             and not redis_done
-            and elapsed >= args.duration * args.redis_restart_at
+            and elapsed >= args.chaos_after + args.duration * args.redis_restart_at
         ):
             redis_done = True
             events.append(await _restart_redis(args, elapsed))
         if (
             args.coordinator_restart_at
             and not coordinator_done
-            and elapsed >= args.duration * args.coordinator_restart_at
+            and elapsed
+            >= args.chaos_after + args.duration * args.coordinator_restart_at
         ):
             coordinator_done = True
             events.append(
@@ -1306,6 +1310,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--queue-ttl-seconds", type=int, default=90)
     parser.add_argument("--idle-seconds", type=float, default=60.0)
     parser.add_argument("--kill-interval", type=float, default=90.0)
+    # S-c asks for one continuous run: the first half quiet, the second half
+    # with the same chaos. Zero keeps every soak before C6b unchanged.
+    parser.add_argument("--chaos-after", type=float, default=0.0)
     parser.add_argument("--coordinator-restart-at", type=float, default=0.5)
     parser.add_argument("--redis-restart-at", type=float, default=0.6)
     parser.add_argument("--redis-container", default="tcdn-ai-dev-redis-1")
