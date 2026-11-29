@@ -261,9 +261,12 @@ async def test_an_expired_start_leaves_no_canary(monkeypatch):
         count=2,
         pool_size=4,
         overrides={
+            # 5 s is the configured minimum for both TTLs (``ge=5``), not 1 s:
+            # 1 s used to be dropped silently by ``_env``, and passing it
+            # through would refuse the boot rather than shorten the window.
             "TCDN_AI_PULL_START_TIMEOUT_SECONDS": "1",
-            "TCDN_AI_PULL_PARK_TTL_SECONDS": "1",
-            "TCDN_AI_PULL_QUEUE_TTL_SECONDS": "1",
+            "TCDN_AI_PULL_PARK_TTL_SECONDS": "5",
+            "TCDN_AI_PULL_QUEUE_TTL_SECONDS": "5",
         },
     )
     try:

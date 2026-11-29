@@ -105,6 +105,12 @@ def _env(
         # the app correctly skips it, which F5 must not confuse with a pass.
         env["TCDN_AI_TOKENIZER_PROFILES_JSON"] = profiles_json
         env["TCDN_AI_TOKENIZER_ARTIFACT_DIR"] = artifact_dir
+    if overrides:
+        # Applied last, so a caller can tighten a TTL or loosen a limiter for
+        # the run it is about to make. This used to be accepted and silently
+        # dropped, which made a test that set a 1 s TTL run with the 20 s
+        # default and pass via a different failure path.
+        env.update(overrides)
     return env
 
 
