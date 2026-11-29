@@ -57,11 +57,11 @@ def test_budget_property_counts_every_pool_in_every_process():
     # a "50" budget.
     assert settings.pull_park_pool_size == 12
     assert settings.pull_frame_pool_size == 6
-    assert settings.redis_app_pool_size == 4
+    assert settings.redis_app_pool_size == 8
     assert settings.redis_twin_pool_size == 2
-    assert settings.redis_reserved_shared == 12
+    assert settings.redis_reserved_shared == 8
     assert settings.pull_redis_budget(1) == 50
-    assert settings.pull_redis_budget(2) == 88
+    assert settings.pull_redis_budget(2) == 92
     assert settings.redis_max_connections == 50
 
 
@@ -95,9 +95,9 @@ def test_two_workers_with_the_default_pool_is_refused_by_name(caplog):
 
 
 def test_a_smaller_pool_fits_the_same_fleet_on_a_bigger_plan():
-    # (20 + 20 + 6 + 4 + 4) x 2 workers + 12 reserve = 120, which fits a
-    # 120-connection plan and not the default 50.
-    settings = _mountable(AISettings(pull_park_pool_size=20, redis_max_connections=120))
+    # (20 + 20 + 6 + 8 + 4) x 2 workers + 8 reserve = 124, which fits a
+    # 124-connection plan and not the default 50.
+    settings = _mountable(AISettings(pull_park_pool_size=20, redis_max_connections=124))
     decision = _decide(settings, workers="2")
     assert decision.enabled is True
 
@@ -112,9 +112,9 @@ def test_a_connection_budget_below_the_pools_is_refused():
 
 
 def test_a_larger_max_connection_budget_accepts_more_workers():
-    # (12 + 12 + 6 + 4 + 4) x 4 workers + 12 reserve = 164, so the budget has to
-    # say at least 164.
-    settings = _mountable(AISettings(redis_max_connections=164))
+    # (12 + 12 + 6 + 8 + 4) x 4 workers + 8 reserve = 176, so the budget has to
+    # say at least 176.
+    settings = _mountable(AISettings(redis_max_connections=176))
     decision = _decide(settings, workers="4")
     assert decision.enabled is True
 

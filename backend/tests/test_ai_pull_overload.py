@@ -1,3 +1,4 @@
+# ruff: noqa: F811 — fixtures are imported from test_ai_pull for reuse.
 """C6b/A5: overload is shed with a stable, retryable answer.
 
 Fifty clients against twenty single-slot workers is expected to exceed

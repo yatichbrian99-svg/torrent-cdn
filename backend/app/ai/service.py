@@ -724,6 +724,7 @@ class Coordinator:
             if node.last_heartbeat is not None
             and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
         ]
+
         async def _candidates() -> list[WorkerCandidate]:
             """Score every live node, with the pull readiness of the moment."""
             current = [self._candidate(node, now=now) for node in nodes]

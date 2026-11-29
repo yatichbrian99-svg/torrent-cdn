@@ -216,7 +216,7 @@ class AISettings(BaseSettings):
     #: client every ticket/nonce/rate-limit path uses. Default 12: the largest
     #: pool that leaves room for the frame client, the CDN client and the two
     #: synchronous twins inside the 50-connection Render Key Value plan —
-    #: (12 + 12 + 6 + 4 + 4) x 1 worker + 12 reserve = 50 (C6b/A2).
+    #: (12 + 12 + 6 + 8 + 4) x 1 worker + 8 reserve = 50 (C6b/A2).
     pull_park_pool_size: int = Field(default=12, ge=1, le=500)
     #: Per-instance parked cap. The effective cap is the smaller of this and
     #: ``pull_park_pool_size``: a park above the pool size would wait for a
@@ -262,7 +262,7 @@ class AISettings(BaseSettings):
     #: process does not own: pull workers parked from outside, the soak harness
     #: and an operator's redis-cli. A budget that ignores them is a budget that
     #: Redis refuses under load (C6b/A2), so they are counted by construction.
-    redis_reserved_shared: int = Field(default=12, ge=0)
+    redis_reserved_shared: int = Field(default=8, ge=0)
     #: The frame stream's own pool. Frames used to borrow the park pool, so a
     #: process with every park slot busy could not read a frame — the measured
     #: source of ``MaxConnectionsError`` 500s mid-stream (C6b/A3).
@@ -281,7 +281,7 @@ class AISettings(BaseSettings):
     #: Hard cap on the CDN's own Redis client (rate limits, replay cache, daily
     #: verification counter). It defaults to a small pool because it is counted
     #: in the pull budget even though it lives on the other URL.
-    redis_app_pool_size: int = Field(default=4, ge=1, le=500)
+    redis_app_pool_size: int = Field(default=8, ge=1, le=500)
     #: Hard cap on each synchronous twin (ticket replay cache, nonce store).
     #: Two twins per process, so the formula counts this twice.
     redis_twin_pool_size: int = Field(default=2, ge=1, le=50)
