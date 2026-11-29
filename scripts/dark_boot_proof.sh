@@ -132,11 +132,23 @@ DB_URL="postgresql://tcdn:tcdn@$PG:5432/tcdn"
 # lazy _IncludedRouter, so app.routes shows placeholders and the OpenAPI paths
 # are the honest list of what is reachable.
 routes_snapshot() {  # routes_snapshot <image> <outfile>
+  # Production boot refuses to start without these three, and a refused import
+  # writes an empty file. That used to read as "route table identical (0
+  # routes)" — a vacuous PASS — so the refusal is now a hard failure and the
+  # caller also refuses an empty snapshot.
   docker run --rm \
     -e APP_ENV=production -e JWT_SECRET="proof-secret-that-is-at-least-32-chars-long!!" \
-    --entrypoint sh "$1" -c \
-    'cd /app && python -c "from app.main import app; print(chr(10).join(sorted(app.openapi()[\x27paths\x27])))"' \
-    > "$2" 2>/dev/null || { echo "could not read the route table of $1" >&2; return 1; }
+    -e MEDIAMTX_HOOK_SECRET="proof-mediamtx-secret" \
+    -e TRUSTED_HOSTS="www.torrentcdn.store" \
+    -e APP_URL="https://www.torrentcdn.store" \
+    --workdir /app --entrypoint python -i "$1" - \
+    <<'PY' > "$2" 2>/dev/null
+from app.main import app
+
+print(chr(10).join(sorted(app.openapi()["paths"])))
+PY
+  [ $? -eq 0 ] || { echo "could not read the route table of $1" >&2; return 1; }
+  [ -s "$2" ] || { echo "empty route table from $1" >&2; return 1; }
 }
 
 boot_and_check() {  # boot_and_check <image> <port> <label> [extra -e args...]
@@ -209,9 +221,10 @@ boot_and_check "$APP_BRANCH" "$((PORT + 4))" "branch, pull flag without main fla
 if [ "$SKIP_MAIN" -eq 0 ]; then
   echo ""
   echo "── route table vs origin/main ──────────────────────────"
-  routes_snapshot "$APP_BRANCH" /tmp/routes-branch.txt
-  routes_snapshot "$APP_MAIN" /tmp/routes-main.txt
-  if diff -u /tmp/routes-main.txt /tmp/routes-branch.txt > /tmp/routes.diff; then
+  if ! routes_snapshot "$APP_BRANCH" /tmp/routes-branch.txt \
+    || ! routes_snapshot "$APP_MAIN" /tmp/routes-main.txt; then
+    fail "route table could not be read from both images"
+  elif diff -u /tmp/routes-main.txt /tmp/routes-branch.txt > /tmp/routes.diff; then
     pass "route table identical ($(wc -l < /tmp/routes-branch.txt) routes)"
   else
     fail "route tables differ:"; sed -n '1,20p' /tmp/routes.diff
