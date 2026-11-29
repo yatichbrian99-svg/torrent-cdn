@@ -363,6 +363,30 @@ What it does **not** do:
 - The comparison can run over the pull transport as well: a listener-less pull
   node receives a verification envelope that is indistinguishable from a
   customer job.
+- **C7/C2 re-measured (2026-11-30).** `scripts/verification_eligibility.py` on
+  this branch still reports `13/100 requests deterministic (13.00%), sample 3%
+  -> 0.39% of all requests get a comparison attempt`, and a seeded request is
+  still refused with `unsupported_parameter` (shape `seeded_temp0`, count 2,
+  `accepted: false`). **No change was made to sampling eligibility**: enabling
+  sampling for seeded requests requires an honest-mismatch measurement across
+  two real Ollama instances (200 prompts), and no Ollama instance exists on this
+  machine, so the measurement is **not measured** and seeded requests stay
+  ineligible. The default `temperature` is untouched.
+- A 10-minute, 50-client pull soak at 20 % sampling (the C6b C2 run, scratch
+  database kept) shows what coverage looks like in practice: **2792 jobs, 598
+  verification rows — 475 `agreed/completed`, 98 `not_sampled/daily_cap_reached`,
+  17 `dispatch_failed` with reason `verification_transport_failed`, 5
+  `scheduled`, 3 `dispatched`**. So the daily cap, not the sampling rate, was
+  the binding limit in that shape.
+
+**P1 6.1 is still PARTIAL.** What is shipped: sampling at `temperature == 0`,
+owner-distinct pairing, a third execution on disagreement, penalties only on a
+majority verdict, pull-transport sampling, and per-reason lost-sample records.
+What is not: seeded-request determinism is unverified (so seeded requests are
+refused, not sampled), near-miss tolerance is a placeholder, and a single-owner
+fleet cannot be verified at all (`no_alternate_node`). Same-owner collusion is
+unverifiable by design; the C7 cheater soak in
+`docs/tcdn-ai/VERIFICATION_REPORT.md` quantifies the escape fraction.
 
 Nothing in this repository should be read as claiming "verified inference" for
 unsampled jobs, or as a substitute for an independent evaluation of a model's
