@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import secrets
+import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, replace
@@ -723,10 +724,13 @@ class Coordinator:
             if node.last_heartbeat is not None
             and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
         ]
-        candidates = [self._candidate(node, now=now) for node in nodes]
-        if self.pull is not None:
+        async def _candidates() -> list[WorkerCandidate]:
+            """Score every live node, with the pull readiness of the moment."""
+            current = [self._candidate(node, now=now) for node in nodes]
+            if self.pull is None:
+                return current
             enriched: list[WorkerCandidate] = []
-            for candidate in candidates:
+            for candidate in current:
                 if candidate.transport == "pull":
                     # Backoff suppresses pull_ready on every replica, not just
                     # the one that saw the failure (G4).
@@ -734,7 +738,9 @@ class Coordinator:
                     p95, _measured = self.pull.metrics.dispatch_p95(candidate.node_id)
                     candidate = replace(candidate, parked=ready, dispatch_ms_p95=p95)
                 enriched.append(candidate)
-            candidates = enriched
+            return enriched
+
+        candidates = await _candidates()
         requirements = Requirements(
             model=request.model,
             vram_gb=request.vram_gb or model.required_vram_gb,
@@ -748,7 +754,25 @@ class Coordinator:
             ),
             via_gateway=via_gateway,
         )
-        selection = select_worker(candidates, requirements, now=now)
+        # Overload behaviour (C6b/A5). With no parked worker the honest answer
+        # is a fast 503 with Retry-After; a deployment can instead raise
+        # ``pull_dispatch_wait_seconds`` to wait for one, bounded by that
+        # deadline and re-reading pull readiness on every poll. Either way the
+        # failure is the same stable code, so a client behaves identically.
+        wait_seconds = float(self.settings.pull_dispatch_wait_seconds)
+        dispatch_deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                selection = select_worker(candidates, requirements, now=now)
+                break
+            except NoEligibleWorker:
+                if self.pull is None or wait_seconds <= 0:
+                    raise
+                if time.monotonic() >= dispatch_deadline:
+                    raise
+                self.pull.metrics.record_dispatch_wait()
+                await asyncio.sleep(0.05)
+                candidates = await _candidates()
         worker = selection.worker
         node = next(n for n in nodes if n.node_id == worker.node_id)
 

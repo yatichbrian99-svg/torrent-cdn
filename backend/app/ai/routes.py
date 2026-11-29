@@ -819,6 +819,9 @@ _RETRY_AFTER_FOR_CODE = {
     # Pull capacity/store outages are transient: a slot frees, or Redis
     # reconnects, without a process restart.
     "pull_capacity": "1",
+    # Overload is shed, not queued: no parked worker means try again shortly
+    # (C6b/A5). Without this a 503 carried no hint at all.
+    "no_eligible_worker": "1",
     "pull_store_unavailable": "2",
     "pull_handoff_failed": "2",
 }

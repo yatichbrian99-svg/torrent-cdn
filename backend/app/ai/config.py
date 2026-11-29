@@ -267,6 +267,13 @@ class AISettings(BaseSettings):
     #: process with every park slot busy could not read a frame — the measured
     #: source of ``MaxConnectionsError`` 500s mid-stream (C6b/A3).
     pull_frame_pool_size: int = Field(default=6, ge=1, le=500)
+    #: How long a placement waits for a parked worker before shedding.
+    #: 0 (the default) is a fast 503 with ``Retry-After``: under overload the
+    #: honest answer is "come back", not a request that occupies a coordinator
+    #: slot for as long as the fleet is busy. A deployment that prefers a short
+    #: bounded wait raises this; the deadline is a hard ceiling, and the same
+    #: stable code is returned when it expires (C6b/A5).
+    pull_dispatch_wait_seconds: float = Field(default=0.0, ge=0, le=30)
     #: Frame reads poll instead of holding a connection in a blocking XREAD:
     #: a blocking reader needs one connection per concurrent stream, which no
     #: fixed pool can satisfy. This is the sleep between empty polls.

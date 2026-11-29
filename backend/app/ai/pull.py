@@ -116,6 +116,9 @@ class PullMetrics:
         self.strikes_recorded = 0
         self.backpressure_aborts = 0
         self.idle_timeouts = 0
+        #: Placements that found no parked worker and waited, by design, for the
+        #: bounded dispatch window instead of failing at once (C6b/A5).
+        self.dispatch_waits = 0
 
     def record_dispatch(self, node_id: str, milliseconds: float) -> None:
         value = max(0.0, float(milliseconds))
@@ -155,6 +158,10 @@ class PullMetrics:
         with self._lock:
             self.idle_timeouts += 1
 
+    def record_dispatch_wait(self) -> None:
+        with self._lock:
+            self.dispatch_waits += 1
+
     def dispatch_p95(self, node_id: str) -> tuple[int, bool]:
         """(p95 milliseconds, measured?). Unmeasured means the default is used."""
         with self._lock:
@@ -188,6 +195,7 @@ class PullMetrics:
                 "strikes_recorded": self.strikes_recorded,
                 "backpressure_aborts": self.backpressure_aborts,
                 "idle_timeouts": self.idle_timeouts,
+                "dispatch_waits": self.dispatch_waits,
             }
 
 
