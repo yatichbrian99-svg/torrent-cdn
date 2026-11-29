@@ -76,8 +76,16 @@ def _settings(park_pool: int):
     )
 
 
-async def _child(park_pool: int, label: str) -> dict[str, Any]:
-    """One coordinator process's worth of pools and traffic."""
+async def _child(
+    park_pool: int, label: str, hold_seconds: float = 0.0
+) -> dict[str, Any]:
+    """One coordinator process's worth of pools and traffic.
+
+    ``hold_seconds`` keeps every pool open after the steps succeed. Without it
+    the whole child finished between two samples, the sampler only ever saw its
+    own connection (peak 1) and a two-process run "passed" while proving
+    nothing about the cap.
+    """
     from redis.asyncio import BlockingConnectionPool, Redis
 
     from app.ai.keyring import KeyRing
@@ -162,6 +170,9 @@ async def _child(park_pool: int, label: str) -> dict[str, Any]:
         limit = await limiter.allow("probe-key")
         out["steps"]["rate_limit_allowed"] = bool(limit.allowed)
         out["steps"]["ticket_service"] = tickets is not None
+        if hold_seconds:
+            # Pools stay open (parks included) so CLIENT LIST can see the peak.
+            await asyncio.sleep(hold_seconds)
         return out
     finally:
         for task in parks:
@@ -231,7 +242,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         sampler = asyncio.create_task(_sample(args.maxclients))
         if args.processes == 1:
             children = [
-                asyncio.create_task(_child(args.park_pool_size, f"p{index}"))
+                asyncio.create_task(
+                    _child(args.park_pool_size, f"p{index}", args.hold_seconds)
+                )
                 for index in range(1)
             ]
             results: list[Any] = await asyncio.gather(*children, return_exceptions=True)
@@ -246,6 +259,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                     str(args.park_pool_size),
                     "--label",
                     f"p{index}",
+                    "--hold-seconds",
+                    str(args.hold_seconds),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -267,35 +282,82 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                     )
         await asyncio.sleep(0.5)
         sample = await sampler
+        from app.ai.config import AISettings
+
+        budget_settings = AISettings(
+            environment="development",
+            api_key_pepper="budget-probe-pepper",
+            pull_transport_enabled=True,
+            redis_url=REDIS_URL,
+            pull_park_pool_size=args.park_pool_size,
+            redis_max_connections=args.maxclients,
+        )
+        used = budget_settings.pull_redis_budget(args.processes)
         report: dict[str, Any] = {
             "processes": args.processes,
             "park_pool_size": args.park_pool_size,
+            # The mount decision refuses a pool that does not fit, so the same
+            # arithmetic is reported beside the measured peak: a probe that
+            # only counts connections would call a refused config healthy.
+            "budget": {
+                "formula_used": used,
+                "cap": args.maxclients,
+                "fits": used <= args.maxclients,
+                "workers": args.processes,
+                "park_pool_size": args.park_pool_size,
+            },
             "children": [
                 result if isinstance(result, dict) else {"error": repr(result)}
                 for result in results
             ],
             "clients": sample,
         }
-        failures = [child for child in report["children"] if "error" in child]
-        steps_ok = all(
-            all(
-                value is True
-                for value in child.get("steps", {}).values()
-                if isinstance(value, bool)
-            )
-            and child.get("steps", {}).get("parks_held") == args.park_pool_size
-            for child in report["children"]
-            if "error" not in child
-        )
-        report["ok"] = (
-            not failures
-            and steps_ok
-            and sample["peak_total"] <= args.maxclients
-            and sample["rejected_connections"] == 0
-        )
+        report["ok"], report["verdict"] = _verdict(report, args)
         return report
     finally:
         _stop_redis()
+
+
+def _verdict(report: dict[str, Any], args: argparse.Namespace) -> tuple[bool, dict]:
+    """The probe's own answer, with every clause able to fail.
+
+    The C6b version computed ``all(...)`` over children and silently treated an
+    empty set as success: a child that never produced JSON, or a run whose
+    connections all closed before the first sample, reported ok=True.
+    """
+    children = report.get("children") or []
+    sample = report.get("clients") or {}
+    reasons: list[str] = []
+    if len(children) != args.processes:
+        reasons.append(
+            f"expected {args.processes} child result(s), got {len(children)}"
+        )
+    for index, child in enumerate(children):
+        if "error" in child:
+            reasons.append(f"child {index} error: {child['error']}")
+            continue
+        steps = child.get("steps") or {}
+        if not steps:
+            reasons.append(f"child {index} reported no steps")
+        false_steps = sorted(
+            name
+            for name, value in steps.items()
+            if isinstance(value, bool) and value is not True
+        )
+        if false_steps:
+            reasons.append(f"child {index} failed: {false_steps}")
+        if steps.get("parks_held") != args.park_pool_size:
+            reasons.append(
+                f"child {index} held {steps.get('parks_held')} park slots, "
+                f"wanted {args.park_pool_size}"
+            )
+    if int(sample.get("peak_total") or 0) <= 1:
+        reasons.append("the sampler never saw the children (peak <= 1)")
+    if int(sample.get("peak_total") or 0) > args.maxclients:
+        reasons.append("peak exceeded the server's maxclients")
+    if int(sample.get("rejected_connections") or 0) != 0:
+        reasons.append("the server rejected a connection")
+    return (not reasons, {"reasons": reasons, "children": len(children)})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -305,9 +367,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--maxclients", type=int, default=50)
     parser.add_argument("--child", action="store_true")
     parser.add_argument("--label", default="p0")
+    # Long enough for the sampler (100 ms period) to see the held pools.
+    parser.add_argument("--hold-seconds", type=float, default=2.0)
     args = parser.parse_args(argv)
     if args.child:
-        result = asyncio.run(_child(args.park_pool_size, args.label))
+        result = asyncio.run(_child(args.park_pool_size, args.label, args.hold_seconds))
         print(json.dumps(result))
         return 0
     report = asyncio.run(_run(args))
