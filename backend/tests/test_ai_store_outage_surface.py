@@ -51,7 +51,7 @@ def _break_redis_limiter(coordinator) -> None:
 
 class TestAdminSurvivesRedisOutage:
     def test_a_real_admin_session_reaches_the_store_posture_with_redis_down(
-        self, client, ai_override, mock_conn, admin_headers
+        self, client, ai_override, mock_conn, admin_headers, ai_surface_mounted
     ):
         _break_redis_limiter(ai_override.coordinator)
         mock_conn.fetchrow.return_value = {"is_admin": True}
@@ -81,7 +81,7 @@ class TestAdminSurvivesRedisOutage:
 
 class TestWebhooksSurviveRedisOutage:
     def test_the_ai_credit_webhook_is_not_503_with_redis_down(
-        self, client, ai_override
+        self, client, ai_override, ai_surface_mounted
     ):
         _break_redis_limiter(ai_override.coordinator)
 

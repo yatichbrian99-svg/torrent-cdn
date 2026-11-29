@@ -405,7 +405,8 @@ class TestZeroBillingEffect:
 
 class TestAdminSurface:
     def test_the_report_is_admin_only_and_carries_the_bar(
-        self, client, ai_env, mock_conn, admin_headers, monkeypatch
+        self, client, ai_env, mock_conn, admin_headers, monkeypatch,
+        ai_surface_mounted,
     ):
         ai_routes.set_coordinator_for_tests(ai_env.coordinator)
         try:

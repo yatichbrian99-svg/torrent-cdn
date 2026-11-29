@@ -23,7 +23,10 @@ from app.ai import routes as ai_routes
 from app.ai import status as status_mod
 from app.main import app
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.usefixtures("ai_surface_mounted"),
+]
 
 
 @asynccontextmanager

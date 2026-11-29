@@ -295,6 +295,23 @@ def admin_headers(client, admin_user_id):
 # the CDN tests must not pay to import the AI package.
 
 
+@pytest.fixture
+def ai_surface_mounted():
+    """Skip an HTTP-level AI test when the surface is not mounted at all.
+
+    With ``ENABLE_TCDN_AI`` off the app correctly answers 404 for every
+    ``/api/ai/v1`` path, which a test that expects a 200 or a 403 would read as
+    a failure instead of the dark boot it is.
+    """
+    from app.ai.mount import decide_ai_mount
+    from app.config import get_settings
+
+    # The same decision the app made at import time; the route table itself is
+    # wrapped in _IncludedRouter entries and cannot be inspected by path.
+    if not decide_ai_mount(get_settings().app_env).enabled:
+        pytest.skip("ENABLE_TCDN_AI is off: /api/ai/v1 is not mounted")
+
+
 @pytest_asyncio.fixture
 async def ai_env():
     """Coordinator backed by the in-memory store, one priced model, one key."""
