@@ -600,6 +600,11 @@ class WorkerSlot:
     kills: int = 0
     jobs: int = 0
     restarts: int = 0
+    #: How often this node forges its output (0.0 = honest), and which owning
+    #: account it parks under. A colluding pair shares one owner on purpose.
+    cheater: float = 0.0
+    owner: int = 0
+    colluding: int | None = None
     heartbeat_task: asyncio.Task | None = None
     heartbeat_failures: int = 0
     heartbeat_error_types: dict[str, int] = field(default_factory=dict)
@@ -607,6 +612,111 @@ class WorkerSlot:
     @property
     def node_id(self) -> str:
         return str(self.info.identity.node_id)
+
+
+async def _cheater_report(seed: Any, slots: list[WorkerSlot]) -> dict[str, Any]:
+    """What the verification lane did to each node, cheater or honest (C7/C1)."""
+    async with seed.pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT job_id, primary_node_id, verification_node_id,
+                      tertiary_node_id, faulty_node_id, status, outcome,
+                      created_at, completed_at
+               FROM ai_verifications"""
+        )
+        nodes = await conn.fetch(
+            """SELECT node_id, suspended, reputation, mismatch_events, review_reason
+               FROM ai_nodes"""
+        )
+        failed = await conn.fetch(
+            """SELECT subject, created_at FROM ai_audit_log
+               WHERE event = 'node.verification_failed' ORDER BY id"""
+        )
+    state = {row["node_id"]: dict(row) for row in nodes}
+    first_fail: dict[str, Any] = {}
+    for row in failed:
+        if row["subject"] and row["subject"] not in first_fail:
+            first_fail[row["subject"]] = row["created_at"]
+    by_node: dict[str, list[Any]] = {}
+    for row in rows:
+        for node_id in (
+            row["primary_node_id"],
+            row["verification_node_id"],
+            row["tertiary_node_id"],
+        ):
+            if node_id:
+                by_node.setdefault(node_id, []).append(row)
+    per_node: dict[str, Any] = {}
+    soles: list[dict[str, Any]] = []
+    pair_escape = {"agreed": 0, "sampled": 0}
+    honest = {"nodes": 0, "faults": 0, "suspended": 0, "penalties": 0}
+    for slot in slots:
+        node_id = slot.node_id
+        mine = by_node.get(node_id, [])
+        primary = [row for row in mine if row["primary_node_id"] == node_id]
+        faults = sum(1 for row in mine if row["faulty_node_id"] == node_id)
+        first_sample = min((row["created_at"] for row in mine), default=None)
+        detected = first_fail.get(node_id)
+        entry = {
+            "kind": (
+                "colluding-pair"
+                if slot.colluding is not None
+                else "cheater"
+                if slot.cheater > 0
+                else "honest"
+            ),
+            "owner": slot.owner,
+            "jobs": slot.jobs,
+            "sampled": len(mine),
+            "as_primary": len(primary),
+            "outcomes": dict(Counter(row["outcome"] for row in mine if row["outcome"])),
+            "faults": faults,
+            "forged": getattr(
+                getattr(slot.info.agent, "backend", None), "forgeries", 0
+            ),
+            "detected": detected is not None,
+            "seconds_to_detection": (
+                round((detected - first_sample).total_seconds(), 1)
+                if detected is not None and first_sample is not None
+                else None
+            ),
+            "suspended": bool(state.get(node_id, {}).get("suspended")),
+            "reputation": state.get(node_id, {}).get("reputation"),
+            "review_reason": state.get(node_id, {}).get("review_reason"),
+        }
+        per_node[node_id] = entry
+        if entry["kind"] == "cheater":
+            soles.append(entry)
+        if entry["kind"] == "colluding-pair":
+            pair_escape["sampled"] += len(primary)
+            pair_escape["agreed"] += sum(
+                1 for row in primary if row["outcome"] == "agreed"
+            )
+        if entry["kind"] == "honest":
+            honest["nodes"] += 1
+            honest["faults"] += faults
+            honest["penalties"] += 1 if detected else 0
+            honest["suspended"] += 1 if entry["suspended"] else 0
+    return {
+        "per_node": per_node,
+        "detection_rate_sole": (
+            round(sum(1 for e in soles if e["detected"]) / len(soles), 3)
+            if soles
+            else None
+        ),
+        "seconds_to_detection": [
+            e["seconds_to_detection"] for e in soles if e["detected"]
+        ],
+        "colluding_pair": {
+            "sampled": pair_escape["sampled"],
+            "agreed": pair_escape["agreed"],
+            "escape_fraction": (
+                round(pair_escape["agreed"] / pair_escape["sampled"], 3)
+                if pair_escape["sampled"]
+                else None
+            ),
+        },
+        "honest": honest,
+    }
 
 
 async def _start_worker(slot: WorkerSlot, env: Any) -> None:
@@ -705,15 +815,137 @@ async def _kill_worker(slot: WorkerSlot, *, chaos: bool = True) -> None:
     slot.task = None
 
 
-async def _second_account(seed: Any) -> str:
-    """A second owning account, so verification pairing has two owners."""
+class CheatingBackend:
+    """An EchoBackend that forges its output with probability ``probability``.
+
+    Verification compares independent executions of the same deterministic
+    request, so a node only "cheats" if the same prompt can produce a different
+    output. The corruption is deterministic per ``(salt, call index)`` so a run
+    can be replayed, and two backends sharing a salt forge *identically* — which
+    is exactly the colluding pair an owner-distinct pairing rule must make
+    unprofitable rather than detectable.
+    """
+
+    name = "dev-stub-cheater"
+
+    def __init__(self, *, probability: float, salt: str) -> None:
+        from app.ai.worker import EchoBackend
+
+        self.inner = EchoBackend(allow=True)
+        self.probability = probability
+        self.salt = salt
+        self.calls = 0
+        self.last_usage: dict[str, int] = {}
+        self.last_transcript: tuple[Any, ...] = ()
+        self.forgeries = 0
+
+    @property
+    def transcript_source(self) -> str:
+        return "simulated"
+
+    async def stream(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        stop: list[str],
+    ):
+        cheat = random.Random(f"{self.salt}:{self.calls}").random() < self.probability
+        self.calls += 1
+        if cheat:
+            self.forgeries += 1
+        index = 0
+        async for chunk in self.inner.stream(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+        ):
+            if cheat and index == 0:
+                yield f"forged[{model}]: {chunk}"
+            else:
+                yield chunk
+            index += 1
+        self.last_usage = dict(self.inner.last_usage)
+        records = list(self.inner.last_transcript)
+        if cheat and records:
+            # The receipt digest is built over the transcript, so a cheater that
+            # only altered text would still publish the honest commitment.
+            from dataclasses import replace
+
+            first = records[0]
+            records[0] = replace(first, token_id=(first.token_id + 1) % 32_000)
+        self.last_transcript = tuple(records)
+
+
+def _worker_plan(args: argparse.Namespace, keys: list[str]) -> list[dict[str, Any]]:
+    """Decide each worker's owner, and whether it forges (C7/C1).
+
+    Honest workers all park under the first account; each 100%-or-intermittent
+    cheater gets an owner of its own; a colluding pair shares one owner so the
+    owner-distinct pairing rule — not a hash comparison — is what has to stop it.
+    """
+    owners = len(keys)
+    cheaters = min(args.cheaters, args.workers)
+    pairs = min(args.colluding_pairs, max(0, (args.workers - cheaters) // 2))
+    if 1 + cheaters + pairs > owners:
+        raise SystemExit(
+            f"--owners {owners} cannot host {cheaters} cheater owners and {pairs} "
+            "colluding pair(s) beside the honest account"
+        )
+    probs = [float(part) for part in str(getattr(args, "cheat_probs", "")).split(",") if part.strip()]
+    if not probs:
+        probs = [float(args.cheat_prob)]
+    plan: list[dict[str, Any]] = []
+    for index in range(args.workers):
+        if index < cheaters:
+            plan.append(
+                {
+                    "key": keys[1 + index],
+                    "owner": 1 + index,
+                    "cheat": probs[index % len(probs)],
+                    "salt": f"sole-{index}",
+                    "colluding": None,
+                }
+            )
+        elif index < cheaters + 2 * pairs:
+            pair = (index - cheaters) // 2
+            plan.append(
+                {
+                    "key": keys[1 + cheaters + pair],
+                    "owner": 1 + cheaters + pair,
+                    "cheat": 1.0,
+                    "salt": f"pair-{pair}",
+                    "colluding": pair,
+                }
+            )
+        else:
+            plan.append(
+                {
+                    "key": keys[0],
+                    "owner": 0,
+                    "cheat": 0.0,
+                    "salt": None,
+                    "colluding": None,
+                }
+            )
+    return plan
+
+
+async def _owner_account(seed: Any, label: str) -> str:
+    """One more owning account, so verification pairing has distinct owners."""
     from app.ai.keyring import KeyRing
     from app.ai.service import Coordinator
     from app.ai.store import PostgresStore
 
     coordinator = Coordinator(
         store=PostgresStore(seed.pool, seed.settings),
-        keyring=KeyRing.generate("soak-second"),
+        keyring=KeyRing.generate(f"soak-{label}"),
         settings=seed.settings,
     )
     account = str(uuid.uuid4())
@@ -721,7 +953,7 @@ async def _second_account(seed: Any) -> str:
         await conn.execute(
             "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')",
             uuid.UUID(account),
-            f"soak-{account}@example.test",
+            f"{label}-{account}@example.test",
         )
     api_key = await coordinator.provision_api_key(
         account, scopes=("inference", "worker")
@@ -729,8 +961,8 @@ async def _second_account(seed: Any) -> str:
     await coordinator.store.credit(
         account,
         100_000_000,
-        source="soak:seed",
-        idempotency_key=f"soak-seed-{account}",
+        source=f"soak:{label}",
+        idempotency_key=f"soak-{label}-{account}",
         kind="credit_purchase",
     )
     return api_key
@@ -1101,21 +1333,43 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         },
     }
     try:
-        # Two owning accounts, `workers` nodes split between them.
-        second_key = await _second_account(seed)
+        # One owning account per independent operator: honest workers share the
+        # first, each cheater gets its own, and a colluding pair shares one on
+        # purpose (C7/C1).
+        keys = [env.api_key]
+        for owner_index in range(1, max(2, args.owners)):
+            keys.append(await _owner_account(seed, label=f"owner-{owner_index}"))
+        plan = _worker_plan(args, keys)
         slots: list[WorkerSlot] = []
-        for index in range(args.workers):
-            key = env.api_key if index % 2 == 0 else second_key
-            original = env.api_key
-            env.api_key = key
-            try:
-                info = await _register(env)
-            finally:
-                env.api_key = original
-            slots.append(WorkerSlot(index=index, info=info, api_key=key))
+        for index, spot in enumerate(plan):
+            backend = None
+            if spot["cheat"] > 0:
+                backend = CheatingBackend(
+                    probability=spot["cheat"], salt=str(spot["salt"])
+                )
+            info = await _register(env, api_key=spot["key"], backend=backend)
+            slots.append(
+                WorkerSlot(
+                    index=index,
+                    info=info,
+                    api_key=spot["key"],
+                    cheater=spot["cheat"],
+                    owner=spot["owner"],
+                    colluding=spot["colluding"],
+                )
+            )
+            if backend is not None:
+                info.agent.backend = backend
         for slot in slots:
             await _start_worker(slot, env)
         report["nodes_by_owner"] = await _nodes_by_owner(seed)
+        if args.cheaters or args.colluding_pairs:
+            report["worker_plan"] = {
+                "cheaters": args.cheaters,
+                "cheat_prob": args.cheat_prob,
+                "colluding_pairs": args.colluding_pairs,
+                "owners": len(keys),
+            }
 
         started = time.monotonic()
         deadline = started + args.duration
@@ -1225,6 +1479,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         from scripts.ledger_invariants import run_checks as run_ledger_checks
 
         report["ledger_invariants"] = (await run_ledger_checks(dsn)).as_dict()
+        if args.cheaters or args.colluding_pairs:
+            report["cheaters"] = await _cheater_report(seed, slots)
     finally:
         await logs.close()
         try:
@@ -1321,6 +1577,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sweep-ttl", type=int, default=60)
     parser.add_argument("--drain-timeout", type=float, default=180.0)
     parser.add_argument("--verification-sample-pct", type=int, default=0)
+    parser.add_argument("--owners", type=int, default=2)
+    parser.add_argument("--cheaters", type=int, default=0)
+    parser.add_argument("--cheat-prob", type=float, default=1.0)
+    parser.add_argument(
+        "--cheat-probs",
+        default="",
+        help="per-solo-cheater probabilities, cycled (e.g. 1.0,0.2)",
+    )
+    parser.add_argument("--colluding-pairs", type=int, default=0)
     parser.add_argument("--drop-database", action="store_true")
     parser.add_argument("--out", default=None)
     parser.add_argument("--json", action="store_true")

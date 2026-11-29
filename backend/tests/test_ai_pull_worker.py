@@ -48,9 +48,10 @@ pytestmark = [pytest.mark.asyncio, LANE]
 
 
 async def _register(
-    env, *, model=None, backend=None, manifest="a" * 64
+    env, *, model=None, backend=None, manifest="a" * 64, api_key=None
 ) -> SimpleNamespace:
     model = model or env.model
+    api_key = api_key or env.api_key
     identity = WorkerIdentity.generate("pending")
     payload = WorkerRegistrationPayload(
         identity_public_key=identity.identity_public_key,
@@ -76,7 +77,7 @@ async def _register(
     response = await env.a.post(
         "/api/ai/v1/nodes/register",
         json=envelope.model_dump(mode="json"),
-        headers={"Authorization": f"Bearer {env.api_key}"},
+        headers={"Authorization": f"Bearer {api_key}"},
     )
     assert response.status_code == 200, response.text
     identity.node_id = response.json()["node_id"]
@@ -102,7 +103,7 @@ async def _register(
         coordinator_keys=ring,
         settings=env.settings,
     )
-    agent.enable_reporting(f"http://127.0.0.1:{env.ports[0]}", env.api_key)
+    agent.enable_reporting(f"http://127.0.0.1:{env.ports[0]}", api_key)
     return SimpleNamespace(identity=identity, agent=agent)
 
 
