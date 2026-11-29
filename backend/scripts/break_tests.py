@@ -79,8 +79,9 @@ MUTATIONS = [
         # error instead of an untested route. It moved from 5 to 10 when the
         # operator surface grew (workers, status, kill switch, refunds, API-key
         # creation, verification queue/decision, and their read routes); the
-        # mutation still proves the guard is what refuses a client token.
-        "occurrences": 10,
+        # mutation still proves the guard is what refuses a client token. Ten to
+        # eleven when the coverage report endpoint was added (C6b/Part 3).
+        "occurrences": 11,
     },
     {
         "control": "a CDN API key cannot spend admin money authority (F-6)",
