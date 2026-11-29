@@ -776,6 +776,39 @@ class Coordinator:
                 candidates = await _candidates()
         worker = selection.worker
         node = next(n for n in nodes if n.node_id == worker.node_id)
+        job_id = uuid.uuid4().hex
+        # C7/B3: one parked worker serves one job. The slot is reserved here,
+        # before a hold exists, so a second placement for the same worker is
+        # shed with the fast overload 503 instead of being queued behind the
+        # first job and missing its start window. A worker kill is then the
+        # only handoff failure left, and it is not the coordinator's race.
+        reserved_pull = False
+        if self.pull is not None and node.transport == "pull":
+            tried = {node.node_id}
+            while True:
+                park = await self.pull.current_park(node.node_id, raise_on_error=True)
+                reserved_pull = bool(park) and await self.pull.reserve_park(
+                    node.node_id,
+                    str(park["park_id"]),
+                    job_id,
+                    JOB_TTL_SECONDS,
+                )
+                if reserved_pull:
+                    break
+                await self.store.audit(
+                    "pull.reservation_miss",
+                    actor="coordinator",
+                    subject=job_id,
+                    detail={"node_id": node.node_id},
+                )
+                selection = select_worker(
+                    [c for c in candidates if c.node_id not in tried],
+                    requirements,
+                    now=now,
+                )
+                tried.add(selection.worker.node_id)
+                worker = selection.worker
+                node = next(n for n in nodes if n.node_id == worker.node_id)
 
         # The hold reserves the WORST CASE, so it must cover the tokens a real
         # engine reports (chat-template overhead included) — the client estimate
@@ -789,7 +822,6 @@ class Coordinator:
             hold_extra_tokens * quote.input_rate, MICRO_PER_MTOK
         )
 
-        job_id = uuid.uuid4().hex
         ticket_document, ticket = self.tickets.issue(
             job_id=job_id,
             account_id=auth.account_id,
@@ -831,6 +863,8 @@ class Coordinator:
             release = getattr(self.store, "release_hold", None)
             if release is not None:
                 await release(job_id)
+            if reserved_pull and self.pull is not None:
+                await self.pull.release_park_reservation(job_id)
             raise
 
         await self.store.audit(
@@ -1628,6 +1662,10 @@ class Coordinator:
             return False
         if job.dispatched_at is not None:
             return False
+        if self.pull is not None and job.node_id:
+            # The placement reserved this worker's slot (C7/B3); a request that
+            # never left the coordinator must give it back at once.
+            await self.pull.release_park_reservation(job_id)
         await self.store.release_hold(job_id)
         await self.store.mark_job(job_id, status=JobStatus.FAILED.value)
         await self.store.audit(
@@ -1644,6 +1682,10 @@ class Coordinator:
         await self.flush_redis_failures()
         expired = await self.store.expire_stale_jobs(JOB_TTL_SECONDS)
         if self.pull is not None:
+            # An expired job can no longer be claimed; give its park slot back
+            # instead of waiting for the reservation TTL (C7/B3).
+            for job_id in expired:
+                await self.pull.release_park_reservation(job_id)
             # Durable backstop for the per-claim watch task: a claimed pull job
             # that never started fails early on whichever replica sweeps.
             for job_id in await self.pull.stale_unstarted(
@@ -1894,6 +1936,7 @@ class Coordinator:
                 details={"retry_after": 2},
             )
         job: JobRecord | None = None
+        reservation: tuple[str, str] | None = None
         if verification:
             record = await self.store.get_verification_by_shadow(job_id)
             if record is None or record.status not in {
@@ -1911,6 +1954,24 @@ class Coordinator:
                 return False
             if job.dispatched_at is not None:
                 return False
+            # The placement took this worker's slot for this job; without the
+            # reservation the job was never placed on it (C7/B3). Two jobs can
+            # therefore never be handed to one parked worker.
+            reservation = await self.pull.park_reservation(node_id)
+            if reservation is None:
+                reason = "reservation_missing"
+            elif reservation[0] != job_id:
+                reason = "reserved_by_other"
+            else:
+                reason = ""
+            if reason:
+                await self.store.audit(
+                    "pull.claim_miss",
+                    actor="coordinator",
+                    subject=job_id,
+                    detail={"reason": reason, "node_id": node_id},
+                )
+                return False
         node = await self.store.get_node(node_id)
         if node is None or node.transport != "pull":
             return False
@@ -1925,6 +1986,26 @@ class Coordinator:
             # The park expired or was replaced between selection and claim.
             # Re-read once, then give up: never dispatch into a dead queue.
             self.pull.metrics.record_claim_miss()
+            await self.store.audit(
+                "pull.claim_miss",
+                actor="coordinator",
+                subject=job_id,
+                detail={"reason": "park_ended", "node_id": node_id},
+            )
+            return False
+        if (
+            reservation is not None
+            and str(park.get("park_id") or "") != reservation[1]
+        ):
+            # The node re-parked after this job reserved its previous park, so
+            # the queue this job would push to no longer exists.
+            self.pull.metrics.record_claim_miss()
+            await self.store.audit(
+                "pull.claim_miss",
+                actor="coordinator",
+                subject=job_id,
+                detail={"reason": "park_replaced", "node_id": node_id},
+            )
             return False
         if not verification and not await self.store.mark_dispatched(
             job_id, int(self.clock())
@@ -1948,6 +2029,12 @@ class Coordinator:
         if verification:
             # Nothing to watch: a verification id has no job row to fail.
             return True
+        # The handoff is delivered: the park the reservation named has been
+        # consumed by this worker, so the slot is no longer "held for this
+        # job". Releasing here (rather than only at the job's end) removes
+        # every way a settled, failed or abandoned job could strand a worker
+        # for the reservation TTL (C7/B3).
+        await self.pull.release_park_reservation(job_id)
         task = asyncio.create_task(self._watch_pull_start(job_id))
         self._pull_watch_tasks.add(task)
         task.add_done_callback(self._pull_watch_tasks.discard)
@@ -2138,6 +2225,12 @@ class Coordinator:
             raise ReceiptError("job is no longer fail-able", code="job_failed")
         failed = await self.fail_pull_job(job_id, "pull_worker_failed")
         if not failed:
+            # A dispatched job is not "placed" any more, so the early-fail path
+            # refuses it; the worker still says it will not run it, so its slot
+            # must be free now (C7/B3). The job itself is left to the watchdog
+            # and the sweep, which is what billing already does.
+            if self.pull is not None:
+                await self.pull.release_park_reservation(job_id)
             raise ConflictError(
                 "the job could not be failed from its current state",
                 code="job_not_failable",
@@ -2162,7 +2255,13 @@ class Coordinator:
         """
         job = await self.store.get_job(job_id)
         if job is None or job.status != JobStatus.PLACED.value:
+            if self.pull is not None:
+                # It is already terminal somewhere else; the slot is still
+                # this job's until it is given back, and the call is idempotent.
+                await self.pull.release_park_reservation(job_id)
             return False
+        if self.pull is not None:
+            await self.pull.release_park_reservation(job_id)
         await self.store.release_hold(job_id)
         await self.store.mark_job(job_id, status=JobStatus.FAILED.value)
         await self.store.audit(
@@ -2636,6 +2735,8 @@ class Coordinator:
             # reservation without a ledger entry (there is no split of zero).
             await self.store.mark_job(job.job_id, status="settled")
             await self.store.release_hold(job.job_id)
+            if self.pull is not None:
+                await self.pull.release_park_reservation(job.job_id)
             await self.store.audit(
                 "job.settled",
                 subject=job.job_id,
@@ -2652,6 +2753,9 @@ class Coordinator:
             total_micro=total,
             dispute_reason=None,
         )
+        if self.pull is not None:
+            # The worker is free the moment its receipt settles (C7/B3).
+            await self.pull.release_park_reservation(job.job_id)
         if review_reason:
             await self.store.flag_job_for_review(job.job_id, review_reason)
             await self.store.audit(

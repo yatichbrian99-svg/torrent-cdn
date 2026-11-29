@@ -43,6 +43,13 @@ QUEUE_KEY = "ai:pull:queue:{node_id}:{park_id}"
 INFLIGHT_KEY = "ai:pull:inflight:{node_id}:{park_id}"
 NONCE_KEY = "ai:pull:nonce:{node_id}:{nonce}"
 CLAIM_KEY = "ai:pull:claimed:{job_id}"
+#: One parked worker serves one job (C7/B3). Placement takes this reservation
+#: with a plain ``SET NX``: the value is ``<job_id>|<park_id>``, so a reservation
+#: can only ever name the exact park it was taken for.
+RESERVE_KEY = "ai:pull:reserve:{node_id}"
+#: What the reservation was taken for, keyed by job, so every terminal path can
+#: give the slot back knowing only the job id.
+PLACE_KEY = "ai:pull:place:{job_id}"
 START_KEY = "ai:pull:started:{job_id}"
 #: Consecutive start-window failures. Redis (not the process) because a strike
 #: on one replica must suppress the node on every replica.
@@ -416,6 +423,67 @@ class PullStore:
 
     async def is_parked(self, node_id: str) -> bool:
         return await self.current_park(node_id) is not None
+
+    async def reserve_park(
+        self, node_id: str, park_id: str, job_id: str, ttl_seconds: int
+    ) -> bool:
+        """Claim this node's single park slot for one job, atomically.
+
+        ``SET NX`` is the whole guarantee: of two placements that saw the same
+        park, exactly one wins. The value carries the park id, so a reservation
+        can never be mistaken for one belonging to a later park of the same
+        node, and both keys expire on their own if the coordinator dies.
+        """
+        ttl = max(1, int(ttl_seconds))
+        try:
+            reserved = await self.shared.set(
+                RESERVE_KEY.format(node_id=node_id),
+                f"{job_id}|{park_id}",
+                nx=True,
+                ex=ttl,
+            )
+            if not reserved:
+                return False
+            await self.shared.set(
+                PLACE_KEY.format(job_id=job_id), f"{node_id}|{park_id}", ex=ttl
+            )
+        except Exception as exc:
+            raise UnavailableError(
+                "the pull park store is unavailable",
+                code="pull_store_unavailable",
+                details={"retry_after": 2},
+            ) from exc
+        return True
+
+    async def release_park_reservation(self, job_id: str) -> bool:
+        """Give the slot back, without deleting a newer job's reservation."""
+        try:
+            raw = await self.shared.get(PLACE_KEY.format(job_id=job_id))
+            if not raw:
+                return False
+            node_id, _, park_id = _text(raw).partition("|")
+            key = RESERVE_KEY.format(node_id=node_id)
+            current = await self.shared.get(key)
+            released = False
+            if _text(current) == f"{job_id}|{park_id}":
+                released = bool(await self.shared.delete(key))
+            await self.shared.delete(PLACE_KEY.format(job_id=job_id))
+            return released
+        except Exception:
+            # The TTL is the backstop; a failed release must not fail a
+            # settlement or an early failure that already released the hold.
+            return False
+
+    async def park_reservation(self, node_id: str) -> tuple[str, str] | None:
+        """``(job_id, park_id)`` holding this node's slot, if any."""
+        try:
+            raw = await self.shared.get(RESERVE_KEY.format(node_id=node_id))
+        except Exception:
+            return None
+        if not raw:
+            return None
+        job_id, _, park_id = _text(raw).partition("|")
+        return (job_id, park_id) if job_id and park_id else None
 
     async def is_ready(self, node_id: str) -> bool:
         """Parked *and* not in strike backoff: what the scheduler may pick."""
@@ -853,6 +921,13 @@ class PullStore:
             )
         except Exception:
             pass
+
+
+def _text(value: Any) -> str:
+    """A stored value as text, whether the pool decodes responses or not."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return "" if value is None else str(value)
 
 
 async def _finish_cleanup(coro: Awaitable[Any]) -> None:
