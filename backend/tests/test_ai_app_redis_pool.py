@@ -28,7 +28,7 @@ async def test_concurrent_health_checks_keep_one_client(monkeypatch):
     # mock; this test is about the real function, so undo that patch here.
     monkeypatch.undo()
     monkeypatch.setenv("TCDN_AI_REDIS_APP_POOL_SIZE", "4")
-    import app.database as database
+    from app import database
 
     old_client = database.redis_client
     old_settings = database.settings

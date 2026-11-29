@@ -645,6 +645,28 @@ async def record_verification(
     }
 
 
+@admin_router.get("/verification-coverage")
+async def verification_coverage(
+    admin_uid: Annotated[object, Depends(require_admin_jwt)],
+    coordinator: Annotated[Coordinator, Depends(get_coordinator)],
+) -> dict:
+    """How many sampled jobs actually got a completed comparison.
+
+    C6b/Part 3: coverage is completed / sampled; its complement is a lost
+    sample with the reason it was lost. A single-operator fleet is expected to
+    report ``no_alternate_node`` for every sample: no different-owner node
+    exists, and the design refuses to fall back to same-owner pairing.
+    """
+    return {
+        "verification": await coordinator.store.verification_coverage(),
+        "pairing": "distinct_owner_or_lost_sample",
+        "note": (
+            "A single-operator fleet cannot be verified: samples become "
+            "no_alternate_node rather than pairing two nodes of one owner."
+        ),
+    }
+
+
 @admin_router.post("/api-keys")
 async def create_api_key(
     account_id: str,

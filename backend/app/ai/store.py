@@ -630,6 +630,8 @@ class Store(Protocol):
         self, verification_job_id: str
     ) -> VerificationRecord | None: ...
 
+    async def verification_coverage(self) -> dict[str, Any]: ...
+
     async def update_verification(self, job_id: str, **fields: Any) -> None: ...
 
     async def save_receipt(
@@ -1036,6 +1038,9 @@ class MemoryStore:
                 raise ValidationError(f"unknown verification field {name!r}")
             setattr(record, name, value)
 
+    async def verification_coverage(self) -> dict[str, Any]:
+        return _coverage_from_records(list(self.verifications.values()))
+
     async def expire_stale_jobs(self, ttl_seconds: int) -> list[str]:
         cutoff = int(self._clock()) - ttl_seconds
         expired: list[str] = []
@@ -1431,6 +1436,64 @@ def _row_to_node(row: Any) -> NodeRecord:
         overclaim_events=int(row["overclaim_events"] or 0),
         mismatch_events=int(row["mismatch_events"] or 0),
         review_reason=row["review_reason"],
+    )
+
+
+#: A verification status that will never produce a comparison. ``completed`` is
+#: the only success; ``scheduled``/``dispatched``/``awaiting_primary`` and
+#: ``third_scheduled`` are still in flight.
+VERIFICATION_LOST_STATUSES = frozenset(
+    {
+        "dispatch_failed",
+        "no_alternate_node",
+        "no_alternate_endpoint",
+        "daily_cap_reached",
+        "skipped_nondeterministic",
+    }
+)
+
+
+def _coverage_summary(rows: list[tuple[str, str | None, int]]) -> dict[str, Any]:
+    """Turn (status, reason, count) rows into the operator's coverage figures."""
+    by_status: dict[str, int] = {}
+    lost_by_reason: dict[str, int] = {}
+    sampled = 0
+    completed = 0
+    for status, reason, count in rows:
+        sampled += count
+        by_status[status] = by_status.get(status, 0) + count
+        if status == "completed":
+            completed += count
+        elif status in VERIFICATION_LOST_STATUSES:
+            key = reason or status
+            lost_by_reason[key] = lost_by_reason.get(key, 0) + count
+    lost = sum(lost_by_reason.values())
+    in_flight = sampled - completed - lost
+    return {
+        "sampled": sampled,
+        "completed": completed,
+        "lost_samples": lost,
+        "in_flight": max(0, in_flight),
+        "coverage": round(completed / sampled, 4) if sampled else None,
+        "lost_sample_rate": round(lost / sampled, 4) if sampled else None,
+        "by_status": dict(sorted(by_status.items())),
+        "lost_by_reason": dict(sorted(lost_by_reason.items())),
+    }
+
+
+def _coverage_from_rows(rows: list[Any]) -> dict[str, Any]:
+    return _coverage_summary(
+        [(row["status"], row["reason"], int(row["n"])) for row in rows]
+    )
+
+
+def _coverage_from_records(records: list[VerificationRecord]) -> dict[str, Any]:
+    counts: dict[tuple[str, str | None], int] = {}
+    for record in records:
+        key = (record.status, record.reason)
+        counts[key] = counts.get(key, 0) + 1
+    return _coverage_summary(
+        [(status, reason, count) for (status, reason), count in counts.items()]
     )
 
 
@@ -2022,6 +2085,21 @@ class PostgresStore:
                 verification_job_id,
             )
         return _row_to_verification(row) if row else None
+
+    async def verification_coverage(self) -> dict[str, Any]:
+        """Sampled jobs, completed comparisons, lost samples and coverage.
+
+        C6b/Part 3: the operator question is not "how many verifications
+        exist" but "what share of samples produced a comparison", and the
+        complement is a lost sample with a reason. Nothing here retries or
+        penalizes: the rows are the record.
+        """
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT status, reason, count(*) AS n
+                   FROM ai_verifications GROUP BY status, reason"""
+            )
+        return _coverage_from_rows(rows)
 
     async def update_verification(self, job_id: str, **fields: Any) -> None:
         allowed = {

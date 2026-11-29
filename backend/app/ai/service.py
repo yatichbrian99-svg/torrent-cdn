@@ -1534,7 +1534,12 @@ class Coordinator:
         record = await self.store.get_verification(job_id)
         if record is None or record.status == "completed":
             return
-        await self.store.update_verification(job_id, status="dispatch_failed")
+        # C6b/Part 3: a sample that never completes is a lost sample, recorded
+        # with why. It is terminal (the coverage report counts it, the sweep
+        # does not retry it) and it penalizes neither node.
+        await self.store.update_verification(
+            job_id, status="dispatch_failed", reason=reason[:48]
+        )
         await self.store.audit(
             "job.verification_failed",
             subject=job_id,
