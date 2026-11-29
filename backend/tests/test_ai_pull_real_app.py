@@ -190,11 +190,17 @@ async def _seed():
     from app.ai.store import AI_TABLES_DDL, NodeRecord, PostgresStore
     from app.database import USERS_TABLE_DDL
 
-    redis = Redis.from_url(APP_REDIS_DB, decode_responses=False)
+    # Named so the soak's CLIENT LIST sampler attributes these harness
+    # connections to the harness instead of an unnamed bucket (C6b/A2).
+    redis = Redis.from_url(
+        APP_REDIS_DB, decode_responses=False, client_name="soak-seed"
+    )
     await redis.flushdb()
     # Pull state lives in the pull store's own database (C5/L2), so assertions
     # about parks and nonces read db 12, not the CDN's db 13.
-    pull_redis = Redis.from_url(PULL_REDIS_DB, decode_responses=False)
+    pull_redis = Redis.from_url(
+        PULL_REDIS_DB, decode_responses=False, client_name="soak-seed-pull"
+    )
     await pull_redis.flushdb()
     pool = await asyncpg.create_pool(DSN, min_size=1, max_size=8)
     async with pool.acquire() as conn:

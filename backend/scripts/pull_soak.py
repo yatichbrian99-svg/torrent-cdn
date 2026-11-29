@@ -462,6 +462,9 @@ CAPACITY_CODES = {
     "tokenizer_busy",
     "tokenizer_timeout",
     "worker_unreachable",
+    # The CDN client's bucket is briefly unavailable while its pool waits; the
+    # request is shed with a code and retried, not failed by a defect.
+    "rate_limit_unavailable",
 }
 FAULT_CODES = {
     "Internal Server Error",
@@ -1288,7 +1291,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--duration", type=int, default=1800)
     parser.add_argument("--pause", type=float, default=0.4, help="client think time")
     parser.add_argument("--temperature", type=float, default=1.0)
-    parser.add_argument("--park-pool-size", type=int, default=20)
+    # The app's own default: the budget refuses more than this on a
+    # 50-connection plan once frames/app/twins are counted (C6b/A2).
+    parser.add_argument("--park-pool-size", type=int, default=12)
     parser.add_argument("--park-ttl-seconds", type=int, default=60)
     parser.add_argument("--queue-ttl-seconds", type=int, default=90)
     parser.add_argument("--idle-seconds", type=float, default=60.0)
