@@ -342,6 +342,28 @@ What it does **not** do:
   (a substituted model or binary), not a subtly wrong answer, and the tolerance
   registry that would score near-misses is still a placeholder.
 
+### Which requests can be verified, and what coverage means
+
+- Only a **deterministic** request is sample-eligible: the gateway samples a job
+  exactly when `temperature == 0` (and refuses `seed` outright as an
+  `unsupported_parameter`). A realistic mix measured with the real parser
+  (`backend/scripts/verification_eligibility.py`) is 13 of 100 requests, so at
+  the default 3 % sample **0.39 % of all requests** even get a comparison
+  attempt. The sampling rate is not the coverage.
+- Pairing never falls back to the same owner. If every other eligible node
+  belongs to the job's operator, the sample is recorded as `no_alternate_node`.
+  **A single-operator fleet cannot be verified at all**: every sample is lost,
+  by design, rather than being "verified" by the operator's own second node.
+- A sample that never completes (transport failure, no alternate node, endpoint
+  refusal, daily cap, non-deterministic request) is a **lost sample**: it is
+  recorded with its reason, never retried and never penalises either node.
+  `GET /api/ai/v1/admin/verification-coverage` reports sampled, completed,
+  in-flight and lost-by-reason, plus `coverage = completed / sampled` and the
+  lost-sample rate. Zero samples reports `null`, never 100 %.
+- The comparison can run over the pull transport as well: a listener-less pull
+  node receives a verification envelope that is indistinguishable from a
+  customer job.
+
 Nothing in this repository should be read as claiming "verified inference" for
 unsampled jobs, or as a substitute for an independent evaluation of a model's
 output quality.
