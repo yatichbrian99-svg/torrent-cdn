@@ -261,10 +261,15 @@ class Coordinator:
         # cross-instance state); None in dev/test without Redis.
         self._redis = redis_client
         # Frames are sealed binary, so the stream needs a client that does not
-        # decode responses (the coordinator's normal client does). The pull
-        # pool is already budgeted and is not the text client, so XADD/XREAD
-        # never touches request-path connections.
-        frames_redis = getattr(pull_store, "redis", None) or redis_client
+        # decode responses (the coordinator's normal client does). It gets its
+        # OWN pool: borrowing the park pool meant a process with every park slot
+        # taken could not read a frame, which surfaced as MaxConnectionsError
+        # 500s mid-stream (C6b/A3).
+        frames_redis = (
+            getattr(pull_store, "frames", None)
+            or getattr(pull_store, "redis", None)
+            or redis_client
+        )
         self.pull_frames = (
             PullFrameStream(frames_redis, settings)
             if frames_redis is not None

@@ -139,6 +139,23 @@ _TWIN_KWARGS = (
 )
 
 
+def twin_pool_size() -> int:
+    """The hard connection cap of one synchronous twin.
+
+    Read from the environment rather than from ``AISettings`` because this
+    helper also serves call sites outside the AI package. Default 2: a ticket
+    claim and a nonce consume can arrive from different request threads, and a
+    pool of 1 would make one of them wait. The pull budget counts two twins per
+    process under the same name (C6b/A2).
+    """
+    import os
+
+    try:
+        return max(1, int(os.environ.get("TCDN_AI_REDIS_TWIN_POOL_SIZE", "2")))
+    except ValueError:
+        return 2
+
+
 def _blocking_twin(client: Any) -> Any | None:
     """A blocking redis client equivalent to an ``redis.asyncio`` one.
 
@@ -172,6 +189,11 @@ def _blocking_twin(client: Any) -> Any | None:
     if not allowed.get("host"):
         return None
     allowed.setdefault("decode_responses", False)
+    # A hard cap and a role name (C6b/A2). The twin used to inherit an
+    # unbounded pool, so its connections were invisible to the pull budget and
+    # unattributable in CLIENT LIST.
+    allowed["max_connections"] = twin_pool_size()
+    allowed["client_name"] = f"{allowed.get('client_name') or 'app-cdn'}:twin"
     try:
         allowed["db"] = int(allowed.get("db") or 0)
         return blocking_redis.Redis(**allowed)

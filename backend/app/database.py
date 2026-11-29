@@ -1,4 +1,5 @@
 import logging
+import os
 
 import asyncpg
 from redis.asyncio import Redis
@@ -313,6 +314,12 @@ async def get_redis() -> Redis | None:
         try:
             redis_client = await Redis.from_url(
                 settings.redis_url,
+                # A hard cap and a role name. The cap is counted in the AI pull
+                # connection budget (C6b/A2); the name is what CLIENT LIST
+                # shows, so a connection can be attributed to this process
+                # instead of guessed at from a total.
+                max_connections=int(os.environ.get("TCDN_AI_REDIS_APP_POOL_SIZE", "4")),
+                client_name=f"app-cdn:{os.getpid()}",
                 decode_responses=True,
                 # Bound every connection attempt and command. redis-py's
                 # defaults are NO timeouts: a connection that accepts but

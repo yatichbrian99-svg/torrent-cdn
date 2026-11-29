@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import secrets
 import threading
 import time
@@ -210,6 +211,9 @@ class PullStore:
         #: park has to be refused ``pull_capacity``, not fail its nonce with a
         #: pool-wait error (G6).
         self.shared = shared if shared is not None else redis
+        #: The frame stream's own client. Assigned by ``from_url``; a store built
+        #: by hand (tests, replicas) falls back to ``redis`` in ``Coordinator``.
+        self.frames: Any = redis
         self.settings = settings
         self.instance_id = instance_id or uuid.uuid4().hex
         self.metrics = metrics or PullMetrics()
@@ -228,7 +232,7 @@ class PullStore:
 
     @classmethod
     def from_url(cls, url: str, settings: Any) -> PullStore:
-        """Two bounded pools on the pull database, and nothing borrowed from the CDN.
+        """Three bounded pools on the pull database, nothing borrowed from the CDN.
 
         ``url`` is the pull store's own database (``TCDN_AI_REDIS_URL``). Parks
         hold a connection for the whole long-poll, so they get a pool of their
@@ -239,11 +243,24 @@ class PullStore:
         store became its own: the park key was written to one database and
         BLOCKING-popped from another, so a woken park never woke (C5/L2).
         """
+        return cls._build(url, settings)
+
+    @classmethod
+    def _build(cls, url: str, settings: Any) -> PullStore:
+        """Build the three named pools (park, shared, frames).
+
+        Every pool carries a hard ``max_connections`` and a ``CLIENT SETNAME``
+        role (C6b/A2). The name is how an operator — and the soak's CLIENT LIST
+        sampler — can attribute a connection to the process and pool that owns
+        it, instead of inferring it from a total.
+        """
         from redis.asyncio import BlockingConnectionPool, ConnectionPool, Redis
 
+        pid = os.getpid()
         pool = ConnectionPool.from_url(
             url,
             max_connections=settings.pull_park_pool_size,
+            client_name=f"pull-park:{pid}",
             decode_responses=False,
             socket_connect_timeout=5,
             # BLPOP waits up to 25 s; a shorter read timeout would abort a park.
@@ -269,16 +286,53 @@ class PullStore:
             url,
             max_connections=max(1, settings.pull_park_pool_size),
             timeout=SHARED_POOL_WAIT_SECONDS,
+            client_name=f"pull-shared:{pid}",
             decode_responses=False,
             socket_connect_timeout=5,
             socket_timeout=settings.pull_wait_max_seconds + 10,
             health_check_interval=30,
         )
-        return cls(
+        # Frames are binary, so they need a non-decoding client; they also need
+        # a pool that parks cannot occupy. This pool is small because reads poll
+        # (``pull_frame_poll_seconds``) and never hold a connection in a block.
+        frame_pool = BlockingConnectionPool.from_url(
+            url,
+            max_connections=settings.pull_frame_pool_size,
+            timeout=SHARED_POOL_WAIT_SECONDS,
+            client_name=f"pull-frames:{pid}",
+            decode_responses=False,
+            socket_connect_timeout=5,
+            socket_timeout=settings.pull_wait_max_seconds + 10,
+            health_check_interval=30,
+        )
+        store = cls(
             Redis(connection_pool=pool),
             settings,
             shared=Redis(connection_pool=shared_pool),
         )
+        store.frames = Redis(connection_pool=frame_pool)
+        logger.info("tcdn-ai pull redis roles (hard caps): %s", store.redis_roles)
+        return store
+
+    @property
+    def redis_roles(self) -> dict[str, int]:
+        """The hard cap of every pool this store owns, by role.
+
+        Exposed so the soak and the startup log can state the budget rather
+        than assert it: the sum of these plus the coordinator's own clients is
+        what the mount decision compared with ``TCDN_AI_REDIS_MAX_CONNECTIONS``.
+        """
+        out: dict[str, int] = {}
+        for role, client in (
+            ("pull-park", self.redis),
+            ("pull-shared", self.shared),
+            ("pull-frames", self.frames),
+        ):
+            pool = getattr(client, "connection_pool", None)
+            cap = getattr(pool, "max_connections", None)
+            if isinstance(cap, int):
+                out[role] = cap
+        return out
 
     @property
     def active_parks(self) -> int:

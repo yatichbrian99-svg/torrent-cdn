@@ -49,16 +49,20 @@ def test_the_documented_transport_switch_is_read(monkeypatch):
     assert AISettings().pull_transport_enabled is True
 
 
-def test_budget_property_multiplies_both_pools_by_the_worker_count():
+def test_budget_property_counts_every_pool_in_every_process():
     settings = _mountable(AISettings())
-    # 2 * pool * workers + reserve. Both pools live in each process and are the
-    # same size (C5 measured that a smaller non-blocking pool starves the park
-    # fleet), so the default 20-park pool is 40 per worker plus 10 reserve.
-    assert settings.pull_park_pool_size == 20
+    # C6b/A2: (park + shared + frames + app + 2 * twin) * workers + reserve.
+    # The frame client, the CDN client and both synchronous twins are pools a
+    # process really opens; leaving them out is how 133 clients appeared against
+    # a "50" budget.
+    assert settings.pull_park_pool_size == 12
+    assert settings.pull_frame_pool_size == 6
+    assert settings.redis_app_pool_size == 4
+    assert settings.redis_twin_pool_size == 2
+    assert settings.redis_reserved_shared == 12
     assert settings.pull_redis_budget(1) == 50
-    assert settings.pull_redis_budget(2) == 90
+    assert settings.pull_redis_budget(2) == 88
     assert settings.redis_max_connections == 50
-    assert settings.redis_reserved_shared == 10
 
 
 def test_production_one_worker_fits_the_free_plan_exactly():
@@ -91,16 +95,16 @@ def test_two_workers_with_the_default_pool_is_refused_by_name(caplog):
 
 
 def test_a_smaller_pool_fits_the_same_fleet_on_a_bigger_plan():
-    # 2 x 20 x 2 workers + 10 reserve = 90, which fits a 90-connection plan and
-    # not the default 50.
-    settings = _mountable(AISettings(pull_park_pool_size=20, redis_max_connections=90))
+    # (20 + 20 + 6 + 4 + 4) x 2 workers + 12 reserve = 120, which fits a
+    # 120-connection plan and not the default 50.
+    settings = _mountable(AISettings(pull_park_pool_size=20, redis_max_connections=120))
     decision = _decide(settings, workers="2")
     assert decision.enabled is True
 
 
-def test_a_connection_budget_below_two_pools_is_refused():
-    # A 40-park pool on the 50-connection plan needs 90; the deployment must be
-    # told to shrink the pool instead.
+def test_a_connection_budget_below_the_pools_is_refused():
+    # A 40-park pool on the 50-connection plan cannot fit: the deployment must
+    # be told to shrink the pool instead.
     settings = _mountable(AISettings(pull_park_pool_size=40, redis_max_connections=50))
     decision = _decide(settings, workers="1")
     assert decision.enabled is False
@@ -108,10 +112,39 @@ def test_a_connection_budget_below_two_pools_is_refused():
 
 
 def test_a_larger_max_connection_budget_accepts_more_workers():
-    # 2 x 20 x 4 workers + 10 reserve = 170, so the budget has to say 170.
-    settings = _mountable(AISettings(redis_max_connections=170))
+    # (12 + 12 + 6 + 4 + 4) x 4 workers + 12 reserve = 164, so the budget has to
+    # say at least 164.
+    settings = _mountable(AISettings(redis_max_connections=164))
     decision = _decide(settings, workers="4")
     assert decision.enabled is True
+
+
+def test_every_pool_is_named_and_hard_capped():
+    """A2: the budget is enforced by construction, not by hoping.
+
+    Each client the store builds must report a hard ``max_connections`` and a
+    role name; the sum of those caps is what the mount decision compares with
+    the server limit, so a pool without a cap would make the comparison a lie.
+    """
+    from app.ai.pull import PullStore
+
+    settings = _mountable(AISettings())
+    store = PullStore.from_url("redis://127.0.0.1:6399/0", settings)
+    roles = store.redis_roles
+    assert roles == {
+        "pull-park": settings.pull_park_pool_size,
+        "pull-shared": settings.pull_park_pool_size,
+        "pull-frames": settings.pull_frame_pool_size,
+    }
+    names = {
+        client.connection_pool.connection_kwargs.get("client_name")
+        for client in (store.redis, store.shared, store.frames)
+    }
+    assert len(names) == 3, names
+    assert all(str(name).startswith("pull-") for name in names), names
+    # Frames must not be the park pool: that borrowing is the 500s' root cause.
+    assert store.frames is not store.redis
+    assert store.frames.connection_pool is not store.redis.connection_pool
 
 
 def test_budget_is_ignored_when_pull_is_off():
