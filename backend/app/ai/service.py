@@ -1853,6 +1853,20 @@ class Coordinator:
             return str(record.tertiary_node_id or "")
         return str(record.verification_node_id or "")
 
+    async def _is_verification_claim(self, job_id: str, node_id: str) -> bool:
+        """Is ``job_id`` a live verification run handed to ``node_id``?
+
+        A verification run has no job row (never billed, never settles), so the
+        start-ack and frame upload cannot lean on ``ai_jobs``. The verification
+        record plus the node it was assigned to is the authority; requiring a
+        job row made every pull-transport sample 404 at pull-start, which the
+        S-c soak measured as zero completed comparisons.
+        """
+        record = await self.store.get_verification_by_shadow(job_id)
+        if record is None or record.status not in {"dispatched", "third_dispatched"}:
+            return False
+        return self._verification_claim_node(record, job_id) == node_id
+
     async def claim_pull_job(
         self,
         node_id: str,
@@ -1974,9 +1988,11 @@ class Coordinator:
                 details={"retry_after": 2},
             )
         job = await self.store.get_job(job_id)
-        if job is None:
+        if job is None and not await self._is_verification_claim(
+            job_id, payload.node_id
+        ):
             raise NotFoundError("unknown job")
-        if job.node_id != payload.node_id:
+        if job is not None and job.node_id != payload.node_id:
             raise AuthorizationError(
                 "this job was not assigned to that node", code="claim_node_mismatch"
             )
@@ -1984,7 +2000,7 @@ class Coordinator:
         if claim is None:
             # An early failure forgets the claim, so a proof presented after it
             # must read as "this job is over", not "try again with a new id".
-            if job.status in {
+            if job is not None and job.status in {
                 JobStatus.FAILED.value,
                 JobStatus.EXPIRED.value,
                 JobStatus.SETTLED.value,
@@ -2009,7 +2025,7 @@ class Coordinator:
         terminal job: an ack after an early failure cannot resurrect it.
         """
         payload, job = await self._verified_pull_claim(auth, envelope, job_id)
-        if job.status in {
+        if job is not None and job.status in {
             JobStatus.FAILED.value,
             JobStatus.EXPIRED.value,
             JobStatus.SETTLED.value,
@@ -2038,7 +2054,7 @@ class Coordinator:
         claim_id: str,
         sent_at: int,
         signature: str,
-    ) -> JobRecord:
+    ) -> JobRecord | None:
         """Header-based claim proof for a streaming frame upload (F1).
 
         The body is the frame stream, so the proof travels in headers and signs
@@ -2076,13 +2092,13 @@ class Coordinator:
                 details={"retry_after": 2},
             )
         job = await self.store.get_job(job_id)
-        if job is None:
+        if job is None and not await self._is_verification_claim(job_id, node_id):
             raise NotFoundError("unknown job")
-        if job.node_id != node_id:
+        if job is not None and job.node_id != node_id:
             raise AuthorizationError(
                 "this job was not assigned to that node", code="claim_node_mismatch"
             )
-        if job.status in {
+        if job is not None and job.status in {
             JobStatus.FAILED.value,
             JobStatus.EXPIRED.value,
             JobStatus.SETTLED.value,
