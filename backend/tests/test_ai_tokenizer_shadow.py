@@ -249,9 +249,7 @@ class TestShadowRecords:
 
 class TestZeroBillingEffect:
     @pytest.mark.asyncio
-    async def test_a_hung_tokenizer_skips_the_shadow_count(
-        self, shadow_env, tmp_path
-    ):
+    async def test_a_hung_tokenizer_skips_the_shadow_count(self, shadow_env, tmp_path):
         """K3b: shadow mode never turns a counting refusal into a customer error."""
         import threading
 
@@ -405,7 +403,12 @@ class TestZeroBillingEffect:
 
 class TestAdminSurface:
     def test_the_report_is_admin_only_and_carries_the_bar(
-        self, client, ai_env, mock_conn, admin_headers, monkeypatch,
+        self,
+        client,
+        ai_env,
+        mock_conn,
+        admin_headers,
+        monkeypatch,
         ai_surface_mounted,
     ):
         ai_routes.set_coordinator_for_tests(ai_env.coordinator)

@@ -12,8 +12,8 @@ this test starts a worker listener.
 from __future__ import annotations
 
 import asyncio
-import pathlib
 import os
+import pathlib
 import time
 from types import SimpleNamespace
 
@@ -127,7 +127,10 @@ async def _wait_parked(env, node_id: str, timeout=10.0) -> None:
     for index, proc in enumerate(getattr(env, "procs", []) or []):
         path = getattr(proc, "log_path", None)
         if path:
-            tails.append(f"--- app {index} ({path}) ---\n" + pathlib.Path(path).read_text(errors="replace")[-3000:])
+            tails.append(
+                f"--- app {index} ({path}) ---\n"
+                + pathlib.Path(path).read_text(errors="replace")[-3000:]
+            )
     raise AssertionError(
         f"worker never parked (last check: {last_error})\n" + "\n".join(tails)
     )

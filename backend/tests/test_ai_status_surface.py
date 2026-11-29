@@ -81,7 +81,6 @@ class TestPublicStatus:
         assert "pull" not in json.dumps(response.json())
 
 
-
 class TestAdminPosture:
     async def test_the_admin_route_returns_the_posture_and_counts(self, ai_env):
         from app.routes.admin import require_admin_jwt
@@ -100,7 +99,9 @@ class TestAdminPosture:
         posture = payload["ephemeral_state"]
         assert posture["nonce_store"] in {"redis", "in-process", "custom"}
         assert isinstance(posture["shared"], bool)
-        assert all(isinstance(count, int) for count in payload["redis_failures"].values())
+        assert all(
+            isinstance(count, int) for count in payload["redis_failures"].values()
+        )
 
         # Counts and fixed labels only: no connection strings, key material or
         # hostnames anywhere in the serialised payload.

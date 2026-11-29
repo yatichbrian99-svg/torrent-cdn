@@ -2,6 +2,7 @@
 Test configuration and fixtures for TorrentCDN API tests.
 Mocks all external dependencies (DB, Redis, MinIO, torrent) for unit testing.
 """
+
 import os
 import sys
 from unittest.mock import AsyncMock, MagicMock
@@ -152,51 +153,89 @@ def apply_mocks(mock_pool, mock_redis, mock_s3_client, startup_pool, monkeypatch
     import app.routes.upload
 
     # Patch each route module's local reference imported via `from ..database import ...`
-    monkeypatch.setattr(app.routes.auth, "get_db_pool", AsyncMock(return_value=mock_pool))
-    monkeypatch.setattr(app.routes.upload, "get_db_pool", AsyncMock(return_value=mock_pool))
-    monkeypatch.setattr(app.routes.files, "get_db_pool", AsyncMock(return_value=mock_pool))
-    monkeypatch.setattr(app.routes.billing, "get_db_pool", AsyncMock(return_value=mock_pool))
-    monkeypatch.setattr(app.routes.analytics, "get_db_pool", AsyncMock(return_value=mock_pool))
-    monkeypatch.setattr(app.routes.admin, "get_db_pool", AsyncMock(return_value=mock_pool))
-    monkeypatch.setattr(app.routes.payouts, "get_db_pool", AsyncMock(return_value=mock_pool))
-    monkeypatch.setattr(app.routes.live, "get_db_pool", AsyncMock(return_value=mock_pool))
-    monkeypatch.setattr(app.routes.live_internal, "get_db_pool", AsyncMock(return_value=mock_pool))
+    monkeypatch.setattr(
+        app.routes.auth, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
+    monkeypatch.setattr(
+        app.routes.upload, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
+    monkeypatch.setattr(
+        app.routes.files, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
+    monkeypatch.setattr(
+        app.routes.billing, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
+    monkeypatch.setattr(
+        app.routes.analytics, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
+    monkeypatch.setattr(
+        app.routes.admin, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
+    monkeypatch.setattr(
+        app.routes.payouts, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
+    monkeypatch.setattr(
+        app.routes.live, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
+    monkeypatch.setattr(
+        app.routes.live_internal, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
     # verification + notifications were NOT patched here — a module imported once
     # (app.main import) keeps the FIRST test's patched binding forever, so any
     # test exercising /auth/resend-verification or /notifications would read
     # the stale first-test mock_conn. Patch them like the rest.
     import app.routes.notifications
     import app.routes.verification
-    monkeypatch.setattr(app.routes.verification, "get_db_pool", AsyncMock(return_value=mock_pool))
-    monkeypatch.setattr(app.routes.notifications, "get_db_pool", AsyncMock(return_value=mock_pool))
+
+    monkeypatch.setattr(
+        app.routes.verification, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
+    monkeypatch.setattr(
+        app.routes.notifications, "get_db_pool", AsyncMock(return_value=mock_pool)
+    )
 
     # Patch Redis in route modules that import it
-    monkeypatch.setattr(app.routes.auth, "get_redis", AsyncMock(return_value=mock_redis))
-    monkeypatch.setattr(app.routes.billing, "get_redis", AsyncMock(return_value=mock_redis))
-    monkeypatch.setattr(app.routes.analytics, "get_redis", AsyncMock(return_value=mock_redis))
+    monkeypatch.setattr(
+        app.routes.auth, "get_redis", AsyncMock(return_value=mock_redis)
+    )
+    monkeypatch.setattr(
+        app.routes.billing, "get_redis", AsyncMock(return_value=mock_redis)
+    )
+    monkeypatch.setattr(
+        app.routes.analytics, "get_redis", AsyncMock(return_value=mock_redis)
+    )
     monkeypatch.setattr(app.routes.csp, "get_redis", AsyncMock(return_value=mock_redis))
-    monkeypatch.setattr(app.routes.upload, "get_redis", AsyncMock(return_value=mock_redis))
-    monkeypatch.setattr(app.routes.files, "get_redis", AsyncMock(return_value=mock_redis))
-    monkeypatch.setattr(app.routes.live, "get_redis", AsyncMock(return_value=mock_redis))
+    monkeypatch.setattr(
+        app.routes.upload, "get_redis", AsyncMock(return_value=mock_redis)
+    )
+    monkeypatch.setattr(
+        app.routes.files, "get_redis", AsyncMock(return_value=mock_redis)
+    )
+    monkeypatch.setattr(
+        app.routes.live, "get_redis", AsyncMock(return_value=mock_redis)
+    )
 
     # app/auth.py's get_current_user_id now reads the pw_change revocation
     # marker via get_redis AND resolves tcdn_ API keys via get_db_pool — patch
     # both local references (a real connection attempt per authed request would
     # slow the suite and pollute output).
     import app.auth
+
     monkeypatch.setattr(app.auth, "get_redis", AsyncMock(return_value=mock_redis))
     monkeypatch.setattr(app.auth, "get_db_pool", AsyncMock(return_value=mock_pool))
     # The DB security_stamp revocation check (authoritative when Redis is
     # absent) is a separate helper so tests can stub it directly; default to
     # "no change" so the vast majority of tests behave as before. Tests that
     # exercise rotation override it (see TestSessionRevocationWithoutRedis).
-    monkeypatch.setattr(app.auth, "get_user_security_stamp", AsyncMock(return_value=None))
-
+    monkeypatch.setattr(
+        app.auth, "get_user_security_stamp", AsyncMock(return_value=None)
+    )
 
     # Patch security validation functions so tests don't need real magic bytes
     # Must patch both the module AND the importing module's local reference
     import app.routes.upload
     import app.security
+
     for mod in (app.security, app.routes.upload):
         monkeypatch.setattr(mod, "validate_file_magic", lambda fs, fn: (True, ""))
         monkeypatch.setattr(mod, "validate_content_type", lambda ct, fn: (True, ""))
@@ -211,6 +250,7 @@ def apply_mocks(mock_pool, mock_redis, mock_s3_client, startup_pool, monkeypatch
 
     # Also patch the database module itself for any direct references
     import app.database
+
     monkeypatch.setattr(app.database, "get_db_pool", AsyncMock(return_value=mock_pool))
     monkeypatch.setattr(app.database, "get_redis", AsyncMock(return_value=mock_redis))
 
@@ -221,6 +261,7 @@ def apply_mocks(mock_pool, mock_redis, mock_s3_client, startup_pool, monkeypatch
     # docker bridge IP) the fixture blocked for 30-120s at a time — the
     # intermittent "full suite hangs" bug. Patch it to a throwaway pool.
     import app.main
+
     monkeypatch.setattr(app.main, "get_db_pool", AsyncMock(return_value=startup_pool))
 
     # Live modules: patch their database references too (live_state / mediamtx
@@ -228,6 +269,7 @@ def apply_mocks(mock_pool, mock_redis, mock_s3_client, startup_pool, monkeypatch
     # live_internal.py hold local bindings — patched above). The live monitor
     # must NEVER run inside tests (it would touch real MediaMTX over HTTP).
     from app import live_state
+
     monkeypatch.setattr(live_state, "get_redis", AsyncMock(return_value=mock_redis))
     monkeypatch.setattr(live_state, "start_live_monitor", lambda: None)
 
@@ -236,6 +278,7 @@ def apply_mocks(mock_pool, mock_redis, mock_s3_client, startup_pool, monkeypatch
 def client():
     """FastAPI TestClient — fresh per test."""
     from app.main import app
+
     with TestClient(app) as c:
         yield c
 
@@ -245,6 +288,7 @@ def live_channel_row(test_user_id):
     """A live_channels DB row as asyncpg would return it (dict-like)."""
     from datetime import UTC, datetime
     from uuid import uuid4
+
     row = {
         "id": uuid4(),
         "tenant_id": test_user_id,
@@ -260,10 +304,12 @@ def live_channel_row(test_user_id):
         "updated_at": datetime.now(UTC),
         "last_seen_at": None,
     }
+
     # dict.get works for .get() accesses in routes; bracket access for fetchrow results
     class _Row(dict):
         def __getitem__(self, k):
             return dict.__getitem__(self, k)
+
     return _Row(row)
 
 
@@ -277,6 +323,7 @@ def admin_user_id() -> UUID:
 def auth_headers(client, test_user_id):
     """Generate valid JWT auth headers for a regular (non-admin) test user."""
     from app.auth import create_access_token
+
     token = create_access_token({"sub": str(test_user_id)})
     return {"Authorization": f"Bearer {token}"}
 
@@ -285,6 +332,7 @@ def auth_headers(client, test_user_id):
 def admin_headers(client, admin_user_id):
     """Generate valid JWT auth headers for an admin user."""
     from app.auth import create_access_token
+
     token = create_access_token({"sub": str(admin_user_id)})
     return {"Authorization": f"Bearer {token}"}
 
@@ -352,7 +400,9 @@ async def ai_env():
     store.models[model.model_id] = model
     coordinator = Coordinator(store=store, keyring=keyring, settings=settings)
     account_id = "11111111-1111-4111-8111-111111111111"
-    api_key = await coordinator.provision_api_key(account_id, scopes=("inference", "worker"))
+    api_key = await coordinator.provision_api_key(
+        account_id, scopes=("inference", "worker")
+    )
     await store.credit(
         account_id,
         1_000_000_000,
@@ -397,16 +447,21 @@ async def ai_worker_factory(ai_env):
         models: list[str] | None = None,
     ):
         identity = WorkerIdentity.generate("pending")
-        identity.node_id = "node_" + hashlib.sha256(
-            identity.identity_public_key.encode("utf-8")
-        ).hexdigest()[:24]
+        identity.node_id = (
+            "node_"
+            + hashlib.sha256(identity.identity_public_key.encode("utf-8")).hexdigest()[
+                :24
+            ]
+        )
         allowed = models or [ai_env.model.model_id]
         payload = WorkerRegistrationPayload(
             identity_public_key=identity.identity_public_key,
             session_public_key=identity.session_public_key,
             node_type=NodeType.COMPUTE,
             models=allowed,
-            gpu_model="NVIDIA H100" if confidentiality is Confidentiality.ATTESTED_TEE else "test-gpu",
+            gpu_model="NVIDIA H100"
+            if confidentiality is Confidentiality.ATTESTED_TEE
+            else "test-gpu",
             vram_gb=80 if confidentiality is Confidentiality.ATTESTED_TEE else 24,
             region="eu-west",
             price_micro_per_mtok=1_000_000,
@@ -417,7 +472,9 @@ async def ai_worker_factory(ai_env):
         envelope = SignedEnvelope(
             payload=payload,
             key_id=identity.identity_key_id,
-            sig=crypto.sign("tcdn-ai/node-register/v1", payload, identity.identity_private_key),
+            sig=crypto.sign(
+                "tcdn-ai/node-register/v1", payload, identity.identity_private_key
+            ),
         )
         await ai_env.coordinator.register_node(ai_env.auth, envelope)
 
