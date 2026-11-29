@@ -147,6 +147,38 @@ async def test_parks_do_not_starve_the_shared_redis_client(pull_env, live_redis)
         await store.redis.aclose()
 
 
+@pytest.mark.asyncio
+async def test_more_concurrent_work_than_pool_slots_waits_instead_of_failing(pull_env):
+    """A short burst above the pool size must queue, not 503.
+
+    ``ConnectionPool.get_available_connection`` is synchronous: when every
+    connection is checked out it raises instead of waiting, so N+1 simultaneous
+    nonce spends on an N-connection shared pool turned into
+    ``pull_store_unavailable`` (and, on the claim path, an unhandled 500). Real
+    traffic has exactly this shape — fifty clients, one pool — so the shared
+    pool has to be a *waiting* pool with a bounded timeout.
+    """
+    env = pull_env
+    # Built with the production wiring, not the file's one-pool helper: the
+    # bug is that the *shared* pool raises when oversubscribed, and the helper
+    # hands the park pool in as the shared pool, where that cannot show.
+    settings = env.ai.settings.model_copy(update={"pull_park_pool_size": 2})
+    store = PullStore.from_url(LIVE_URL, settings)
+    try:
+        nonces = [secrets.token_hex(16) for _ in range(8)]
+        results = await asyncio.gather(
+            *(store.consume_nonce(env.node_id, nonce) for nonce in nonces),
+            return_exceptions=True,
+        )
+        failures = [result for result in results if isinstance(result, BaseException)]
+        assert not failures, failures
+        # Every fresh nonce is spent; the point is that the command ran.
+        assert all(result is True for result in results)
+    finally:
+        await store.redis.aclose()
+        await store.shared.aclose()
+
+
 async def _all_parked(node_ids, client):
     for node_id in node_ids:
         if await client.get(PARK_KEY.format(node_id=node_id)) is None:

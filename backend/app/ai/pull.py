@@ -49,6 +49,11 @@ STRIKES_KEY = "ai:pull:strikes:{node_id}"
 #: While this key exists the node is not offered pull work (exponential
 #: backoff, G4). TTL is the suppression itself, so no reader has to clock it.
 BACKOFF_KEY = "ai:pull:backoff:{node_id}"
+#: How long a non-blocking pull command may wait for a shared-pool connection
+#: before the pool is declared wedged. A shared-pool operation holds its
+#: connection for milliseconds, so a wait anywhere near this is already an
+#: outage; the bound keeps a broken pool from holding an HTTP request open.
+SHARED_POOL_WAIT_SECONDS = 10.0
 
 #: Delete the park key only if it still belongs to this park. Without the
 #: compare, a disconnecting zombie park could delete the *new* park's key.
@@ -234,7 +239,7 @@ class PullStore:
         store became its own: the park key was written to one database and
         BLOCKING-popped from another, so a woken park never woke (C5/L2).
         """
-        from redis.asyncio import ConnectionPool, Redis
+        from redis.asyncio import BlockingConnectionPool, ConnectionPool, Redis
 
         pool = ConnectionPool.from_url(
             url,
@@ -249,9 +254,21 @@ class PullStore:
         # pool before and after its blocking pop, so a smaller side pool
         # serialised the fleet behind itself — measured at 36 of 40 parks
         # reaching the nonce stage with a 10-connection side pool.
-        shared_pool = ConnectionPool.from_url(
+        #
+        # A *waiting* pool, unlike the park pool. ``ConnectionPool``'s
+        # ``get_available_connection`` is synchronous: it raises
+        # ``MaxConnectionsError`` the instant the last connection is out
+        # rather than waiting, which a soak with fifty clients against one
+        # pool turned into ``pull_store_unavailable`` on parks and an
+        # unhandled 500 on claims. A burst above the pool size is normal
+        # traffic, so it queues here — bounded, so a wedged pool still fails
+        # instead of holding the request forever. The park pool stays a normal
+        # pool on purpose: a park above the fleet's capacity must be refused
+        # ``pull_capacity`` (G6), not queued behind itself.
+        shared_pool = BlockingConnectionPool.from_url(
             url,
             max_connections=max(1, settings.pull_park_pool_size),
+            timeout=SHARED_POOL_WAIT_SECONDS,
             decode_responses=False,
             socket_connect_timeout=5,
             socket_timeout=settings.pull_wait_max_seconds + 10,
