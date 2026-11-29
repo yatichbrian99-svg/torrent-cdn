@@ -809,17 +809,17 @@ class Gateway:
                 code="pull_store_unavailable",
             )
         idle = float(self.settings.pull_gateway_idle_timeout_seconds)
-        block_ms = max(50, min(1000, int(idle * 1000)))
+        poll = float(self.settings.pull_frame_poll_seconds)
         last_id = "0-0"
         buffer = b""
         sequence = 0
         last_progress = time.monotonic()
         try:
             while True:
-                entries = await frames_store.read(
-                    verification_job_id, last_id, block_ms=block_ms
-                )
+                entries = await frames_store.read(verification_job_id, last_id)
                 now = time.monotonic()
+                if not entries:
+                    await asyncio.sleep(poll)
                 if entries:
                     last_progress = now
                     for entry_id, raw in entries:
@@ -985,7 +985,7 @@ class Gateway:
                 code="pull_store_unavailable",
             )
         idle = float(self.settings.pull_gateway_idle_timeout_seconds)
-        block_ms = max(50, min(1000, int(idle * 1000)))
+        poll = float(self.settings.pull_frame_poll_seconds)
         last_id = "0-0"
         buffer = b""
         sequence = 0
@@ -993,8 +993,10 @@ class Gateway:
         last_progress = time.monotonic()
         try:
             while True:
-                entries = await frames.read(job_id, last_id, block_ms=block_ms)
+                entries = await frames.read(job_id, last_id)
                 now = time.monotonic()
+                if not entries:
+                    await asyncio.sleep(poll)
                 if entries:
                     received = True
                     last_progress = now

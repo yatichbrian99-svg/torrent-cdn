@@ -152,6 +152,26 @@ async def list_models(
     return model_list_body(await coordinator.list_models())
 
 
+def stream_error_payload(exc: BaseException) -> dict[str, Any]:
+    """The error event for a failure *after* the SSE headers are sent.
+
+    An ``AIError`` keeps its stable code; anything else (a Redis pool error, a
+    socket reset, a bug) becomes ``worker_stream_failed`` rather than escaping
+    the generator, which uvicorn would report as an unhandled 500 and the
+    client would see as a truncated body with no code (C6b/A3).
+    """
+    if isinstance(exc, AIError):
+        return {"error": openai_error_payload(exc)}
+    return {
+        "error": {
+            "message": "worker stream failed",
+            "type": "server_error",
+            "param": None,
+            "code": "worker_stream_failed",
+        }
+    }
+
+
 def _sse(payload: dict[str, Any] | str) -> str:
     if isinstance(payload, str):
         return f"data: {payload}\n\n"
@@ -227,24 +247,13 @@ async def chat_completions(
                 elif kind == "final":
                     receipt = value
                 item = await anext(events, None)
-        except AIError as exc:
-            # Headers are already sent: the only honest signal left is an error
-            # event. The job is not acked, so it never settles.
-            yield _sse({"error": openai_error_payload(exc)})
-            yield _sse("[DONE]")
-            return
         except Exception as exc:
-            logger.warning("gateway stream failed: %s", type(exc).__name__)
-            yield _sse(
-                {
-                    "error": {
-                        "message": "worker stream failed",
-                        "type": "server_error",
-                        "param": None,
-                        "code": "worker_stream_failed",
-                    }
-                }
-            )
+            # Headers are already sent: the only honest signal left is an error
+            # event with a stable code. The job is not acked, so it never
+            # settles.
+            if not isinstance(exc, AIError):
+                logger.warning("gateway stream failed: %s", type(exc).__name__)
+            yield _sse(stream_error_payload(exc))
             yield _sse("[DONE]")
             return
 
@@ -299,4 +308,9 @@ async def chat_completions(
     )
 
 
-__all__ = ["openai_error_payload", "router", "set_worker_transport_for_tests"]
+__all__ = [
+    "openai_error_payload",
+    "router",
+    "set_worker_transport_for_tests",
+    "stream_error_payload",
+]

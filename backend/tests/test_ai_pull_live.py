@@ -282,3 +282,43 @@ async def test_two_coordinators_claim_a_job_once(pull_env):
     finally:
         await a.redis.aclose()
         await b.redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_frame_read_does_not_need_a_park_connection(pull_env):
+    """C6b/A3: reading a frame must not borrow the park pool.
+
+    A process with every park slot busy is the normal steady state, not an
+    error. Frames used to read through the park pool, so the next XREAD raised
+    ``MaxConnectionsError`` — an unhandled 500 once the SSE headers were sent
+    and the measured source of ``worker_stream_incomplete``. This test forces
+    that shape: one park connection is held in a blocking pop while a frame is
+    read through the frames client.
+    """
+    env = pull_env
+    from app.ai.pull_frames import PullFrameStream
+
+    settings = env.ai.settings.model_copy(
+        update={"pull_park_pool_size": 1, "pull_frame_pool_size": 1}
+    )
+    store = PullStore.from_url(LIVE_URL, settings)
+    frames = PullFrameStream(store.frames, settings)
+    park = asyncio.create_task(store.open_park(env.node_id, 2))
+    try:
+        for _ in range(200):
+            if store.pool_in_use == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert store.pool_in_use == 1
+        await store.frames.delete("ai:pull:frames:job_c6b_frames")
+        await frames.append("job_c6b_frames", b"sealed")
+        entries = await frames.read("job_c6b_frames", "0-0")
+        assert [raw for _id, raw in entries] == [b"sealed"]
+        # The park still owns its connection; the read did not wait for it.
+        assert store.pool_in_use == 1
+    finally:
+        park.cancel()
+        await asyncio.gather(park, return_exceptions=True)
+        await store.redis.aclose()
+        await store.shared.aclose()
+        await store.frames.aclose()

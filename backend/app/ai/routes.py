@@ -824,6 +824,35 @@ _RETRY_AFTER_FOR_CODE = {
 }
 
 
+async def ai_redis_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    """A Redis pool/socket failure on a pull or gateway path is a 503, not a 500.
+
+    C6b/A3: a saturated pool raised ``MaxConnectionsError`` (and a closed socket
+    raised ``ConnectionError``) through the generic handler, so a worker or
+    client saw ``Internal Server Error`` with no code to retry on. The failure
+    is capacity, not a bug: it gets the same stable code as any other pull
+    store outage, with a Retry-After the caller can honour.
+    """
+    logger.warning(
+        "ai redis failure %s %s %s",
+        request.method,
+        request.url.path,
+        type(exc).__name__,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": {
+                "message": "the pull store is unavailable or saturated",
+                "type": "server_error",
+                "param": None,
+                "code": "pull_store_unavailable",
+            }
+        },
+        headers={"Retry-After": "1"},
+    )
+
+
 async def ai_error_handler(request: Request, exc: AIError) -> JSONResponse:
     # Codes and messages only: request bodies may contain prompts and are never
     # logged (no-retention invariant). Without this line a rejected receipt is

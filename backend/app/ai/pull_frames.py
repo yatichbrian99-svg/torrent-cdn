@@ -105,12 +105,32 @@ class PullFrameStream:
             return None
 
     async def read(
-        self, job_id: str, last_id: str, *, block_ms: int
+        self, job_id: str, last_id: str, *, block_ms: int = 0
     ) -> list[tuple[str, bytes]]:
-        """Read entries after ``last_id``; empty on timeout."""
-        response = await self.redis.xread(
-            {self._key(job_id): last_id}, block=block_ms, count=128
-        )
+        """Read entries after ``last_id``; empty when there are none yet.
+
+        ``block_ms=0`` is the gateway's mode: a non-blocking poll. A blocking
+        XREAD holds one connection for the whole block, so a process serving N
+        concurrent streams needs N connections — which is exactly how a full
+        pool turned into ``MaxConnectionsError`` 500s mid-stream (C6b/A3). The
+        caller polls on ``pull_frame_poll_seconds`` instead, releasing the
+        connection between reads.
+
+        Any store error becomes the same stable code the upload path uses, so a
+        Redis blip ends the stream as an error event rather than an unhandled
+        exception after the headers are sent.
+        """
+        try:
+            response = await self.redis.xread(
+                {self._key(job_id): last_id}, block=block_ms or None, count=128
+            )
+        except Exception as exc:
+            note_redis_failure("pull_frame_read", job_id, exc)
+            raise UnavailableError(
+                "the pull frame store is unavailable",
+                code="pull_frame_store_unavailable",
+                details={"retry_after": 1},
+            ) from exc
         if not response:
             return []
         await self.mark_consumer(job_id)

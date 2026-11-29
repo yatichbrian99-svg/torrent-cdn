@@ -20,7 +20,7 @@ import threading
 from .ai import routes as ai_routes
 from .ai.errors import AIError, PayloadTooLarge
 from .ai.mount import decide_ai_mount
-from .ai.routes import ai_error_handler
+from .ai.routes import ai_error_handler, ai_redis_error_handler
 from .ai.store import AI_TABLES_DDL
 from .config import check_clock_skew
 from .config import get_settings as get_host_settings
@@ -1079,6 +1079,11 @@ if _ai_enabled:
 
     app.include_router(ai_openai_routes.router)
     app.add_exception_handler(AIError, ai_error_handler)
+    # A Redis pool/socket failure is capacity, not a defect: 503 with a stable
+    # code and Retry-After, never the generic 500 (C6b/A3).
+    from redis.exceptions import RedisError as _RedisError
+
+    app.add_exception_handler(_RedisError, ai_redis_error_handler)
 
 
 SECURITY_TXT = """Contact: https://www.torrentcdn.store
