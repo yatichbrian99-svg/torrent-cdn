@@ -487,11 +487,10 @@ async def main(argv: list[str] | None = None) -> int:
                 await pool.close()
             except Exception:
                 pass
-    headers = ["surface", "attempted", "status", "blocked", "state_changed", "detail"]
     for row in rows:
         print(
             f"{row['surface']:<18}{row['attempted'][:44]:<46}"
-            f"{str(row['status']):<7}{'blocked' if row['blocked'] else 'BYPASS':<9}"
+            f"{row['status']!s:<7}{'blocked' if row['blocked'] else 'BYPASS':<9}"
             f"{'changed' if row['state_changed'] else 'no-change':<11}{row['detail'][:70]}"
         )
     print(f"\n{sum(1 for r in rows if r['blocked'])}/{len(rows)} blocked")
