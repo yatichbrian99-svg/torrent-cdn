@@ -149,6 +149,25 @@ def _series(samples: list[dict[str, Any]], key: str) -> dict[str, Any]:
     }
 
 
+def _role_series(samples: list[Sample]) -> dict[str, dict[str, Any]]:
+    """Start/max/end connected clients per CLIENT SETNAME role (C6b/A2)."""
+    series: dict[str, dict[str, Any]] = {}
+    roles = sorted({role for sample in samples for role in sample.redis_roles})
+    for role in roles:
+        values = [
+            sample.redis_roles.get(role, 0) for sample in samples if sample.redis_roles
+        ]
+        if not values:
+            continue
+        series[role] = {
+            "start": values[0],
+            "max": max(values),
+            "end": values[-1],
+            "n": len(values),
+        }
+    return series
+
+
 @dataclass
 class ClientStats:
     attempts: int = 0
@@ -199,12 +218,15 @@ class Sample:
     inflight: int
     ok: int
     failed: int
+    #: Connected clients per CLIENT SETNAME role, from CLIENT LIST (C6b/A2).
+    redis_roles: dict[str, int] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "at": round(self.at, 1),
             "phase": self.phase,
             "redis_clients": self.redis_clients,
+            "redis_roles": self.redis_roles,
             "parks": self.parks,
             "rss_kb": self.rss_kb,
             "inflight": self.inflight,
@@ -296,20 +318,43 @@ def _rss_kb(pid: int) -> int | None:
     return None
 
 
-async def _redis_counts(app_url: str, pull_url: str) -> tuple[int | None, int | None]:
-    """(connected clients, parked nodes) or None while Redis is down.
+async def _redis_counts(
+    app_url: str, pull_url: str
+) -> tuple[int | None, int | None, dict[str, int]]:
+    """(connected clients, parked nodes, clients per role) while Redis is up.
 
     Clients are counted on the app database and parks on the pull store's own
     database (``--redis-db + 1``): they are two logical databases with separate
     key spaces, and reading parks from the app database would always be zero.
+
+    The per-role tally comes from CLIENT LIST, which is why every pool now sets
+    CLIENT SETNAME (C6b/A2): a total of 133 says nothing, while
+    ``pull-park:1234=24`` names the pool that overran its budget.
     """
     from redis.asyncio import Redis
 
-    async def _clients() -> int:
-        client = Redis.from_url(app_url, decode_responses=True, socket_timeout=2)
+    async def _clients() -> tuple[int, dict[str, int]]:
+        client = Redis.from_url(
+            app_url,
+            decode_responses=True,
+            socket_timeout=2,
+            client_name="soak-sampler",
+        )
         try:
             info = await client.info("clients")
-            return int(info.get("connected_clients", 0))
+            total = int(info.get("connected_clients", 0))
+            try:
+                entries = await client.client_list()
+            except Exception:
+                entries = []
+            roles: dict[str, int] = {}
+            for entry in entries:
+                name = str(entry.get("name") or "unnamed")
+                # ``pull-park:1234`` -> ``pull-park``; keep the pid out of the
+                # series so a coordinator restart does not split a role.
+                role = name.split(":", 1)[0]
+                roles[role] = roles.get(role, 0) + 1
+            return total, roles
         finally:
             try:
                 await client.aclose()
@@ -329,15 +374,16 @@ async def _redis_counts(app_url: str, pull_url: str) -> tuple[int | None, int | 
             except Exception:
                 pass
 
+    roles: dict[str, int] = {}
     try:
-        clients = await _clients()
+        clients, roles = await _clients()
     except Exception:
         clients = None
     try:
         parks = await _parks()
     except Exception:
         parks = None
-    return clients, parks
+    return clients, parks, roles
 
 
 # ── clients ─────────────────────────────────────────────────────────────────
@@ -401,6 +447,45 @@ TRANSIENT_CODES = {
 def _is_transient(code: str) -> bool:
     """A 503 or 429 is the sharp edge of a moving system, not a verdict."""
     return code in TRANSIENT_CODES or code.endswith((":503", ":429"))
+
+
+#: C6b/A5: every code this harness can see is either the system shedding load
+#: on purpose, or a fault. A sheet of numbers is not a verdict; the class is.
+CAPACITY_CODES = {
+    "no_eligible_worker",
+    "pull_capacity",
+    "rate_limited",
+    "worker_stream_incomplete",
+    "pull_handoff_failed",
+    "pull_store_unavailable",
+    "pull_frames_busy",
+    "tokenizer_busy",
+    "tokenizer_timeout",
+    "worker_unreachable",
+}
+FAULT_CODES = {
+    "Internal Server Error",
+    "worker_stream_failed",
+    "internal_error",
+    "pull_frame_store_unavailable",
+}
+
+
+def _classify(code: str) -> str:
+    if code in CAPACITY_CODES:
+        return "capacity"
+    if code in FAULT_CODES:
+        return "fault"
+    if code.endswith((":503", ":429")):
+        return "capacity"
+    if code.endswith((":500", ":502")):
+        return "fault"
+    # Client-side connection resets are the harness surviving a restart, not a
+    # server fault; everything unrecognised is reported as unknown, never as a
+    # pass.
+    if code in {"APIConnectionError", "ReadError", "ConnectError"}:
+        return "chaos"
+    return "unknown"
 
 
 async def _client_loop(
@@ -506,6 +591,7 @@ class WorkerSlot:
     restarts: int = 0
     heartbeat_task: asyncio.Task | None = None
     heartbeat_failures: int = 0
+    heartbeat_error_types: dict[str, int] = field(default_factory=dict)
 
     @property
     def node_id(self) -> str:
@@ -552,10 +638,15 @@ async def _heartbeat(slot: WorkerSlot, env: Any) -> None:
             raise
         except Exception as exc:
             slot.heartbeat_failures += 1
+            name = type(exc).__name__
+            slot.heartbeat_error_types[name] = (
+                slot.heartbeat_error_types.get(name, 0) + 1
+            )
             logger.warning(
-                "worker %s heartbeat failed (%s); retrying",
+                "worker %s heartbeat failed (%s: %s); retrying",
                 slot.index,
-                type(exc).__name__,
+                name,
+                str(exc)[:120],
             )
             await asyncio.sleep(min(10.0, 0.5 * slot.heartbeat_failures))
 
@@ -798,7 +889,7 @@ async def _sampler(
     base = args.redis_url.rstrip("/").rpartition("/")[0]
     pull_url = f"{base}/{args.redis_db + 1}"
     while not stop.is_set():
-        clients, parks = await _redis_counts(args.redis_url, pull_url)
+        clients, parks, roles = await _redis_counts(args.redis_url, pull_url)
         rss = {}
         for index, process in enumerate(env.procs):
             value = _rss_kb(process.pid) if process.poll() is None else None
@@ -823,6 +914,7 @@ async def _sampler(
                 inflight=inflight["n"],
                 ok=stats.ok,
                 failed=stats.failed,
+                redis_roles=roles,
             )
         )
         await asyncio.sleep(args.sample_interval)
@@ -1076,6 +1168,11 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         report["park_errors"] = dict(PARK_ERRORS.most_common(8))
         report["worker_supervisor_restarts"] = sum(slot.restarts for slot in slots)
         report["heartbeat_failures"] = sum(slot.heartbeat_failures for slot in slots)
+        by_type: dict[str, int] = {}
+        for slot in slots:
+            for name, count in slot.heartbeat_error_types.items():
+                by_type[name] = by_type.get(name, 0) + count
+        report["heartbeat_failures_by_type"] = by_type
         for slot in slots:
             if slot.heartbeat_task is not None:
                 slot.heartbeat_task.cancel()
@@ -1088,6 +1185,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         report["app_logs"] = logs.as_dict()
         report["chaos"] = events
         report["clients"] = stats.as_dict()
+        report["failure_classes"] = {
+            code: _classify(code) for code in stats.error_codes
+        }
         report["samples"] = {
             "interval_seconds": args.sample_interval,
             "series": [sample.as_dict() for sample in samples],
@@ -1095,6 +1195,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                 [sample.as_dict() for sample in samples], "redis_clients"
             ),
             "parks": _series([sample.as_dict() for sample in samples], "parks"),
+            "redis_roles": _role_series(samples),
             "rss_kb": {
                 name: _series(
                     [{"rss_kb": sample.rss_kb.get(name, 0)} for sample in samples],
@@ -1139,6 +1240,8 @@ def _summary(report: dict[str, Any]) -> str:
             f"failed={clients['failed']} retried={clients['retried']}"
         ),
         f"error codes: {clients['error_codes']}",
+        f"failure classes: {report.get('failure_classes', {})}",
+        f"redis clients by role {report['samples'].get('redis_roles', {})}",
         f"first-token ms {clients['first_token_ms']}",
         f"total ms {clients['total_ms']}",
         f"jobs by status: {db['jobs_by_status']}",
@@ -1162,7 +1265,10 @@ def _summary(report: dict[str, Any]) -> str:
         )
     lines.append(f"worker kills: {report['worker_kills']}")
     lines.append(f"worker supervisor restarts: {report['worker_supervisor_restarts']}")
-    lines.append(f"heartbeat failures: {report['heartbeat_failures']}")
+    lines.append(
+        f"heartbeat failures: {report['heartbeat_failures']} "
+        f"by type {report.get('heartbeat_failures_by_type', {})}"
+    )
     for reason, count in report.get("park_errors", {}).items():
         lines.append(f"park error x{count}: {reason}")
     lines.append(f"clients cancelled at drain timeout: {report['drain_timeout_hit']}")
