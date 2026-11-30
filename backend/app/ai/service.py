@@ -2607,14 +2607,26 @@ class Coordinator:
             )
         job: JobRecord | None = None
         reservation: tuple[str, str] | None = None
+        canary_run: CanaryRunRecord | None = None
         if verification:
             record = await self.store.get_verification_by_shadow(job_id)
-            if record is None or record.status not in {
-                "dispatched",
-                "third_dispatched",
-            }:
-                return False
-            if self._verification_claim_node(record, job_id) != node_id:
+            if record is None:
+                # C8/V2b: a canary rides the verification transport but has no
+                # verification row, so the claim must accept the canary run it
+                # was issued from. Without this branch every canary dispatch
+                # failed as ``canary_transport_failed`` and no canary could
+                # ever produce evidence.
+                canary_run = await self.store.get_canary_run(job_id)
+                if (
+                    canary_run is None
+                    or canary_run.status != "scheduled"
+                    or canary_run.node_id != node_id
+                ):
+                    return False
+            elif (
+                record.status not in {"dispatched", "third_dispatched"}
+                or self._verification_claim_node(record, job_id) != node_id
+            ):
                 return False
         else:
             job = await self.store.get_job(job_id)
@@ -2702,6 +2714,11 @@ class Coordinator:
             if not verification:
                 await self.fail_pull_job(job_id, "pull_park_ended")
             return False
+        if canary_run is not None:
+            # The handoff is on the wire; the run is no longer claimable and a
+            # missing receipt is a transport failure, not a pass.
+            await self.store.update_canary_run(job_id, status="dispatched")
+            return True
         if verification:
             # Nothing to watch: a verification id has no job row to fail.
             return True

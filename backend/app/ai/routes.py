@@ -844,11 +844,20 @@ async def dispatch_canaries(coordinator: Coordinator) -> int:
         return 0
     runs = await coordinator.store.list_canary_runs(status="scheduled", limit=batch)
     if not runs:
-        nodes = [
-            node
-            for node in await coordinator.store.list_nodes()
-            if not node.suspended and node.last_heartbeat is not None
-        ]
+        nodes = []
+        for node in await coordinator.store.list_nodes():
+            if node.suspended or node.last_heartbeat is None:
+                continue
+            # A pull node can only receive a handoff while it is parked; a
+            # live heartbeat is not enough (C8/V2b, measured as
+            # ``canary_transport_failed`` on every dispatch).
+            if coordinator.pull is not None and node.transport == "pull":
+                try:
+                    if not await coordinator.pull.is_parked(node.node_id):
+                        continue
+                except Exception:
+                    continue
+            nodes.append(node)
         random.shuffle(nodes)
         for node in nodes:
             if await coordinator.schedule_canary(node.node_id, reason="random"):

@@ -315,6 +315,7 @@ async def _seed():
         pull_redis=pull_redis,
         pool=pool,
         settings=settings,
+        coordinator=coordinator,
         key_file=key_file,
         key_dir=key_dir,
         artifact_dir=artifact_dir,

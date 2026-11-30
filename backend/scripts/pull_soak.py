@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -969,6 +970,31 @@ def _worker_plan(args: argparse.Namespace, keys: list[str]) -> list[dict[str, An
     return plan
 
 
+async def _seed_canaries(seed: Any, model: str) -> str:
+    """Register one confirmed known-answer probe for the stub model.
+
+    The stub backend is deterministic, so the accepted hash can be computed
+    here exactly as an honest worker digests its stream: the echo text without
+    separators. A cheater prepends ``forged[...]``, which is what the canary
+    must catch without a majority (C8/V2b, V3).
+    """
+    prompt = "Reply with exactly: blue"
+    expected = hashlib.sha256(f"echo[{model}]: {prompt}".encode()).hexdigest()
+    await seed.coordinator.register_canary_probe(
+        model_id=model,
+        probe_id="soak-1",
+        messages=[{"role": "user", "content": prompt}],
+    )
+    for source in ("engine-a", "engine-b"):
+        await seed.coordinator.record_canary_observation(
+            model_id=model,
+            probe_id="soak-1",
+            output_sha256=expected,
+            source=source,
+        )
+    return expected
+
+
 async def _owner_account(seed: Any, label: str) -> str:
     """One more owning account, so verification pairing has distinct owners."""
     from app.ai.keyring import KeyRing
@@ -1326,6 +1352,10 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         "TCDN_AI_PULL_QUEUE_TTL_SECONDS": str(args.queue_ttl_seconds),
         "TCDN_AI_RATE_LIMIT_PER_MINUTE": "100000",
         "TCDN_AI_RATE_LIMIT_BURST": "100000",
+        # Canaries run every 30 s so a ten-minute soak still gets probes; the
+        # production default (600 s) would never fire inside it.
+        "TCDN_AI_CANARY_INTERVAL_SECONDS": "30",
+        "TCDN_AI_CANARY_DISPATCH_BATCH": "4",
         # The host middleware's global per-IP window (300 requests / 10 s) is a
         # CDN control; 50 AI clients on loopback would trip it and the soak
         # would measure that instead of the pull path.
@@ -1339,6 +1369,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         idle_seconds=args.idle_seconds,
         overrides=overrides,
     )
+    if args.canaries:
+        await _seed_canaries(seed, env.model)
     logs = ProcLogs()
     for index, process in enumerate(env.procs):
         logs.watch(process, f"coordinator_{index}")
@@ -1611,6 +1643,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verification-sample-pct", type=int, default=0)
     parser.add_argument("--owners", type=int, default=2)
     parser.add_argument("--cheaters", type=int, default=0)
+    parser.add_argument(
+        "--canaries",
+        action="store_true",
+        help="register and dispatch a confirmed known-answer probe for the "
+        "stub model (the path that catches a cheater without a majority)",
+    )
     parser.add_argument(
         "--cheat-shared-salt",
         action="store_true",
