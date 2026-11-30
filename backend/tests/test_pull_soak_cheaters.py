@@ -15,6 +15,7 @@ def _args(**overrides) -> argparse.Namespace:
         "cheaters": 3,
         "cheat_prob": 0.2,
         "cheat_probs": "",
+        "cheat_shared_salt": False,
         "colluding_pairs": 1,
     }
     base.update(overrides)

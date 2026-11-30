@@ -148,8 +148,10 @@ class TestEscalation:
         _rank(ai_env, primary, [second, third])
         # Rank the alternates apart so the second node verifies first, the third
         # ties the pair, and the fourth supplies the third agreeing owner.
-        ai_env.store.nodes[third].reputation = 55
-        ai_env.store.nodes[fourth].reputation = 54
+        # Well apart: selection adds 0..0.01 of jitter to near-equal scores, so
+        # a one-point reputation gap made the tie-breaker a coin flip.
+        ai_env.store.nodes[third].reputation = 58
+        ai_env.store.nodes[fourth].reputation = 40
         # The verifier is the liar, so the others agree with the primary.
         agents[second].backend = _Divergent(["red", "green", "blue"])
 
@@ -170,8 +172,8 @@ class TestEscalation:
         assert (await _reputations(ai_env, [primary, second, third, fourth])) == {
             primary: 90,
             second: 40,
-            third: 55,
-            fourth: 54,
+            third: 58,
+            fourth: 40,
         }
         events = [entry["event"] for entry in ai_env.store.audit_log]
         assert "job.verification_third_scheduled" in events
@@ -358,8 +360,10 @@ class TestSamplingGate:
         agents = await _four_nodes(ai_env, ai_worker_factory)
         primary, second, third, fourth = list(agents)
         _rank(ai_env, primary, [second, third])
-        ai_env.store.nodes[third].reputation = 55
-        ai_env.store.nodes[fourth].reputation = 54
+        # Well apart: selection adds 0..0.01 of jitter to near-equal scores, so
+        # a one-point reputation gap made the tie-breaker a coin flip.
+        ai_env.store.nodes[third].reputation = 58
+        ai_env.store.nodes[fourth].reputation = 40
         agents[second].backend = _Divergent(["red", "green", "blue"])
 
         stream, _sent = await _run(ai_env, agents)
