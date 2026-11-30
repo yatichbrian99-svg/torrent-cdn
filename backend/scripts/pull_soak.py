@@ -631,6 +631,19 @@ async def _cheater_report(seed: Any, slots: list[WorkerSlot]) -> dict[str, Any]:
             """SELECT subject, created_at FROM ai_audit_log
                WHERE event = 'node.verification_failed' ORDER BY id"""
         )
+        strike_rows = await conn.fetch(
+            """SELECT event, count(*) AS n FROM ai_audit_log
+               WHERE event IN ('pull.start_timeout_strike',
+                               'pull.start_timeout_no_strike')
+               GROUP BY event"""
+        )
+        penalty_rows = await conn.fetch(
+            """SELECT node_id, count(*) AS n FROM ai_verification_penalties
+               GROUP BY node_id"""
+        )
+        canary_rows = await conn.fetch(
+            "SELECT status, count(*) AS n FROM ai_canary_runs GROUP BY status"
+        )
     state = {row["node_id"]: dict(row) for row in nodes}
     first_fail: dict[str, Any] = {}
     for row in failed:
@@ -648,7 +661,16 @@ async def _cheater_report(seed: Any, slots: list[WorkerSlot]) -> dict[str, Any]:
     per_node: dict[str, Any] = {}
     soles: list[dict[str, Any]] = []
     pair_escape = {"agreed": 0, "sampled": 0}
-    honest = {"nodes": 0, "faults": 0, "suspended": 0, "penalties": 0}
+    honest = {
+        "nodes": 0,
+        "faults": 0,
+        "suspended": 0,
+        "penalties": 0,
+        "penalty_events": 0,
+    }
+    strikes = {row["event"]: int(row["n"]) for row in strike_rows}
+    penalty_events = {row["node_id"]: int(row["n"]) for row in penalty_rows}
+    canaries = {row["status"]: int(row["n"]) for row in canary_rows}
     for slot in slots:
         node_id = slot.node_id
         mine = by_node.get(node_id, [])
@@ -695,6 +717,7 @@ async def _cheater_report(seed: Any, slots: list[WorkerSlot]) -> dict[str, Any]:
             honest["nodes"] += 1
             honest["faults"] += faults
             honest["penalties"] += 1 if detected else 0
+            honest["penalty_events"] += penalty_events.get(node_id, 0)
             honest["suspended"] += 1 if entry["suspended"] else 0
     return {
         "per_node": per_node,
@@ -716,6 +739,11 @@ async def _cheater_report(seed: Any, slots: list[WorkerSlot]) -> dict[str, Any]:
             ),
         },
         "honest": honest,
+        "strikes": {
+            "proven": strikes.get("pull.start_timeout_strike", 0),
+            "unproven": strikes.get("pull.start_timeout_no_strike", 0),
+        },
+        "canaries": canaries,
     }
 
 
@@ -898,7 +926,11 @@ def _worker_plan(args: argparse.Namespace, keys: list[str]) -> list[dict[str, An
             f"--owners {owners} cannot host {cheaters} cheater owners and {pairs} "
             "colluding pair(s) beside the honest account"
         )
-    probs = [float(part) for part in str(getattr(args, "cheat_probs", "")).split(",") if part.strip()]
+    probs = [
+        float(part)
+        for part in str(getattr(args, "cheat_probs", "")).split(",")
+        if part.strip()
+    ]
     if not probs:
         probs = [float(args.cheat_prob)]
     plan: list[dict[str, Any]] = []
@@ -909,7 +941,7 @@ def _worker_plan(args: argparse.Namespace, keys: list[str]) -> list[dict[str, An
                     "key": keys[1 + index],
                     "owner": 1 + index,
                     "cheat": probs[index % len(probs)],
-                    "salt": f"sole-{index}",
+                    "salt": "sole" if args.cheat_shared_salt else f"sole-{index}",
                     "colluding": None,
                 }
             )
@@ -1579,6 +1611,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verification-sample-pct", type=int, default=0)
     parser.add_argument("--owners", type=int, default=2)
     parser.add_argument("--cheaters", type=int, default=0)
+    parser.add_argument(
+        "--cheat-shared-salt",
+        action="store_true",
+        help="solo cheaters forge identically (three owner accounts agreeing on "
+        "one wrong output), the collusion the three-owner rule must catch",
+    )
     parser.add_argument("--cheat-prob", type=float, default=1.0)
     parser.add_argument(
         "--cheat-probs",

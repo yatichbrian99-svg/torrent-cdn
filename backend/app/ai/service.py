@@ -2946,13 +2946,50 @@ class Coordinator:
             subject=job_id,
             detail={"reason": reason, "node_id": job.node_id},
         )
+        if reason == "pull_start_timeout" and job.node_id:
+            # Before forget(): the proof (delivery marker + claim record) is
+            # what decides the strike, and forget() deletes the claim record.
+            await self._strike_delivered_start_timeout(job)
         if self.pull is not None:
             self.pull.metrics.record_early_fail()
             await self.pull.forget(job_id)
-        if reason == "pull_start_timeout" and job.node_id:
-            await self._record_pull_strike(job.node_id)
         logger.warning("pull job %s failed early (%s)", job_id, reason)
         return True
+
+    async def _strike_delivered_start_timeout(self, job: JobRecord) -> int:
+        """Strike a start-window miss only when the worker proved it took the job.
+
+        C8/W2: a start timeout has several causes that are not the worker's --
+        a park that expired between selection and handoff, a reservation race, a
+        coordinator restart. A strike now requires *delivery* (the worker's park
+        popped this exact handoff) and the claim record agreeing on node and
+        claim id. Anything weaker is audited and never counts, so a coordinator
+        race cannot back a node off, let alone suspend it.
+        """
+        if self.pull is None:
+            return 0
+        delivery = await self.pull.delivery(job.job_id)
+        claim = await self.pull.claim_record(job.job_id)
+        proven = bool(
+            delivery
+            and claim
+            and delivery.get("node_id") == job.node_id
+            and claim.get("node_id") == job.node_id
+            and delivery.get("claim_id") == claim.get("claim_id")
+        )
+        await self.store.audit(
+            "pull.start_timeout_strike" if proven else "pull.start_timeout_no_strike",
+            actor="coordinator",
+            subject=job.job_id,
+            detail={
+                "node_id": job.node_id,
+                "delivered": delivery is not None,
+                "claim_known": claim is not None,
+            },
+        )
+        if not proven:
+            return 0
+        return await self._record_pull_strike(job.node_id)
 
     async def _record_pull_strike(self, node_id: str) -> int:
         """Back off a pull node that keeps missing the start window (G4).

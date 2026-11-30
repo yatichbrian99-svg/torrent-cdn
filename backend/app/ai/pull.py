@@ -51,6 +51,13 @@ RESERVE_KEY = "ai:pull:reserve:{node_id}"
 #: give the slot back knowing only the job id.
 PLACE_KEY = "ai:pull:place:{job_id}"
 START_KEY = "ai:pull:started:{job_id}"
+#: The worker actually popped this handoff from its park queue. Written by the
+#: park that delivered the job, so a start-window timeout can tell a worker that
+#: accepted the claim and then went silent from a handoff that was never picked
+#: up (C8/W2). The value is ``node_id|claim_id``.
+DELIVERED_KEY = "ai:pull:delivered:{job_id}"
+
+
 #: Consecutive start-window failures. Redis (not the process) because a strike
 #: on one replica must suppress the node on every replica.
 STRIKES_KEY = "ai:pull:strikes:{node_id}"
@@ -611,6 +618,13 @@ class PullStore:
                 payload.get("job_id"), str
             ):
                 return None
+            # Proof of delivery for the start watchdog: this park accepted the
+            # handoff, so a later missing start-ack is a worker fault, not a
+            # coordinator race (C8/W2).
+            if isinstance(payload.get("claim_id"), str):
+                await self.mark_delivered(
+                    payload["job_id"], node_id, payload["claim_id"]
+                )
             return payload
         except asyncio.CancelledError:
             # The server may already have moved the item, a push may have
@@ -836,6 +850,33 @@ class PullStore:
                 details={"retry_after": 2},
             ) from exc
         return True
+
+    async def mark_delivered(self, job_id: str, node_id: str, claim_id: str) -> None:
+        """Record that a worker's park popped this handoff.
+
+        Best effort: the marker only feeds the strike decision, and a Redis
+        failure there must never be mistaken for a worker fault.
+        """
+        try:
+            await self.shared.set(
+                DELIVERED_KEY.format(job_id=job_id),
+                f"{node_id}|{claim_id}".encode(),
+                ex=self.settings.pull_claim_ttl_seconds,
+            )
+        except Exception:
+            pass
+
+    async def delivery(self, job_id: str) -> dict[str, Any] | None:
+        try:
+            raw = await self.shared.get(DELIVERED_KEY.format(job_id=job_id))
+        except Exception:
+            return None
+        if not raw:
+            return None
+        node_id, _, claim_id = _text(raw).partition("|")
+        if not node_id or not claim_id:
+            return None
+        return {"node_id": node_id, "claim_id": claim_id}
 
     async def claim_record(self, job_id: str) -> dict[str, Any] | None:
         """The coordinator's record of this handoff (node, claim id, enqueue)."""
