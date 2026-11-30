@@ -16,6 +16,11 @@ import pytest_asyncio
 from scripts.pull_adversary import run_all
 from tests.test_ai_pull_real_app import real_app  # noqa: F401
 
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("TEST_POSTGRES_URL") or not os.environ.get("TEST_REDIS_URL"),
+    reason="needs TEST_POSTGRES_URL and TEST_REDIS_URL (real app lane)",
+)
+
 
 @pytest_asyncio.fixture
 async def adversary_rows(real_app):  # noqa: F811
