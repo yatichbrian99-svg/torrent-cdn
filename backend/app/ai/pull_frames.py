@@ -16,6 +16,9 @@ import asyncio
 import time
 from typing import Any
 
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+
 from .errors import UnavailableError
 from .redis_cache import note_redis_failure
 
@@ -73,7 +76,11 @@ class PullFrameStream:
         """
         try:
             return await call()
-        except Exception:
+        except Exception as exc:
+            if not isinstance(
+                exc, (RedisConnectionError, RedisTimeoutError, TimeoutError)
+            ):
+                raise
             await self._reset_pool()
             await asyncio.sleep(0.05)
             return await call()
@@ -125,13 +132,17 @@ class PullFrameStream:
                 )
                 await self.redis.expire(key, self.settings.pull_frame_ttl_seconds)
                 return (
-                    int(entry_id.split(b"-")[0])
-                    if isinstance(entry_id, bytes)
-                    else 0
+                    int(entry_id.split(b"-")[0]) if isinstance(entry_id, bytes) else 0
                 )
             except Exception as exc:
                 note_redis_failure("pull_frame_append", job_id, exc)
-                if attempt == 0:
+                # Only a dead socket is retryable. An OOM is the store saying
+                # "full": retrying can succeed by trimming the stream and would
+                # hide the pressure the caller must back off from.
+                retryable = isinstance(
+                    exc, (RedisConnectionError, RedisTimeoutError, TimeoutError)
+                )
+                if attempt == 0 and retryable:
                     await self._reset_pool()
                     await asyncio.sleep(0.05)
                     continue
