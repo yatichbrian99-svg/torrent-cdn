@@ -313,12 +313,18 @@ class TestVerification:
         assert not outcome.faulty_nodes
 
     def test_majority_tiebreak_identifies_faulty_node(self):
+        """C8/V2a: three agreeing owners are the floor for a penalty."""
         outcome = resolve_executions(
             job_id="job",
-            outputs={"a": "h" * 64, "b": "h" * 64, "c": "z" * 64},
+            outputs={
+                "a": "h" * 64,
+                "b": "h" * 64,
+                "c": "h" * 64,
+                "d": "z" * 64,
+            },
         )
         assert outcome.status == "majority"
-        assert outcome.faulty_nodes == ("c",)
+        assert outcome.faulty_nodes == ("d",)
 
     def test_no_majority_is_inconclusive(self):
         outcome = resolve_executions(
@@ -357,34 +363,37 @@ class TestVerification:
         )
 
     @pytest.mark.asyncio
-    async def test_service_penalises_and_suspends_faulty_nodes(
+    async def test_service_penalises_but_one_verdict_never_suspends(
         self, ai_env, ai_worker_factory
     ):
-        first = await ai_worker_factory()
-        second = await ai_worker_factory()
-        third = await ai_worker_factory()
-        # A majority needs two owners, so give each node its own owner here.
-        for index, agent in enumerate((first, second, third)):
+        agents = [await ai_worker_factory() for _ in range(4)]
+        # A majority needs three owners, so give each node its own owner here.
+        for index, agent in enumerate(agents):
             node = await ai_env.store.get_node(agent.identity.node_id)
             node.owner_id = f"00000000-0000-4000-8000-00000000000{index}"
         before = {
             node.node_id: node.reputation for node in await ai_env.store.list_nodes()
         }
+        first, second, third, fourth = agents
         outcome = await ai_env.coordinator.record_verification(
             "job-verification",
             {
                 first.identity.node_id: "a" * 64,
                 second.identity.node_id: "a" * 64,
-                third.identity.node_id: "b" * 64,
+                third.identity.node_id: "a" * 64,
+                fourth.identity.node_id: "b" * 64,
             },
         )
         assert outcome.status == "majority"
-        assert outcome.faulty_nodes == (third.identity.node_id,)
+        assert outcome.faulty_nodes == (fourth.identity.node_id,)
         nodes = {node.node_id: node for node in await ai_env.store.list_nodes()}
         assert (
-            nodes[third.identity.node_id].reputation
-            == before[third.identity.node_id] - 20
+            nodes[fourth.identity.node_id].reputation
+            == before[fourth.identity.node_id] - 20
         )
+        # One confirmed failure is one strike; suspension needs the strike
+        # weight to reach the threshold (C8/V2c).
+        assert nodes[fourth.identity.node_id].suspended is False
         assert any(
             entry["event"] == "node.verification_failed"
             for entry in ai_env.store.audit_log

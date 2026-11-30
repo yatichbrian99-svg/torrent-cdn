@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import time
 from typing import Annotated
 
@@ -826,6 +827,61 @@ async def expire_jobs_loop(interval_seconds: int = 60) -> None:
         except Exception as exc:  # never let the sweep kill the process
             logger.warning("stale AI job sweep failed: %s", exc)
         await asyncio.sleep(interval_seconds)
+
+
+async def dispatch_canaries(coordinator: Coordinator) -> int:
+    """Run every scheduled canary and, when idle, probe one random node.
+
+    Dispatch uses ``Gateway``, the same component that sends customer jobs and
+    verification runs, so the envelope a node receives is byte-for-byte the
+    same shape. Only the coordinator knows the prompt is a known-answer probe.
+    """
+    from .gateway import Gateway
+
+    settings = coordinator.settings
+    batch = settings.canary_dispatch_batch
+    if batch <= 0:
+        return 0
+    runs = await coordinator.store.list_canary_runs(status="scheduled", limit=batch)
+    if not runs:
+        nodes = [
+            node
+            for node in await coordinator.store.list_nodes()
+            if not node.suspended and node.last_heartbeat is not None
+        ]
+        random.shuffle(nodes)
+        for node in nodes:
+            if await coordinator.schedule_canary(node.node_id, reason="random"):
+                break
+        runs = await coordinator.store.list_canary_runs(status="scheduled", limit=batch)
+    gateway = Gateway(coordinator)
+    sent = 0
+    for run in runs:
+        assignment = await coordinator.take_canary_assignment(run.job_id)
+        if assignment is None:
+            continue
+        await gateway.run_canary(
+            {
+                "job_id": run.job_id,
+                "assignment": assignment,
+                "plaintext": assignment["plaintext"],
+            }
+        )
+        sent += 1
+    return sent
+
+
+async def canary_loop() -> None:
+    """Periodic known-answer probes, at ``canary_interval_seconds`` (C8/V2b)."""
+    while True:
+        interval = 600
+        try:
+            coordinator = await get_coordinator()
+            interval = max(30, int(coordinator.settings.canary_interval_seconds))
+            await dispatch_canaries(coordinator)
+        except Exception as exc:  # never let the canary sweep kill the process
+            logger.warning("canary sweep failed: %s", exc)
+        await asyncio.sleep(interval)
 
 
 #: Store outages are transient and retryable: tell clients how long to wait so

@@ -67,7 +67,6 @@ _ai_mount = decide_ai_mount(settings.app_env)
 _ai_enabled = _ai_mount.enabled
 
 
-
 #: How long one migration statement may wait for a lock, and how many times the
 #: batch is retried when it cannot get one. `ALTER TABLE … SET NOT NULL` and a
 #: backfill `UPDATE` take ACCESS EXCLUSIVE on their table; without a timeout a
@@ -91,7 +90,10 @@ def _is_lock_timeout(exc: BaseException) -> bool:
     """A lock wait that timed out (55P03) or a cancelled statement (57014)."""
     return isinstance(
         exc,
-        (asyncpg.exceptions.LockNotAvailableError, asyncpg.exceptions.QueryCanceledError),
+        (
+            asyncpg.exceptions.LockNotAvailableError,
+            asyncpg.exceptions.QueryCanceledError,
+        ),
     )
 
 
@@ -261,7 +263,6 @@ async def run_startup_migrations() -> None:
             last_error,
         )
 
-
     # TCDN-AI: additive, idempotent schema for the coordinator. Kept in its own
     # try block so a failure in the CDN migrations can never leave the AI
     # feature enabled but schema-less — and gated on the flag, because the
@@ -292,7 +293,9 @@ async def run_startup_migrations() -> None:
                 await probe_pull_redis(ai_settings)
             except PullRedisPolicyError as exc:
                 logger.error("TCDN-AI pull store refused: %s", exc)
-                raise RuntimeError(f"TCDN-AI pull store refused to mount: {exc}") from exc
+                raise RuntimeError(
+                    f"TCDN-AI pull store refused to mount: {exc}"
+                ) from exc
 
 
 # Keep shared secrets out of the access log. Installed at import, before the
@@ -375,8 +378,13 @@ async def lifespan(app: FastAPI):
     # hangs the suite). The receipt path still releases the hold when a late
     # receipt arrives.
     ai_expiry_task = None
+    ai_canary_task = None
     if _ai_enabled:
         ai_expiry_task = asyncio.create_task(ai_routes.expire_jobs_loop())
+        # C8/V2b: known-answer canaries, dispatched through the same gateway
+        # path as customer traffic. Schedules nothing until the operator has
+        # registered probe ground truth (scripts/canary_register.py).
+        ai_canary_task = asyncio.create_task(ai_routes.canary_loop())
 
     # Live state monitor: drives OFFLINE→STARTING→LIVE transitions from the
     # actual MediaMTX/stream activity, expires stale peer/segment state, and
@@ -398,6 +406,12 @@ async def lifespan(app: FastAPI):
         ai_expiry_task.cancel()
         try:
             await ai_expiry_task
+        except asyncio.CancelledError:
+            pass
+    if ai_canary_task is not None:
+        ai_canary_task.cancel()
+        try:
+            await ai_canary_task
         except asyncio.CancelledError:
             pass
     await close_db()
@@ -856,9 +870,7 @@ class MaxBodySizeMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
 
-        limit = _body_limit_for(
-            scope.get("path", ""), scope.get("method", "").upper()
-        )
+        limit = _body_limit_for(scope.get("path", ""), scope.get("method", "").upper())
         state = {"received": 0, "started": False, "rejected": False}
 
         async def send_wrapper(message):
@@ -917,7 +929,9 @@ class MaxBodySizeMiddleware:
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["Cache-Control"] = "no-store"
-        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; frame-ancestors 'none'"
+        )
         await response(scope, receive, send)
 
 

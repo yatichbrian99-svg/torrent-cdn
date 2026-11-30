@@ -375,6 +375,56 @@ CREATE TABLE IF NOT EXISTS ai_checkouts (
 );
 CREATE INDEX IF NOT EXISTS ai_checkouts_account_idx
     ON ai_checkouts (account_id, created_at DESC);
+
+-- C8/V2: executions beyond the tertiary tie-breaker. One JSON array so the
+-- comparison reads every run of a sampled job together; entries are
+-- {job_id, node_id, ticket, output_sha256}.
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS extra_runs JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+-- C8/V2b: known-answer canaries. ``hashes`` maps an accepted output SHA-256 to
+-- the independent trusted engine ids that produced it; a probe is confirmed
+-- only when one hash has two distinct sources.
+CREATE TABLE IF NOT EXISTS ai_canary_probes (
+    model_id VARCHAR(128) NOT NULL,
+    probe_id VARCHAR(32) NOT NULL,
+    messages JSONB NOT NULL,
+    max_tokens INTEGER NOT NULL,
+    hashes JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    PRIMARY KEY (model_id, probe_id)
+);
+CREATE TABLE IF NOT EXISTS ai_canary_runs (
+    job_id VARCHAR(64) PRIMARY KEY,
+    node_id VARCHAR(64) NOT NULL,
+    model_id VARCHAR(128) NOT NULL,
+    probe_id VARCHAR(32) NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    parent_job_id VARCHAR(64),
+    status VARCHAR(24) NOT NULL,
+    ticket JSONB,
+    output_sha256 CHAR(64),
+    reason VARCHAR(64),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    completed_at TIMESTAMP WITH TIME ZONE
+);
+CREATE INDEX IF NOT EXISTS idx_ai_canary_runs_node
+    ON ai_canary_runs(node_id, created_at DESC);
+
+-- C8/V2c: one row per confirmed failure (a strike). A strike's weight decays
+-- with age, so the suspension decision reads timestamps instead of a counter;
+-- the daily reputation cap is the sum of ``reputation_delta`` for today.
+CREATE TABLE IF NOT EXISTS ai_verification_penalties (
+    id BIGSERIAL PRIMARY KEY,
+    node_id VARCHAR(64) NOT NULL,
+    kind VARCHAR(24) NOT NULL,
+    model_id VARCHAR(128),
+    job_id VARCHAR(64),
+    reason VARCHAR(64) NOT NULL,
+    reputation_delta INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ai_verification_penalties_node
+    ON ai_verification_penalties(node_id, created_at DESC);
 """
 
 
@@ -523,6 +573,10 @@ class VerificationRecord:
     reason: str | None = None
     #: Pairing fell back to node-id-only exclusion because a node had no owner.
     owner_unknown: bool = False
+    #: Executions after the tertiary tie-breaker (C8/V2a). Each entry is
+    #: ``{job_id, node_id, ticket, output_sha256}``; the owner majority may need
+    #: up to five executions when the first three split 2-1.
+    extra_runs: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -541,6 +595,68 @@ class ModelRecord:
     effective_from: int = 0
     launch_pricing: bool = True
     history: list[tuple[int, int, int]] = field(default_factory=list)
+
+
+@dataclass
+class CanaryProbeRecord:
+    """A known-answer probe and the output hashes trusted engines accepted.
+
+    ``hashes`` maps an output SHA-256 to the ids of the independent trusted
+    engines that produced it. A probe is *confirmed* only when one accepted
+    hash has at least two distinct sources; until then a failure is recorded
+    but never penalised (C8/V2b).
+    """
+
+    model_id: str
+    probe_id: str
+    messages: list[dict[str, str]]
+    max_tokens: int = 16
+    hashes: dict[str, list[str]] = field(default_factory=dict)
+    created_at: int = 0
+
+    @property
+    def sources(self) -> int:
+        return max((len(ids) for ids in self.hashes.values()), default=0)
+
+    @property
+    def confirmed(self) -> bool:
+        return self.sources >= 2
+
+
+@dataclass
+class CanaryRunRecord:
+    """One canary execution on one node (C8/V2b).
+
+    ``attempt`` counts repeated probes after a failure. A first failure only
+    schedules a re-probe with a *different* canary; only a repeated failure on
+    a confirmed probe becomes a strike.
+    """
+
+    job_id: str
+    node_id: str
+    model_id: str
+    probe_id: str
+    attempt: int = 1
+    parent_job_id: str | None = None
+    status: str = "scheduled"
+    ticket: dict[str, Any] | None = None
+    output_sha256: str | None = None
+    reason: str | None = None
+    created_at: int = 0
+    completed_at: int | None = None
+
+
+@dataclass
+class VerificationPenaltyRecord:
+    """A confirmed failure (strike) and the reputation it actually took."""
+
+    node_id: str
+    kind: str
+    reason: str
+    reputation_delta: int = 0
+    model_id: str | None = None
+    job_id: str | None = None
+    created_at: int = 0
 
 
 class Store(Protocol):
@@ -633,6 +749,40 @@ class Store(Protocol):
     async def verification_coverage(self) -> dict[str, Any]: ...
 
     async def update_verification(self, job_id: str, **fields: Any) -> None: ...
+
+    async def save_canary_probe(self, probe: CanaryProbeRecord) -> None: ...
+
+    async def get_canary_probe(
+        self, model_id: str, probe_id: str
+    ) -> CanaryProbeRecord | None: ...
+
+    async def list_canary_probes(self, model_id: str) -> list[CanaryProbeRecord]: ...
+
+    async def add_canary_observation(
+        self, model_id: str, probe_id: str, output_sha256: str, source: str
+    ) -> int: ...
+
+    async def save_canary_run(self, run: CanaryRunRecord) -> None: ...
+
+    async def get_canary_run(self, job_id: str) -> CanaryRunRecord | None: ...
+
+    async def update_canary_run(self, job_id: str, **fields: Any) -> None: ...
+
+    async def list_canary_runs(
+        self,
+        *,
+        status: str | None = None,
+        node_id: str | None = None,
+        limit: int = 100,
+    ) -> list[CanaryRunRecord]: ...
+
+    async def record_verification_penalty(
+        self, penalty: VerificationPenaltyRecord
+    ) -> VerificationPenaltyRecord: ...
+
+    async def list_verification_penalties(
+        self, node_id: str, *, since: int = 0, limit: int = 1000
+    ) -> list[VerificationPenaltyRecord]: ...
 
     async def save_receipt(
         self, job_id: str, kind: str, node_id: str, body: dict
@@ -796,6 +946,10 @@ class Store(Protocol):
         """
         ...
 
+    async def owner_verification_eligible(
+        self, owner_id: str, *, min_age_seconds: int, at: int
+    ) -> tuple[bool, str]: ...
+
     async def save_transfer_receipt(self, record: dict[str, Any]) -> None: ...
 
     async def transfer_receipts(self, since: int) -> list[dict[str, Any]]: ...
@@ -839,7 +993,12 @@ class MemoryStore:
         self.signup_grants: dict[str, dict[str, Any]] = {}
         self.verified_accounts: set[str] = set()
         self.account_emails: dict[str, str] = {}
+        #: C8/V4: owner ids the Sybil tests declare ineligible to vote.
+        self.unverified_owners: set[str] = set()
         self.verifications: dict[str, VerificationRecord] = {}
+        self.canary_probes: dict[tuple[str, str], CanaryProbeRecord] = {}
+        self.canary_runs: dict[str, CanaryRunRecord] = {}
+        self.verification_penalties: list[VerificationPenaltyRecord] = []
         self.transfers: list[dict] = []
         self.payouts: list[dict] = []
         self.controls: dict[str, dict[str, Any]] = {}
@@ -1027,6 +1186,10 @@ class MemoryStore:
                 record.tertiary_job_id,
             ):
                 return record
+            if any(
+                run.get("job_id") == verification_job_id for run in record.extra_runs
+            ):
+                return record
         return None
 
     async def update_verification(self, job_id: str, **fields: Any) -> None:
@@ -1037,6 +1200,82 @@ class MemoryStore:
             if not hasattr(record, name):
                 raise ValidationError(f"unknown verification field {name!r}")
             setattr(record, name, value)
+
+    # ── canaries and verification penalties (C8/V2) ────────────────────
+
+    async def save_canary_probe(self, probe: CanaryProbeRecord) -> None:
+        self.canary_probes.setdefault((probe.model_id, probe.probe_id), probe)
+
+    async def get_canary_probe(
+        self, model_id: str, probe_id: str
+    ) -> CanaryProbeRecord | None:
+        return self.canary_probes.get((model_id, probe_id))
+
+    async def list_canary_probes(self, model_id: str) -> list[CanaryProbeRecord]:
+        return [
+            probe
+            for (probe_model, _probe_id), probe in self.canary_probes.items()
+            if probe_model == model_id
+        ]
+
+    async def add_canary_observation(
+        self, model_id: str, probe_id: str, output_sha256: str, source: str
+    ) -> int:
+        probe = self.canary_probes.get((model_id, probe_id))
+        if probe is None:
+            raise NotFoundError("unknown canary probe")
+        sources = probe.hashes.setdefault(output_sha256, [])
+        if source not in sources:
+            sources.append(source)
+        return len(sources)
+
+    async def save_canary_run(self, run: CanaryRunRecord) -> None:
+        self.canary_runs[run.job_id] = run
+
+    async def get_canary_run(self, job_id: str) -> CanaryRunRecord | None:
+        return self.canary_runs.get(job_id)
+
+    async def update_canary_run(self, job_id: str, **fields: Any) -> None:
+        run = self.canary_runs.get(job_id)
+        if run is None:
+            raise NotFoundError("unknown canary run")
+        for name, value in fields.items():
+            if not hasattr(run, name):
+                raise ValidationError(f"unknown canary run field {name!r}")
+            setattr(run, name, value)
+
+    async def list_canary_runs(
+        self,
+        *,
+        status: str | None = None,
+        node_id: str | None = None,
+        limit: int = 100,
+    ) -> list[CanaryRunRecord]:
+        runs = [
+            run
+            for run in self.canary_runs.values()
+            if (status is None or run.status == status)
+            and (node_id is None or run.node_id == node_id)
+        ]
+        runs.sort(key=lambda run: run.created_at, reverse=True)
+        return runs[:limit]
+
+    async def record_verification_penalty(
+        self, penalty: VerificationPenaltyRecord
+    ) -> VerificationPenaltyRecord:
+        self.verification_penalties.append(penalty)
+        return penalty
+
+    async def list_verification_penalties(
+        self, node_id: str, *, since: int = 0, limit: int = 1000
+    ) -> list[VerificationPenaltyRecord]:
+        rows = [
+            row
+            for row in self.verification_penalties
+            if row.node_id == node_id and row.created_at >= since
+        ]
+        rows.sort(key=lambda row: row.created_at, reverse=True)
+        return rows[:limit]
 
     async def verification_coverage(self) -> dict[str, Any]:
         return _coverage_from_records(list(self.verifications.values()))
@@ -1372,6 +1611,19 @@ class MemoryStore:
             self.account_emails.get(account_id, ""),
         )
 
+    async def owner_verification_eligible(
+        self, owner_id: str, *, min_age_seconds: int, at: int
+    ) -> tuple[bool, str]:
+        """C8/V4 gate for tests: eligible unless the test marks it ineligible.
+
+        A memory store has no signup flow, so the default is the useful one for
+        the thousands of tests that build owners directly. Sybil tests add the
+        id to ``unverified_owners`` (or use a real Postgres store).
+        """
+        if owner_id in self.unverified_owners:
+            return (False, "email_not_verified")
+        return (True, "memory_store")
+
     async def save_transfer_receipt(self, record: dict[str, Any]) -> None:
         self.transfers.append(record)
 
@@ -1523,6 +1775,11 @@ def _row_to_verification(row: Any) -> VerificationRecord:
         tertiary_output_sha256=row["tertiary_output_sha256"],
         reason=row["reason"],
         owner_unknown=bool(row["owner_unknown"]),
+        extra_runs=(
+            json.loads(row["extra_runs"])
+            if isinstance(row["extra_runs"], str)
+            else list(row["extra_runs"] or [])
+        ),
         created_at=(
             int(row["created_at"].timestamp()) if row["created_at"] is not None else 0
         ),
@@ -1530,6 +1787,59 @@ def _row_to_verification(row: Any) -> VerificationRecord:
             int(row["completed_at"].timestamp())
             if row["completed_at"] is not None
             else None
+        ),
+    )
+
+
+def _row_to_canary_probe(row: Any) -> CanaryProbeRecord:
+    messages = row["messages"]
+    hashes = row["hashes"]
+    return CanaryProbeRecord(
+        model_id=row["model_id"],
+        probe_id=row["probe_id"],
+        messages=json.loads(messages) if isinstance(messages, str) else list(messages),
+        max_tokens=int(row["max_tokens"]),
+        hashes=json.loads(hashes) if isinstance(hashes, str) else dict(hashes or {}),
+        created_at=(
+            int(row["created_at"].timestamp()) if row["created_at"] is not None else 0
+        ),
+    )
+
+
+def _row_to_canary_run(row: Any) -> CanaryRunRecord:
+    ticket = row["ticket"]
+    return CanaryRunRecord(
+        job_id=row["job_id"],
+        node_id=row["node_id"],
+        model_id=row["model_id"],
+        probe_id=row["probe_id"],
+        attempt=int(row["attempt"]),
+        parent_job_id=row["parent_job_id"],
+        status=row["status"],
+        ticket=json.loads(ticket) if isinstance(ticket, str) else ticket,
+        output_sha256=row["output_sha256"],
+        reason=row["reason"],
+        created_at=(
+            int(row["created_at"].timestamp()) if row["created_at"] is not None else 0
+        ),
+        completed_at=(
+            int(row["completed_at"].timestamp())
+            if row["completed_at"] is not None
+            else None
+        ),
+    )
+
+
+def _row_to_verification_penalty(row: Any) -> VerificationPenaltyRecord:
+    return VerificationPenaltyRecord(
+        node_id=row["node_id"],
+        kind=row["kind"],
+        reason=row["reason"],
+        reputation_delta=int(row["reputation_delta"]),
+        model_id=row["model_id"],
+        job_id=row["job_id"],
+        created_at=(
+            int(row["created_at"].timestamp()) if row["created_at"] is not None else 0
         ),
     )
 
@@ -2039,10 +2349,10 @@ class PostgresStore:
                     verification_node_id, status, outcome, faulty_node_id,
                     ticket, shadow_output_sha256, created_at,
                     tertiary_job_id, tertiary_node_id, tertiary_ticket,
-                    tertiary_output_sha256, reason, owner_unknown
+                    tertiary_output_sha256, reason, owner_unknown, extra_runs
                 ) VALUES (
                     $1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,to_timestamp($11),
-                    $12,$13,$14::jsonb,$15,$16,$17
+                    $12,$13,$14::jsonb,$15,$16,$17,$18::jsonb
                 )
                 """,
                 record.job_id,
@@ -2066,6 +2376,7 @@ class PostgresStore:
                 record.tertiary_output_sha256,
                 record.reason,
                 record.owner_unknown,
+                json.dumps(record.extra_runs),
             )
 
     async def get_verification(self, job_id: str) -> VerificationRecord | None:
@@ -2081,7 +2392,11 @@ class PostgresStore:
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """SELECT * FROM ai_verifications
-                   WHERE verification_job_id = $1 OR tertiary_job_id = $1""",
+                   WHERE verification_job_id = $1 OR tertiary_job_id = $1
+                      OR EXISTS (
+                          SELECT 1 FROM jsonb_array_elements(extra_runs) run
+                          WHERE run->>'job_id' = $1
+                      )""",
                 verification_job_id,
             )
         return _row_to_verification(row) if row else None
@@ -2114,6 +2429,7 @@ class PostgresStore:
             "tertiary_output_sha256",
             "reason",
             "owner_unknown",
+            "extra_runs",
         }
         unknown = set(fields) - allowed
         if unknown:
@@ -2140,7 +2456,8 @@ class PostgresStore:
                     tertiary_ticket = COALESCE($9::jsonb, tertiary_ticket),
                     tertiary_output_sha256 = COALESCE($10, tertiary_output_sha256),
                     reason = COALESCE($11, reason),
-                    owner_unknown = COALESCE($12, owner_unknown)
+                    owner_unknown = COALESCE($12, owner_unknown),
+                    extra_runs = COALESCE($13::jsonb, extra_runs)
                 WHERE job_id = $1
                 """,
                 job_id,
@@ -2159,7 +2476,220 @@ class PostgresStore:
                 fields.get("tertiary_output_sha256"),
                 fields.get("reason"),
                 fields.get("owner_unknown"),
+                (
+                    json.dumps(fields["extra_runs"])
+                    if fields.get("extra_runs") is not None
+                    else None
+                ),
             )
+
+    # ── canaries and verification penalties (C8/V2) ────────────────────
+
+    async def save_canary_probe(self, probe: CanaryProbeRecord) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO ai_canary_probes
+                    (model_id, probe_id, messages, max_tokens, hashes, created_at)
+                VALUES ($1, $2, $3::jsonb, $4, $5::jsonb, to_timestamp($6))
+                ON CONFLICT (model_id, probe_id) DO NOTHING
+                """,
+                probe.model_id,
+                probe.probe_id,
+                json.dumps(probe.messages),
+                probe.max_tokens,
+                json.dumps(probe.hashes),
+                probe.created_at,
+            )
+
+    async def get_canary_probe(
+        self, model_id: str, probe_id: str
+    ) -> CanaryProbeRecord | None:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT * FROM ai_canary_probes
+                   WHERE model_id = $1 AND probe_id = $2""",
+                model_id,
+                probe_id,
+            )
+        return _row_to_canary_probe(row) if row else None
+
+    async def list_canary_probes(self, model_id: str) -> list[CanaryProbeRecord]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM ai_canary_probes WHERE model_id = $1 ORDER BY probe_id",
+                model_id,
+            )
+        return [_row_to_canary_probe(row) for row in rows]
+
+    async def add_canary_observation(
+        self, model_id: str, probe_id: str, output_sha256: str, source: str
+    ) -> int:
+        """Add one trusted source for a hash and return its source count.
+
+        The JSON is rewritten inside one statement so two registrations cannot
+        lose each other's source.
+        """
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE ai_canary_probes SET hashes = jsonb_set(
+                    hashes,
+                    ARRAY[$3],
+                    (
+                        SELECT to_jsonb(array_agg(DISTINCT value))
+                        FROM jsonb_array_elements_text(
+                            COALESCE(hashes->$3, '[]'::jsonb)
+                            || to_jsonb(ARRAY[$4]::text[])
+                        ) AS value
+                    )
+                )
+                WHERE model_id = $1 AND probe_id = $2
+                RETURNING hashes->$3 AS sources
+                """,
+                model_id,
+                probe_id,
+                output_sha256,
+                source,
+            )
+        if row is None:
+            raise NotFoundError("unknown canary probe")
+        sources = row["sources"]
+        if isinstance(sources, str):
+            sources = json.loads(sources)
+        return len(sources or [])
+
+    async def save_canary_run(self, run: CanaryRunRecord) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO ai_canary_runs (
+                    job_id, node_id, model_id, probe_id, attempt, parent_job_id,
+                    status, ticket, output_sha256, reason, created_at, completed_at
+                ) VALUES (
+                    $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,to_timestamp($11),
+                    to_timestamp($12)
+                )
+                """,
+                run.job_id,
+                run.node_id,
+                run.model_id,
+                run.probe_id,
+                run.attempt,
+                run.parent_job_id,
+                run.status,
+                json.dumps(run.ticket) if run.ticket is not None else None,
+                run.output_sha256,
+                run.reason,
+                run.created_at,
+                run.completed_at,
+            )
+
+    async def get_canary_run(self, job_id: str) -> CanaryRunRecord | None:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM ai_canary_runs WHERE job_id = $1", job_id
+            )
+        return _row_to_canary_run(row) if row else None
+
+    async def update_canary_run(self, job_id: str, **fields: Any) -> None:
+        allowed = {
+            "status",
+            "ticket",
+            "output_sha256",
+            "reason",
+            "completed_at",
+            "probe_id",
+            "attempt",
+            "parent_job_id",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValidationError(f"unknown canary run field(s) {sorted(unknown)}")
+        if not fields:
+            return
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE ai_canary_runs SET
+                    status = COALESCE($2, status),
+                    ticket = COALESCE($3::jsonb, ticket),
+                    output_sha256 = COALESCE($4, output_sha256),
+                    reason = COALESCE($5, reason),
+                    completed_at = COALESCE(to_timestamp($6), completed_at),
+                    probe_id = COALESCE($7, probe_id),
+                    attempt = COALESCE($8, attempt),
+                    parent_job_id = COALESCE($9, parent_job_id)
+                WHERE job_id = $1
+                """,
+                job_id,
+                fields.get("status"),
+                (
+                    json.dumps(fields["ticket"])
+                    if fields.get("ticket") is not None
+                    else None
+                ),
+                fields.get("output_sha256"),
+                fields.get("reason"),
+                fields.get("completed_at"),
+                fields.get("probe_id"),
+                fields.get("attempt"),
+                fields.get("parent_job_id"),
+            )
+
+    async def list_canary_runs(
+        self,
+        *,
+        status: str | None = None,
+        node_id: str | None = None,
+        limit: int = 100,
+    ) -> list[CanaryRunRecord]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM ai_canary_runs
+                   WHERE ($1::text IS NULL OR status = $1)
+                     AND ($2::text IS NULL OR node_id = $2)
+                   ORDER BY created_at DESC LIMIT $3""",
+                status,
+                node_id,
+                limit,
+            )
+        return [_row_to_canary_run(row) for row in rows]
+
+    async def record_verification_penalty(
+        self, penalty: VerificationPenaltyRecord
+    ) -> VerificationPenaltyRecord:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO ai_verification_penalties (
+                    node_id, kind, model_id, job_id, reason,
+                    reputation_delta, created_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,to_timestamp($7))
+                """,
+                penalty.node_id,
+                penalty.kind,
+                penalty.model_id,
+                penalty.job_id,
+                penalty.reason,
+                penalty.reputation_delta,
+                penalty.created_at,
+            )
+        return penalty
+
+    async def list_verification_penalties(
+        self, node_id: str, *, since: int = 0, limit: int = 1000
+    ) -> list[VerificationPenaltyRecord]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM ai_verification_penalties
+                   WHERE node_id = $1 AND created_at >= to_timestamp($2)
+                   ORDER BY created_at DESC LIMIT $3""",
+                node_id,
+                since,
+                limit,
+            )
+        return [_row_to_verification_penalty(row) for row in rows]
 
     async def expire_stale_jobs(self, ttl_seconds: int) -> list[str]:
         """Expire jobs whose worker never reported, and free their holds.
@@ -2798,6 +3328,37 @@ class PostgresStore:
         if row is None:
             return (False, "")
         return (bool(row["verified"]), str(row["email"] or ""))
+
+    async def owner_verification_eligible(
+        self, owner_id: str, *, min_age_seconds: int, at: int
+    ) -> tuple[bool, str]:
+        """C8/V4: may this owner's nodes vote in a verification verdict?
+
+        Requires a verified email and an account at least ``min_age_seconds``
+        old. The age is read from ``ai_accounts.created_at``, which exists even
+        for accounts that never bought anything (it is written when the AI key
+        is first minted), so a fresh inbox farm has no way to backdate it.
+        """
+        try:
+            account = _uuid(owner_id)
+        except Exception:
+            return (False, "unknown_account")
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT u.verified, a.created_at
+                   FROM ai_accounts a LEFT JOIN users u ON u.id = a.account_id
+                   WHERE a.account_id = $1""",
+                account,
+            )
+        if row is None:
+            return (False, "unknown_account")
+        if not bool(row["verified"]):
+            return (False, "email_not_verified")
+        created = row["created_at"]
+        age = int(at) - int(created.timestamp()) if created is not None else 0
+        if age < min_age_seconds:
+            return (False, "account_too_new")
+        return (True, "verified")
 
     async def save_transfer_receipt(self, record: dict[str, Any]) -> None:
         async with self.pool.acquire() as conn:

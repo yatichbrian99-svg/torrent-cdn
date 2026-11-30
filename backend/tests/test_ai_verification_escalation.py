@@ -89,6 +89,16 @@ def _transport(agents: dict[str, object], sent: list[dict], receipts: list[dict]
     return transport
 
 
+async def _four_nodes(ai_env, ai_worker_factory) -> dict[str, object]:
+    """Four operators: enough for a three-owner majority after a 2-1 split."""
+    agents = await _three_nodes(ai_env, ai_worker_factory)
+    fourth = await ai_worker_factory()
+    ai_env.store.nodes[fourth.identity.node_id].endpoint = "http://worker-d"
+    _own(ai_env, fourth.identity.node_id, "owner-d")
+    agents[fourth.identity.node_id] = fourth
+    return agents
+
+
 def _sample_everything(ai_env) -> None:
     ai_env.coordinator.verification = VerificationSampler(
         100, secret=b"verification-escalation-key"
@@ -133,13 +143,14 @@ class TestEscalation:
         self, ai_env, ai_worker_factory
     ):
         _sample_everything(ai_env)
-        agents = await _three_nodes(ai_env, ai_worker_factory)
-        primary, second, third = list(agents)
+        agents = await _four_nodes(ai_env, ai_worker_factory)
+        primary, second, third, fourth = list(agents)
         _rank(ai_env, primary, [second, third])
-        # Rank the two alternates apart so it is the *second* node that verifies
-        # first and the *third* that breaks the tie.
+        # Rank the alternates apart so the second node verifies first, the third
+        # ties the pair, and the fourth supplies the third agreeing owner.
         ai_env.store.nodes[third].reputation = 55
-        # The verifier is the liar, so the primary and the tie-breaker agree.
+        ai_env.store.nodes[fourth].reputation = 54
+        # The verifier is the liar, so the others agree with the primary.
         agents[second].backend = _Divergent(["red", "green", "blue"])
 
         stream, sent = await _run(ai_env, agents)
@@ -149,19 +160,23 @@ class TestEscalation:
         assert record.primary_node_id == primary
         assert record.verification_node_id == second
         assert record.tertiary_node_id == third
+        assert len(record.extra_runs) == 1
+        assert record.extra_runs[0]["node_id"] == fourth
         assert record.outcome == "majority"
         assert record.faulty_node_id == second
-        assert len({payload["job_id"] for payload in sent}) == 3
+        assert len({payload["job_id"] for payload in sent}) == 4
         assert sent[0]["job_id"] == stream.job_id
 
-        assert (await _reputations(ai_env, [primary, second, third])) == {
+        assert (await _reputations(ai_env, [primary, second, third, fourth])) == {
             primary: 90,
             second: 40,
             third: 55,
+            fourth: 54,
         }
         events = [entry["event"] for entry in ai_env.store.audit_log]
         assert "job.verification_third_scheduled" in events
         assert "job.verification_third_dispatched" in events
+        assert "job.verification_extra_scheduled" in events
         assert "node.verification_failed" in events
 
     @pytest.mark.asyncio
@@ -169,8 +184,8 @@ class TestEscalation:
         self, ai_env, ai_worker_factory
     ):
         _sample_everything(ai_env)
-        agents = await _three_nodes(ai_env, ai_worker_factory)
-        primary, second, third = list(agents)
+        agents = await _four_nodes(ai_env, ai_worker_factory)
+        primary, second, third, fourth = list(agents)
         _rank(ai_env, primary, [second, third])
         agents[primary].backend = _Divergent(["not", "the", "answer"])
 
@@ -180,10 +195,11 @@ class TestEscalation:
         assert record is not None
         assert record.outcome == "majority"
         assert record.faulty_node_id == primary
-        assert (await _reputations(ai_env, [primary, second, third])) == {
+        assert (await _reputations(ai_env, [primary, second, third, fourth])) == {
             primary: 70,
             second: 60,
             third: 60,
+            fourth: 50,
         }
 
     @pytest.mark.asyncio
@@ -191,24 +207,28 @@ class TestEscalation:
         self, ai_env, ai_worker_factory
     ):
         _sample_everything(ai_env)
-        agents = await _three_nodes(ai_env, ai_worker_factory)
-        primary, second, third = list(agents)
+        agents = await _four_nodes(ai_env, ai_worker_factory)
+        primary, second, third, fourth = list(agents)
         _rank(ai_env, primary, [second, third])
         agents[primary].backend = _Divergent(["one"])
         agents[second].backend = _Divergent(["two"])
         agents[third].backend = _Divergent(["three"])
+        agents[fourth].backend = _Divergent(["four"])
 
         stream, _sent = await _run(ai_env, agents)
 
         record = await ai_env.store.get_verification(stream.job_id)
         assert record is not None
         assert record.outcome == "inconclusive"
-        assert record.reason == "three_way_disagreement"
+        # Nothing reached three agreeing owners; the fifth execution had no
+        # eligible node left, so the record ends with a named reason.
+        assert record.reason == "owner_majority_not_reached"
         assert record.faulty_node_id is None
-        assert (await _reputations(ai_env, [primary, second, third])) == {
+        assert (await _reputations(ai_env, [primary, second, third, fourth])) == {
             primary: 90,
             second: 60,
             third: 60,
+            fourth: 50,
         }
 
     @pytest.mark.asyncio
@@ -335,10 +355,11 @@ class TestSamplingGate:
         self, ai_env, ai_worker_factory
     ):
         _sample_everything(ai_env)
-        agents = await _three_nodes(ai_env, ai_worker_factory)
-        primary, second, third = list(agents)
+        agents = await _four_nodes(ai_env, ai_worker_factory)
+        primary, second, third, fourth = list(agents)
         _rank(ai_env, primary, [second, third])
         ai_env.store.nodes[third].reputation = 55
+        ai_env.store.nodes[fourth].reputation = 54
         agents[second].backend = _Divergent(["red", "green", "blue"])
 
         stream, _sent = await _run(ai_env, agents)
@@ -355,9 +376,11 @@ class TestSamplingGate:
         # A verification run is an execution, not a job: no row, no hold, and
         # no ledger entry of its own.
         assert record.tertiary_job_id is not None
+        assert len(record.extra_runs) == 1
         for verification_job_id in (
             record.verification_job_id,
             record.tertiary_job_id,
+            record.extra_runs[0]["job_id"],
         ):
             assert await ai_env.store.get_job(verification_job_id) is None
             assert not [
@@ -370,7 +393,7 @@ class TestSamplingGate:
             for entry in ai_env.store.ledger.entries
             if entry.kind == "verification_compute"
         ]
-        assert len(paid) == 2  # the second and the third run, platform-funded
+        assert len(paid) == 3  # the second, third and fourth runs, platform-funded
         customer_entry_keys = {
             entry.idempotency_key
             for entry in paid

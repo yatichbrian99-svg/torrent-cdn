@@ -335,6 +335,42 @@ class AISettings(BaseSettings):
     #: Checklist 6.1 specifies 3 %. The sample is keyed (below), so the rate is
     #: the only knob a deployment needs to tune against its verification budget.
     verification_sample_pct: int = Field(default=3, ge=0, le=100)
+    # ── Verdict rule (C8/V2) ────────────────────────────────────────────────
+    # A majority may penalise only when at least this many DISTINCT owners agree
+    # on the same output hash and the disagreeing owners are strictly fewer.
+    # Two independent cheaters forging the same text therefore cannot outvote
+    # one honest execution (the C7/C1 framing shape). Anything weaker is
+    # inconclusive and penalises nobody.
+    verification_majority_owners: int = Field(default=3, ge=2, le=5)
+    #: Executions a sampled job may be escalated to while looking for that
+    #: owner majority (primary + verifier + up to three more). Every extra run
+    #: is platform-paid and counts against ``verification_daily_cap``.
+    verification_max_executions: int = Field(default=5, ge=2, le=5)
+    # ── Operator gate (C8/V4) ──────────────────────────────────────────────
+    # An owner counts as a distinct vote only when the account has a verified
+    # email and is at least this old. A fresh inbox farm therefore cannot own
+    # all three votes of a majority; its nodes are simply not part of the
+    # verdict (canaries still apply). Development stores treat every account as
+    # eligible unless a test says otherwise.
+    verification_owner_gate_enabled: bool = True
+    verification_owner_min_age_seconds: int = Field(
+        default=86_400, ge=0, le=30 * 86_400
+    )
+    # ── Penalties: strikes, decay, caps (C8/V2c) ───────────────────────────
+    # A confirmed failure is one strike. A strike never suspends on its own:
+    # suspension needs the decayed strike weight to reach the threshold. A
+    # strike's weight halves every ``verification_strike_decay_seconds`` and a
+    # row older than ``verification_clean_history_seconds`` is forgotten, so a
+    # node with a long clean history starts from zero.
+    verification_strike_suspend_threshold: float = Field(default=3.0, ge=2, le=100)
+    verification_strike_decay_seconds: int = Field(default=86_400, ge=60, le=7 * 86_400)
+    verification_clean_history_seconds: int = Field(
+        default=7 * 86_400, ge=3600, le=90 * 86_400
+    )
+    #: Reputation a confirmed failure takes, and the most any node can lose to
+    #: verification penalties in one UTC day (a burst cannot zero a node).
+    verification_reputation_penalty: int = Field(default=20, ge=0, le=100)
+    verification_reputation_daily_cap: int = Field(default=40, ge=0, le=100)
     #: Secrets used to key the sample MAC. Left unset, the sampler falls back to
     #: the API-key pepper (already mandatory in production), so an operator does
     #: not have to add a secret to get an unpredictable sample. Set this to
@@ -354,6 +390,18 @@ class AISettings(BaseSettings):
     #: How long a worker keeps encrypted per-token records for challenge
     #: opening. Part 3 §3 default is 24 hours.
     transcript_retention_seconds: int = Field(default=86_400, ge=60, le=7 * 86_400)
+    # ── Known-answer canaries (C8/V2b) ─────────────────────────────────────
+    # A canary probe is a temperature-0 prompt whose accepted output hash was
+    # recorded by at least two independent trusted engines. A node that returns
+    # a different hash is re-probed with a different canary; only the repeated
+    # failure counts, and only for a probe with two independent sources. No
+    # majority is involved, so a canary cannot frame an honest node.
+    canary_interval_seconds: int = Field(default=600, ge=30, le=86_400)
+    canary_reprobe_attempts: int = Field(default=2, ge=2, le=3)
+    canary_max_tokens: int = Field(default=16, ge=1, le=256)
+    #: Extra runs in flight per canary dispatch; 0 disables the background loop
+    #: (the registration canary and the admin route still work).
+    canary_dispatch_batch: int = Field(default=4, ge=0, le=32)
 
     # ── Security posture ───────────────────────────────────────────────────
     require_tls: bool = True

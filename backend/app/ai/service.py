@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import secrets
 import time
 import uuid
@@ -94,7 +95,15 @@ from .signup_policy import (
     is_disposable_domain,
 )
 from .signup_policy import device_hash as device_bucket
-from .store import JobRecord, NodeRecord, Store, VerificationRecord
+from .store import (
+    CanaryProbeRecord,
+    CanaryRunRecord,
+    JobRecord,
+    NodeRecord,
+    Store,
+    VerificationPenaltyRecord,
+    VerificationRecord,
+)
 from .tokenizer_count import TokenCounter
 from .tokenizer_profiles import ProfileRegistry
 from .verification import VerificationOutcome, VerificationSampler, resolve_executions
@@ -1152,14 +1161,26 @@ class Coordinator:
         record = await self.store.get_verification_by_shadow(shadow_job_id)
         if record is None:
             raise NotFoundError("unknown verification job")
+        extra_index: int | None = None
         if shadow_job_id == record.verification_job_id:
             node_id = record.verification_node_id
             hash_field = "shadow_output_sha256"
         elif shadow_job_id == record.tertiary_job_id:
             node_id = record.tertiary_node_id or ""
             hash_field = "tertiary_output_sha256"
-        else:  # pragma: no cover - the lookup matched one of the two
-            raise NotFoundError("unknown verification job")
+        else:
+            extra_index = next(
+                (
+                    index
+                    for index, run in enumerate(record.extra_runs)
+                    if run.get("job_id") == shadow_job_id
+                ),
+                None,
+            )
+            if extra_index is None:  # pragma: no cover - the lookup matched a run
+                raise NotFoundError("unknown verification job")
+            node_id = str(record.extra_runs[extra_index].get("node_id", ""))
+            hash_field = ""
         node = await self.store.get_node(node_id)
         if node is None:
             raise NotFoundError("the verification node is no longer registered")
@@ -1170,7 +1191,11 @@ class Coordinator:
             raise ReceiptError(
                 "verification receipt is missing output_sha256", code="bad_receipt"
             )
-        stored_hash = getattr(record, hash_field)
+        if hash_field:
+            stored_hash = getattr(record, hash_field)
+        else:
+            assert extra_index is not None
+            stored_hash = record.extra_runs[extra_index].get("output_sha256")
         if stored_hash is not None and not crypto.constant_time_eq(
             stored_hash, shadow_hash
         ):
@@ -1180,7 +1205,15 @@ class Coordinator:
             )
         input_tokens = self._receipt_token(envelope.payload, "input_tokens")
         output_tokens = self._receipt_token(envelope.payload, "output_tokens")
-        await self.store.update_verification(record.job_id, **{hash_field: shadow_hash})
+        if hash_field:
+            await self.store.update_verification(
+                record.job_id, **{hash_field: shadow_hash}
+            )
+        else:
+            assert extra_index is not None
+            runs = [dict(run) for run in record.extra_runs]
+            runs[extra_index] = {**runs[extra_index], "output_sha256": shadow_hash}
+            await self.store.update_verification(record.job_id, extra_runs=runs)
         paid = await self._pay_verification_node(
             record,
             node,
@@ -1308,16 +1341,23 @@ class Coordinator:
         # A disagreement between the primary and the verifier is not a verdict:
         # exact-hash comparison cannot tell which of the two is wrong, and
         # penalising both would punish an honest node half the time. Escalate to
-        # a third execution on a node distinct by node id AND owner, then let the
-        # existing majority rule decide. Only when no third node can run does the
-        # record end inconclusive, with the reason written down.
+        # another execution on a node distinct by node id AND owner. C8/V2a:
+        # a majority now needs three agreeing owners, so escalation may continue
+        # past the third run up to ``verification_max_executions`` (default 5).
         mismatched = not crypto.constant_time_eq(
             primary_hash, record.shadow_output_sha256
         )
         if mismatched and record.tertiary_output_sha256 is None:
+            if record.tertiary_job_id and record.status in (
+                "third_scheduled",
+                "third_dispatched",
+            ):
+                # A tie-breaker is already out; a second receipt must not
+                # schedule another one.
+                return {"status": "awaiting_tertiary"}
             if await self._schedule_third(record):
                 # The gateway task that still holds this request's plaintext
-                # picks the stored ticket up with ``take_tertiary_assignment``;
+                # picks the stored ticket up with ``take_next_assignment``;
                 # whichever side settled the pair does not matter.
                 return {"status": "awaiting_tertiary"}
             current = await self.store.get_verification(record.job_id)
@@ -1334,26 +1374,62 @@ class Coordinator:
         }
         if record.tertiary_output_sha256 is not None and record.tertiary_node_id:
             outputs[record.tertiary_node_id] = record.tertiary_output_sha256
-        outcome = await self.record_verification(record.job_id, outputs)
+        for run in record.extra_runs:
+            run_job_id = run.get("job_id")
+            run_node_id = run.get("node_id")
+            run_digest = run.get("output_sha256")
+            if run_job_id and run_node_id and run_digest:
+                outputs[run_node_id] = run_digest
+        if any(not run.get("output_sha256") for run in record.extra_runs):
+            # An extra execution is still in flight; its receipt is what this
+            # comparison is waiting for.
+            return {"status": "awaiting_extra", "executions": len(outputs)}
+
+        owners, trusted = await self._output_owners(outputs)
+        verdict = resolve_executions(
+            job_id=record.job_id,
+            outputs=outputs,
+            owners=owners,
+            majority_owners=self.settings.verification_majority_owners,
+            eligible_owners=trusted,
+        )
+        if (
+            verdict.status == "inconclusive"
+            and len(outputs) < self.settings.verification_max_executions
+        ):
+            if await self._schedule_extra_execution(record, excluded=outputs):
+                return {
+                    "status": "awaiting_extra",
+                    "executions": len(outputs),
+                    "detail": verdict.detail,
+                }
+            record = await self.store.get_verification(record.job_id) or record
+
+        outcome = await self.record_verification(
+            record.job_id, outputs, model_id=self._verification_model(record)
+        )
+        reason = None
+        if outcome.status == "inconclusive":
+            reason = "owner_majority_not_reached"
         await self.store.update_verification(
             record.job_id,
             status="completed",
             outcome=outcome.status,
             faulty_node_id=(outcome.faulty_nodes[0] if outcome.faulty_nodes else None),
             completed_at=int(self.clock()),
-            reason=(
-                None if outcome.status != "inconclusive" else "three_way_disagreement"
-            ),
+            reason=reason,
         )
         await self.store.audit(
             "job.verification_completed",
             subject=record.job_id,
             detail={
                 "outcome": outcome.status,
+                "detail": outcome.detail,
                 "faulty_nodes": list(outcome.faulty_nodes),
                 "primary_node_id": record.primary_node_id,
                 "verification_node_id": record.verification_node_id,
                 "tertiary_node_id": record.tertiary_node_id,
+                "extra_executions": len(record.extra_runs),
                 "executions": len(outputs),
             },
         )
@@ -1361,33 +1437,124 @@ class Coordinator:
             "status": "completed",
             "outcome": outcome.status,
             "faulty_nodes": list(outcome.faulty_nodes),
+            "detail": outcome.detail,
         }
 
-    async def take_tertiary_assignment(self, job_id: str) -> dict[str, Any] | None:
-        """Hand out a scheduled tie-breaker once, to the only party that can run it.
+    async def _output_owners(
+        self, outputs: dict[str, str]
+    ) -> tuple[dict[str, str], set[str]]:
+        """Map nodes to owners and decide which owners may vote (C8/V4).
 
-        Returns None when there is nothing pending. The status moves to
-        ``third_dispatched`` under the same call, so two callers cannot both
-        dispatch it.
+        An owner that cannot vote is still mapped (so its nodes are never
+        attributed to someone else), but every one of its votes is dropped by
+        the resolver -- including a disagreement, so it cannot be penalised by
+        a majority either. The gate is enforced here, once per owner.
+        """
+        owners: dict[str, str] = {}
+        trusted: set[str] = set()
+        cache: dict[str, bool] = {}
+        for node_id in outputs:
+            node = await self.store.get_node(node_id)
+            owner = (
+                str(node.owner_id) if node is not None and node.owner_id else node_id
+            )
+            owners[node_id] = owner
+            if owner not in cache:
+                cache[owner] = await self._owner_may_vote(owner)
+            if cache[owner]:
+                trusted.add(owner)
+        return owners, trusted
+
+    async def _owner_may_vote(self, owner_id: str) -> bool:
+        if not self.settings.verification_owner_gate_enabled:
+            return True
+        try:
+            allowed, reason = await self.store.owner_verification_eligible(
+                owner_id,
+                min_age_seconds=self.settings.verification_owner_min_age_seconds,
+                at=int(self.clock()),
+            )
+        except Exception:
+            # An unreadable account is not a vote. Failing closed here can only
+            # make a verdict inconclusive, never penalise an honest node.
+            return False
+        if not allowed:
+            await self.store.audit(
+                "verification.owner_ineligible",
+                subject=owner_id,
+                detail={"reason": reason},
+            )
+        return allowed
+
+    def _verification_model(self, record: VerificationRecord) -> str | None:
+        ticket = record.ticket or {}
+        payload = ticket.get("payload", {}) if isinstance(ticket, dict) else {}
+        model = payload.get("model")
+        return str(model) if model else None
+
+    async def take_next_assignment(self, job_id: str) -> dict[str, Any] | None:
+        """Hand out the next scheduled execution once, push or pull.
+
+        Covers the third tie-breaker and every extra execution C8/V2a adds. The
+        status moves under the same call, so two callers cannot both dispatch
+        the same run.
         """
         record = await self.store.get_verification(job_id)
-        if (
-            record is None
-            or record.status != "third_scheduled"
-            or not record.tertiary_ticket
-            or not record.tertiary_job_id
-        ):
+        if record is None:
+            return None
+        if record.status == "third_scheduled":
+            return await self._take_third(record)
+        if record.status != "extra_scheduled":
+            return None
+        for index, run in enumerate(record.extra_runs):
+            if run.get("dispatched"):
+                continue
+            node = await self.store.get_node(run.get("node_id", ""))
+            if node is None or not run.get("ticket") or not run.get("job_id"):
+                await self.store.update_verification(
+                    job_id, status="dispatch_failed", reason="extra_node_gone"
+                )
+                return None
+            extra_runs = [dict(item) for item in record.extra_runs]
+            extra_runs[index] = {**extra_runs[index], "dispatched": True}
+            await self.store.update_verification(
+                job_id, status="extra_dispatched", extra_runs=extra_runs
+            )
+            await self.store.audit(
+                "job.verification_extra_dispatched",
+                subject=job_id,
+                detail={
+                    "verification_job_id": run["job_id"],
+                    "node_id": node.node_id,
+                    "transport": node.transport,
+                    "execution": index + 4,
+                },
+            )
+            return self._assignment(
+                record,
+                node=node,
+                verification_job_id=run["job_id"],
+                ticket=run["ticket"],
+            )
+        return None
+
+    async def take_tertiary_assignment(self, job_id: str) -> dict[str, Any] | None:
+        """Backwards-compatible name for :meth:`take_next_assignment`."""
+        return await self.take_next_assignment(job_id)
+
+    async def _take_third(self, record: VerificationRecord) -> dict[str, Any] | None:
+        if not record.tertiary_ticket or not record.tertiary_job_id:
             return None
         node = await self.store.get_node(record.tertiary_node_id or "")
         if node is None:
             await self.store.update_verification(
-                job_id, status="dispatch_failed", reason="tertiary_node_gone"
+                record.job_id, status="dispatch_failed", reason="tertiary_node_gone"
             )
             return None
-        await self.store.update_verification(job_id, status="third_dispatched")
+        await self.store.update_verification(record.job_id, status="third_dispatched")
         await self.store.audit(
             "job.verification_third_dispatched",
-            subject=job_id,
+            subject=record.job_id,
             detail={
                 "tertiary_job_id": record.tertiary_job_id,
                 "tertiary_node_id": node.node_id,
@@ -1544,6 +1711,500 @@ class Coordinator:
                 completed_at=now,
             )
             return False
+
+    async def _schedule_extra_execution(
+        self, record: VerificationRecord, *, excluded: dict[str, str]
+    ) -> bool:
+        """Schedule one more execution while an owner majority is still missing.
+
+        C8/V2a: the first three executions can split 2-1 without the agreeing
+        side owning three distinct owners. Rather than call that inconclusive
+        immediately, ask a node owned by someone new to run the same request,
+        up to ``verification_max_executions`` (5). The extra run is platform
+        paid, counted against ``verification_daily_cap``, and never billed to
+        the customer. Any refusal is inconclusive, never a penalty.
+        """
+        now = int(self.clock())
+        try:
+            job = await self.store.get_job(record.job_id)
+            if job is None:  # pragma: no cover - the caller has the job
+                return False
+            if not await self._claim_verification_slot(now):
+                await self.store.audit(
+                    "job.verification_extra_refused",
+                    subject=record.job_id,
+                    detail={"reason": "daily_cap_reached"},
+                )
+                return False
+            model = await self.store.get_model(job.model)
+            candidates = [
+                self._candidate(node, now=now)
+                for node in await self.store.list_nodes()
+                if node.last_heartbeat is not None
+                and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
+            ]
+            if self.pull is not None:
+                enriched: list[WorkerCandidate] = []
+                for candidate in candidates:
+                    if candidate.transport == "pull":
+                        ready = await self.pull.is_ready(candidate.node_id)
+                        p95, _measured = self.pull.metrics.dispatch_p95(
+                            candidate.node_id
+                        )
+                        candidate = replace(
+                            candidate, parked=ready, dispatch_ms_p95=p95
+                        )
+                    enriched.append(candidate)
+                candidates = enriched
+            used = {
+                record.primary_node_id,
+                record.verification_node_id,
+                record.tertiary_node_id or "",
+                *excluded.keys(),
+            }
+            used_owners: set[str] = set()
+            for node_id in used:
+                node = await self.store.get_node(node_id) if node_id else None
+                if node is not None and node.owner_id:
+                    used_owners.add(str(node.owner_id))
+            selection = select_worker(
+                candidates,
+                Requirements(
+                    model=job.model,
+                    vram_gb=model.required_vram_gb if model is not None else None,
+                    via_gateway=True,
+                    verification=True,
+                ),
+                now=now,
+                exclude=frozenset(used),
+                exclude_owners=frozenset(used_owners),
+            )
+            extra = await self.store.get_node(selection.worker.node_id)
+            if extra is None:  # pragma: no cover - the candidate came from the store
+                return False
+            extra_job_id = uuid.uuid4().hex
+            ticket_document, _ticket = self.tickets.issue(
+                job_id=extra_job_id,
+                account_id=record.account_id,
+                node_id=extra.node_id,
+                model=job.model,
+                worker_public_key=extra.session_public_key,
+                confidentiality=Confidentiality(extra.confidentiality),
+                max_tokens=job.max_tokens,
+                max_price_micro=job.max_price_micro or 0,
+                now=now,
+            )
+            runs = [dict(run) for run in record.extra_runs]
+            runs.append(
+                {
+                    "job_id": extra_job_id,
+                    "node_id": extra.node_id,
+                    "ticket": ticket_document,
+                    "output_sha256": None,
+                    "dispatched": False,
+                }
+            )
+            await self.store.update_verification(
+                record.job_id,
+                status="extra_scheduled",
+                extra_runs=runs,
+                reason="owner_majority_needs_more_executions",
+            )
+            await self.store.audit(
+                "job.verification_extra_scheduled",
+                subject=record.job_id,
+                detail={
+                    "verification_job_id": extra_job_id,
+                    "node_id": extra.node_id,
+                    "execution": len(runs) + 3,
+                    "owner_unknown": selection.owner_unknown,
+                },
+            )
+            return True
+        except NoEligibleWorker as exc:
+            await self.store.audit(
+                "job.verification_extra_refused",
+                subject=record.job_id,
+                detail={"reason": "no_eligible_extra_node", "rejected": exc.details},
+            )
+            return False
+        except Exception as exc:
+            await self.store.audit(
+                "job.verification_extra_refused",
+                subject=record.job_id,
+                detail={
+                    "reason": "verification_store_unavailable",
+                    "error": type(exc).__name__,
+                },
+            )
+            return False
+
+    # ── known-answer canaries (C8/V2b) ──────────────────────────────────
+
+    async def register_canary_probe(
+        self,
+        *,
+        model_id: str,
+        probe_id: str,
+        messages: list[dict[str, str]],
+        max_tokens: int | None = None,
+    ) -> CanaryProbeRecord:
+        """Record a probe's prompt. Accepted hashes arrive as observations."""
+        probe = CanaryProbeRecord(
+            model_id=model_id,
+            probe_id=probe_id,
+            messages=messages,
+            max_tokens=max_tokens or self.settings.canary_max_tokens,
+            created_at=int(self.clock()),
+        )
+        await self.store.save_canary_probe(probe)
+        return probe
+
+    async def record_canary_observation(
+        self,
+        *,
+        model_id: str,
+        probe_id: str,
+        output_sha256: str,
+        source: str,
+    ) -> dict[str, Any]:
+        """Record one trusted engine's output for a probe (registry ground truth).
+
+        Two *distinct* sources on the same hash confirm the probe. One source
+        leaves it marked ``single_source``: it can still be sent, but a failure
+        is logged and never penalised until a second engine confirms it.
+        """
+        if len(output_sha256) != 64:
+            raise ValidationError(
+                "canary output hash must be sha256", code="bad_canary"
+            )
+        sources = await self.store.add_canary_observation(
+            model_id, probe_id, output_sha256, source
+        )
+        probe = await self.store.get_canary_probe(model_id, probe_id)
+        confirmed = bool(probe and probe.confirmed)
+        await self.store.audit(
+            "canary.observed",
+            subject=f"{model_id}:{probe_id}",
+            detail={
+                "source": source,
+                "sources": sources,
+                "confirmed": confirmed,
+            },
+        )
+        return {
+            "model_id": model_id,
+            "probe_id": probe_id,
+            "output_sha256": output_sha256,
+            "sources": sources,
+            "confirmed": confirmed,
+        }
+
+    async def list_canary_probes(self, model_id: str) -> list[CanaryProbeRecord]:
+        return await self.store.list_canary_probes(model_id)
+
+    async def schedule_canary(
+        self,
+        node_id: str,
+        *,
+        model_id: str | None = None,
+        reason: str = "random",
+    ) -> dict[str, Any] | None:
+        """Queue a canary for a registered node, return its dispatch assignment.
+
+        At registration the first model with a registered probe is used; the
+        background loop covers the rest at random. No probe known for any of the
+        node's models means no canary -- an empty registry must not invent
+        ground truth.
+        """
+        node = await self.store.get_node(node_id)
+        if node is None or node.suspended:
+            return None
+        models = [model_id] if model_id else list(node.models)
+        random.shuffle(models)
+        for candidate in models:
+            probes = await self.store.list_canary_probes(candidate)
+            if not probes:
+                continue
+            confirmed = [probe for probe in probes if probe.confirmed]
+            pool = confirmed or probes
+            chosen = random.choice(pool)
+            return await self._issue_canary_run(
+                node, chosen, attempt=1, parent_job_id=None, reason=reason
+            )
+        return None
+
+    async def _issue_canary_run(
+        self,
+        node: NodeRecord,
+        probe: CanaryProbeRecord,
+        *,
+        attempt: int,
+        parent_job_id: str | None,
+        reason: str,
+    ) -> dict[str, Any]:
+        now = int(self.clock())
+        job_id = uuid.uuid4().hex
+        # The ticket's account id is a real account (the node's owner) and every
+        # other field matches a customer/verification ticket: the worker has no
+        # field that says "canary".
+        account_id = str(node.owner_id or "00000000-0000-4000-8000-000000000000")
+        ticket_document, _ticket = self.tickets.issue(
+            job_id=job_id,
+            account_id=account_id,
+            node_id=node.node_id,
+            model=probe.model_id,
+            worker_public_key=node.session_public_key,
+            confidentiality=Confidentiality(node.confidentiality),
+            max_tokens=probe.max_tokens,
+            max_price_micro=0,
+            now=now,
+        )
+        run = CanaryRunRecord(
+            job_id=job_id,
+            node_id=node.node_id,
+            model_id=probe.model_id,
+            probe_id=probe.probe_id,
+            attempt=attempt,
+            parent_job_id=parent_job_id,
+            status="scheduled",
+            ticket=ticket_document,
+            created_at=now,
+        )
+        await self.store.save_canary_run(run)
+        await self.store.audit(
+            "canary.scheduled",
+            subject=node.node_id,
+            detail={
+                "model": probe.model_id,
+                "probe_id": probe.probe_id,
+                "attempt": attempt,
+                "reason": reason,
+            },
+        )
+        return self._canary_assignment(run, node, probe)
+
+    def _canary_assignment(
+        self, run: CanaryRunRecord, node: NodeRecord, probe: CanaryProbeRecord
+    ) -> dict[str, Any]:
+        """The dispatcher's view. ``plaintext`` never leaves the coordinator."""
+        return {
+            "job_id": run.job_id,
+            "verification_job_id": run.job_id,
+            "node_id": node.node_id,
+            "endpoint": node.endpoint,
+            "transport": node.transport,
+            "worker_public_key": node.session_public_key,
+            "ticket": run.ticket,
+            "plaintext": self._canary_plaintext(probe),
+            "probe_id": probe.probe_id,
+            "model_id": probe.model_id,
+        }
+
+    @staticmethod
+    def _canary_plaintext(probe: CanaryProbeRecord) -> bytes:
+        return crypto.canonical_json(
+            {
+                "model": probe.model_id,
+                "messages": probe.messages,
+                "max_tokens": probe.max_tokens,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "stop": [],
+                "stream": False,
+            }
+        )
+
+    async def take_canary_assignment(self, job_id: str) -> dict[str, Any] | None:
+        """Hand a scheduled canary to the dispatcher exactly once."""
+        run = await self.store.get_canary_run(job_id)
+        if run is None or run.status != "scheduled":
+            return None
+        node = await self.store.get_node(run.node_id)
+        probe = await self.store.get_canary_probe(run.model_id, run.probe_id)
+        if node is None or probe is None:
+            await self.store.update_canary_run(
+                job_id,
+                status="dispatch_failed",
+                reason="canary_node_or_probe_gone",
+                completed_at=int(self.clock()),
+            )
+            return None
+        await self.store.update_canary_run(job_id, status="dispatched")
+        await self.store.audit(
+            "canary.dispatched",
+            subject=node.node_id,
+            detail={
+                "job_id": job_id,
+                "model": run.model_id,
+                "probe_id": run.probe_id,
+                "attempt": run.attempt,
+                "transport": node.transport,
+            },
+        )
+        return self._canary_assignment(run, node, probe)
+
+    async def submit_canary_receipt(self, envelope: SignedEnvelope) -> dict[str, Any]:
+        """Compare a canary receipt with the registry's accepted hash.
+
+        A mismatch is *not* a penalty: it schedules a re-probe with a different
+        canary on the same node. Only a repeated mismatch on a probe confirmed
+        by two independent engines becomes a strike, because there is no majority
+        here that could be gamed. Single-source probes never penalise.
+        """
+        job_id = str(envelope.payload.get("job_id", ""))
+        run = await self.store.get_canary_run(job_id)
+        if run is None:
+            raise NotFoundError("unknown canary job")
+        node = await self.store.get_node(run.node_id)
+        if node is None:
+            raise NotFoundError("the canary node is no longer registered")
+        self._verify_self_signed(envelope, RECEIPT_DOMAIN, node.identity_public_key)
+        digest = envelope.payload.get("output_sha256")
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ReceiptError(
+                "canary receipt is missing output_sha256", code="bad_receipt"
+            )
+        if run.output_sha256 is not None and not crypto.constant_time_eq(
+            run.output_sha256, digest
+        ):
+            raise ConflictError(
+                "a different canary receipt already exists for this job",
+                code="duplicate_receipt",
+            )
+        probe = await self.store.get_canary_probe(run.model_id, run.probe_id)
+        now = int(self.clock())
+        if probe is None:  # pragma: no cover - the run was issued from a probe
+            await self.store.update_canary_run(
+                job_id,
+                status="failed",
+                output_sha256=digest,
+                reason="canary_probe_missing",
+                completed_at=now,
+            )
+            return {"status": "failed", "reason": "canary_probe_missing"}
+        if digest in probe.hashes:
+            await self.store.update_canary_run(
+                job_id,
+                status="passed",
+                output_sha256=digest,
+                completed_at=now,
+            )
+            await self.store.audit(
+                "canary.passed",
+                subject=node.node_id,
+                detail={
+                    "job_id": job_id,
+                    "model": run.model_id,
+                    "probe_id": run.probe_id,
+                    "attempt": run.attempt,
+                },
+            )
+            return {"status": "passed", "node_id": node.node_id}
+
+        await self.store.update_canary_run(
+            job_id,
+            status="failed",
+            output_sha256=digest,
+            reason="canary_mismatch",
+            completed_at=now,
+        )
+        await self.store.audit(
+            "canary.failed",
+            subject=node.node_id,
+            detail={
+                "job_id": job_id,
+                "model": run.model_id,
+                "probe_id": run.probe_id,
+                "attempt": run.attempt,
+                "probe_confirmed": probe.confirmed,
+                "probe_sources": probe.sources,
+            },
+        )
+        if not probe.confirmed:
+            await self.store.update_canary_run(job_id, reason="canary_single_source")
+            await self.store.audit(
+                "canary.single_source_unconfirmed",
+                subject=node.node_id,
+                detail={"job_id": job_id, "probe_id": run.probe_id},
+            )
+            return {"status": "single_source", "node_id": node.node_id}
+        if run.attempt < self.settings.canary_reprobe_attempts:
+            replays = [
+                candidate
+                for candidate in await self.store.list_canary_probes(run.model_id)
+                if candidate.confirmed and candidate.probe_id != run.probe_id
+            ]
+            if replays:
+                assignment = await self._issue_canary_run(
+                    node,
+                    random.choice(replays),
+                    attempt=run.attempt + 1,
+                    parent_job_id=run.job_id,
+                    reason="reprobe",
+                )
+                return {
+                    "status": "reprobe",
+                    "node_id": node.node_id,
+                    "assignment": assignment,
+                    "plaintext": assignment["plaintext"],
+                }
+            await self.store.audit(
+                "canary.no_alternate_probe",
+                subject=node.node_id,
+                detail={"job_id": job_id, "model": run.model_id},
+            )
+            return {"status": "no_alternate_probe", "node_id": node.node_id}
+
+        weight = await self._record_verification_failure(
+            node.node_id,
+            kind="canary",
+            reason="canary_mismatch",
+            job_id=run.job_id,
+            model_id=run.model_id,
+        )
+        await self.store.update_canary_run(
+            job_id, status="confirmed", reason="repeated_canary_failure"
+        )
+        await self.store.audit(
+            "canary.confirmed_failure",
+            subject=node.node_id,
+            detail={
+                "job_id": job_id,
+                "model": run.model_id,
+                "probe_id": run.probe_id,
+                "attempts": run.attempt,
+                "strike_weight": round(weight, 3),
+            },
+        )
+        return {
+            "status": "confirmed",
+            "node_id": node.node_id,
+            "model": run.model_id,
+            "strike_weight": round(weight, 3),
+        }
+
+    async def fail_canary(self, job_id: str, reason: str) -> None:
+        """Record a canary that could not be run. Never a penalty for the node."""
+        run = await self.store.get_canary_run(job_id)
+        if run is None or run.status in (
+            "passed",
+            "failed",
+            "confirmed",
+            "dispatch_failed",
+        ):
+            return
+        await self.store.update_canary_run(
+            job_id,
+            status="dispatch_failed",
+            reason=reason,
+            completed_at=int(self.clock()),
+        )
+        await self.store.audit(
+            "canary.dispatch_failed",
+            subject=run.node_id,
+            detail={"job_id": job_id, "reason": reason},
+        )
 
     async def _note_undispatched_verification(self, job_id: str) -> None:
         """Mark a sampled job that finished without a verification run.
@@ -1805,6 +2466,15 @@ class Coordinator:
                 "transport": node.transport,
             },
         )
+        # C8/V2b: a newly registered node is canaried at registration, before
+        # its first customer job, when ground truth exists for one of its
+        # models. Best effort: an empty registry (the normal case until the
+        # operator runs scripts/canary_register.py) schedules nothing, and a
+        # failure here must never fail a registration.
+        try:
+            await self.schedule_canary(node_id, reason="registration")
+        except Exception:
+            logger.warning("registration canary for %s could not be scheduled", node_id)
         return NodeRegistrationResponse(
             node_id=node_id,
             identity_key_id=node.identity_key_id,
@@ -3416,42 +4086,133 @@ class Coordinator:
         return self.verification.decide(job_id)
 
     async def record_verification(
-        self, job_id: str, outputs: dict[str, str]
+        self, job_id: str, outputs: dict[str, str], *, model_id: str | None = None
     ) -> VerificationOutcome:
-        """Resolve independent executions; penalise and possibly suspend the faulty node.
+        """Resolve independent executions; a majority of three owners penalises.
 
-        This records the *resolution* of a sampled job. Scheduling the second
-        execution is `_schedule_verification` (placement hands out a second
-        signed ticket for a different operator) and dispatch is the gateway's,
-        the only party holding the plaintext. Two executions that disagree have
-        no majority, so `resolve_executions` returns ``inconclusive`` and nobody
-        is penalised — exact-hash comparison cannot attribute a near-miss.
+        C8/V2: exact-hash comparison still cannot attribute a near-miss, but it
+        can now attribute a *contradiction* without letting two independent
+        cheaters forge a majority. ``resolve_executions`` requires three
+        distinct owners on the agreeing hash, so the C7 shape (A and B forge
+        the same text, C is honest) is inconclusive and C keeps its reputation.
+
+        A confirmed failure is one strike, not a suspension: the strike weight
+        decays and a single verdict can never suspend (``_record_verification_failure``).
         """
-        # Independent executions are independent *owners*: two nodes of one
-        # operator agreeing is one vote, so a colluding pair cannot outvote an
-        # honest third and get it penalised (C7/C1).
-        owners: dict[str, str] = {}
-        for node_id in outputs:
-            node = await self.store.get_node(node_id)
-            owners[node_id] = (
-                str(node.owner_id) if node is not None and node.owner_id else node_id
-            )
-        outcome = resolve_executions(job_id=job_id, outputs=outputs, owners=owners)
+        owners, trusted = await self._output_owners(outputs)
+        outcome = resolve_executions(
+            job_id=job_id,
+            outputs=outputs,
+            owners=owners,
+            majority_owners=self.settings.verification_majority_owners,
+            eligible_owners=trusted,
+        )
         for node_id in outcome.faulty_nodes:
-            await self.store.penalize_node(node_id, reputation_delta=-20, suspend=False)
+            await self._record_verification_failure(
+                node_id,
+                kind="majority",
+                reason="output_mismatch",
+                job_id=job_id,
+                model_id=model_id,
+            )
+        return outcome
+
+    async def _record_verification_failure(
+        self,
+        node_id: str,
+        *,
+        kind: str,
+        reason: str,
+        job_id: str | None = None,
+        model_id: str | None = None,
+    ) -> float:
+        """Record one confirmed failure as a decaying strike (C8/V2c).
+
+        Three properties, each a knob with a default:
+
+        * a strike never suspends by itself -- suspension needs the decayed
+          strike weight to reach ``verification_strike_suspend_threshold`` (3);
+        * a strike's weight halves every ``verification_strike_decay_seconds``
+          (1 day) and rows older than ``verification_clean_history_seconds``
+          (7 days) are forgotten, so a clean node starts from zero;
+        * the reputation taken is bounded per UTC day by
+          ``verification_reputation_daily_cap`` (40), so a burst cannot zero a
+          node in one run.
+
+        Returns the decayed weight after this strike (for tests and the soak
+        report); nothing here raises on a store error -- a penalty is evidence,
+        and losing it must not crash a completed customer job.
+        """
+        settings = self.settings
+        now = int(self.clock())
+        day_start = now - (now % 86_400)
+        floor = now - settings.verification_clean_history_seconds
+        try:
+            history = await self.store.list_verification_penalties(node_id, since=floor)
+            used_today = sum(
+                row.reputation_delta for row in history if row.created_at >= day_start
+            )
+            # ``used_today`` is <= 0 (only losses are recorded); the budget is
+            # what is left of the daily cap.
+            budget = max(0, settings.verification_reputation_daily_cap + used_today)
+            delta = -min(settings.verification_reputation_penalty, budget)
+            penalty = await self.store.record_verification_penalty(
+                VerificationPenaltyRecord(
+                    node_id=node_id,
+                    kind=kind,
+                    reason=reason,
+                    reputation_delta=delta,
+                    model_id=model_id,
+                    job_id=job_id,
+                    created_at=now,
+                )
+            )
+            if delta:
+                await self.store.penalize_node(
+                    node_id, reputation_delta=delta, suspend=False
+                )
+            decay = max(1.0, float(settings.verification_strike_decay_seconds))
+            weight = 0.5 ** ((now - penalty.created_at) / decay)
+            for row in history:
+                weight += 0.5 ** ((now - row.created_at) / decay)
             await self.store.audit(
                 "node.verification_failed",
                 subject=node_id,
-                detail={"job_id": job_id, "detail": outcome.detail},
+                detail={
+                    "kind": kind,
+                    "reason": reason,
+                    "job_id": job_id,
+                    "model": model_id,
+                    "reputation_delta": delta,
+                    "strike_count": len(history) + 1,
+                    "strike_weight": round(weight, 3),
+                },
             )
-        if outcome.faulty_nodes and len(outcome.faulty_nodes) >= 2:
-            # Two independent mismatches against one worker is enough evidence to
-            # stop routing to it pending review.
-            for node_id in outcome.faulty_nodes:
+            if weight >= settings.verification_strike_suspend_threshold:
                 await self.store.penalize_node(
                     node_id, reputation_delta=0, suspend=True
                 )
-        return outcome
+                await self.store.hold_node_for_review(
+                    node_id,
+                    f"{len(history) + 1} confirmed verification failures "
+                    f"(strike weight {weight:.2f})",
+                )
+                await self.store.audit(
+                    "node.verification_suspended",
+                    subject=node_id,
+                    detail={
+                        "kind": kind,
+                        "strike_count": len(history) + 1,
+                        "strike_weight": round(weight, 3),
+                        "threshold": settings.verification_strike_suspend_threshold,
+                    },
+                )
+            return weight
+        except Exception:
+            logger.exception(
+                "verification penalty for %s could not be recorded", node_id
+            )
+            return 0.0
 
     # ── coordinator keys ───────────────────────────────────────────────────
 

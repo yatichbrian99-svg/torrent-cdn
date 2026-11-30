@@ -910,6 +910,43 @@ class Gateway:
                 return
             assignment = await self._next_verification_assignment(job_id)
 
+    async def run_canary(self, pending: dict[str, Any]) -> None:
+        """Dispatch a known-answer canary over the same envelope as a job.
+
+        The payload is built by ``_verification_payload`` and sent through
+        ``_verification_frames``: the node sees exactly what it sees for a
+        sampled verification (same fields, a 32-hex job id, a signed placement
+        ticket, the same stream). A mismatch schedules a re-probe with a
+        different canary in ``submit_canary_receipt``, which is the assignment
+        this loop picks up next.
+        """
+        assignment = pending.get("assignment")
+        plaintext = pending["plaintext"]
+        while assignment is not None:
+            job_id = assignment["verification_job_id"]
+            try:
+                payload, w2c = self._verification_payload(assignment, plaintext)
+                receipt: dict[str, Any] | None = None
+                async for final in self._verification_frames(assignment, payload, w2c):
+                    receipt = final
+                if not receipt:
+                    await self.coordinator.fail_canary(job_id, "canary_receipt_missing")
+                    return
+                result = await self.coordinator.submit_canary_receipt(
+                    SignedEnvelope(
+                        payload=receipt.get("payload", {}),
+                        key_id=receipt.get("key_id", ""),
+                        alg=receipt.get("alg", "Ed25519"),
+                        sig=receipt.get("sig", ""),
+                    )
+                )
+            except Exception:
+                logger.warning("canary %s did not complete", job_id, exc_info=True)
+                await self.coordinator.fail_canary(job_id, "canary_transport_failed")
+                return
+            assignment = result.get("assignment")
+            plaintext = result.get("plaintext", plaintext)
+
     async def _next_verification_assignment(self, job_id: str) -> dict[str, Any] | None:
         """The tie-breaker to run next, if the pair disagreed.
 
@@ -923,7 +960,7 @@ class Gateway:
         """
         deadline = time.monotonic() + VERIFICATION_PRIMARY_WAIT_SECONDS
         while True:
-            assignment = await self.coordinator.take_tertiary_assignment(job_id)
+            assignment = await self.coordinator.take_next_assignment(job_id)
             if assignment is not None:
                 return assignment
             record = await self.coordinator.store.get_verification(job_id)
