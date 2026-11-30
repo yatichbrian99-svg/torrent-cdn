@@ -1971,6 +1971,11 @@ class Coordinator:
                     subject=job_id,
                     detail={"reason": reason, "node_id": node_id},
                 )
+                # This job will never be delivered to that worker, so fail it
+                # here instead of leaving it placed for the start watchdog: the
+                # watchdog would fire 30 s later and strike a node that never
+                # received it (C7/B3, measured at 50 clients).
+                await self.fail_pull_job(job_id, f"pull_claim_miss_{reason}")
                 return False
         node = await self.store.get_node(node_id)
         if node is None or node.transport != "pull":
@@ -1992,11 +1997,11 @@ class Coordinator:
                 subject=job_id,
                 detail={"reason": "park_ended", "node_id": node_id},
             )
+            # The park ended before the worker claimed it: a lifetime race, not
+            # a worker fault, so no start-window strike (C7/B3).
+            await self.fail_pull_job(job_id, "pull_claim_miss_park_ended")
             return False
-        if (
-            reservation is not None
-            and str(park.get("park_id") or "") != reservation[1]
-        ):
+        if reservation is not None and str(park.get("park_id") or "") != reservation[1]:
             # The node re-parked after this job reserved its previous park, so
             # the queue this job would push to no longer exists.
             self.pull.metrics.record_claim_miss()
@@ -2006,6 +2011,7 @@ class Coordinator:
                 subject=job_id,
                 detail={"reason": "park_replaced", "node_id": node_id},
             )
+            await self.fail_pull_job(job_id, "pull_claim_miss_park_replaced")
             return False
         if not verification and not await self.store.mark_dispatched(
             job_id, int(self.clock())

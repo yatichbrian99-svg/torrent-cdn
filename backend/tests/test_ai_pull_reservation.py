@@ -136,3 +136,39 @@ async def test_a_reservation_without_a_park_cannot_be_taken(pull_env):
         0,
         False,
     )
+
+
+@pytest.mark.asyncio
+async def test_a_park_that_ends_before_the_claim_never_strikes_the_node(pull_env):
+    """C7/B3: a park lifetime race is not a worker fault.
+
+    Under 50 clients the park could expire between placement and the worker's
+    claim. The claim then misses, the job is left placed, and the 30 s start
+    watchdog fired a strike against a node that never received the job. The
+    claim miss must fail the job itself, with no strike.
+    """
+    env = pull_env
+    await _put_park(env)
+    placed = await _place(env)
+    job_id = placed.job_id
+    node_id = env.node.node_id
+
+    # The park ends before the worker claims it.
+    await env.pull.shared.delete(PARK_KEY.format(node_id=node_id))
+
+    assert (
+        await env.ai.coordinator.claim_pull_job(
+            node_id, job_id, {"ciphertext": "sealed"}
+        )
+        is False
+    )
+
+    job = await env.ai.store.get_job(job_id)
+    assert job is not None and job.status == "failed"
+    assert await env.pull.strike_count(node_id) == 0
+    reasons = [
+        row["detail"].get("reason")
+        for row in env.ai.store.audit_log
+        if row["event"] == "pull.early_fail"
+    ]
+    assert "pull_claim_miss_park_ended" in reasons
