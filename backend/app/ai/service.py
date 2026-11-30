@@ -3427,7 +3427,16 @@ class Coordinator:
         no majority, so `resolve_executions` returns ``inconclusive`` and nobody
         is penalised — exact-hash comparison cannot attribute a near-miss.
         """
-        outcome = resolve_executions(job_id=job_id, outputs=outputs)
+        # Independent executions are independent *owners*: two nodes of one
+        # operator agreeing is one vote, so a colluding pair cannot outvote an
+        # honest third and get it penalised (C7/C1).
+        owners: dict[str, str] = {}
+        for node_id in outputs:
+            node = await self.store.get_node(node_id)
+            owners[node_id] = (
+                str(node.owner_id) if node is not None and node.owner_id else node_id
+            )
+        outcome = resolve_executions(job_id=job_id, outputs=outputs, owners=owners)
         for node_id in outcome.faulty_nodes:
             await self.store.penalize_node(node_id, reputation_delta=-20, suspend=False)
             await self.store.audit(

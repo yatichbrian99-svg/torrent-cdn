@@ -81,10 +81,18 @@ class VerificationSampler:
         )
 
 
-def resolve_executions(*, job_id: str, outputs: dict[str, str]) -> VerificationOutcome:
+def resolve_executions(
+    *, job_id: str, outputs: dict[str, str], owners: dict[str, str] | None = None
+) -> VerificationOutcome:
     """Compare output hashes from independent workers.
 
-    ``outputs`` maps worker node id → output SHA-256.
+    ``outputs`` maps worker node id → output SHA-256, and ``owners`` maps node id
+    → owner id. **An owner is one vote.** A colluding pair that returns the same
+    forged hash twice holds two nodes but one owner, so two such executions never
+    make a majority against an honest third: without this, the pair could frame
+    an honest operator's node (C7/C1 measured 38 such penalties and a suspension
+    in a 15-minute soak). When ``owners`` is omitted every node counts as its own
+    owner, which is what the pure resolver tests ask for.
     """
     if len(outputs) < 2:
         return VerificationOutcome("not_sampled", (), "fewer than two executions")
@@ -92,9 +100,21 @@ def resolve_executions(*, job_id: str, outputs: dict[str, str]) -> VerificationO
     if len(set(hashes)) == 1:
         return VerificationOutcome("agreed", (), "all executions agree")
     if len(outputs) >= 3:
+        identity: dict[str, str] = owners or {}
+        by_owner: dict[str, set[str]] = {}
+        for node, digest in outputs.items():
+            by_owner.setdefault(identity.get(node, node), set()).add(digest)
         counts: dict[str, int] = {}
-        for digest in hashes:
-            counts[digest] = counts.get(digest, 0) + 1
+        for digests in by_owner.values():
+            if len(digests) == 1:
+                digest = next(iter(digests))
+                counts[digest] = counts.get(digest, 0) + 1
+        if not counts:
+            # Every owner contradicted itself (or only one owner is involved),
+            # so no hash has a second independent voice: nothing to attribute.
+            return VerificationOutcome(
+                "inconclusive", (), "no hash is supported by two independent owners"
+            )
         best_hash, best_count = max(counts.items(), key=lambda kv: kv[1])
         if best_count >= 2:
             faulty = tuple(
@@ -103,7 +123,7 @@ def resolve_executions(*, job_id: str, outputs: dict[str, str]) -> VerificationO
             return VerificationOutcome(
                 "majority",
                 faulty,
-                f"majority hash {best_hash[:12]}… agreed by {best_count} workers",
+                f"majority hash {best_hash[:12]}… agreed by {best_count} owners",
             )
     return VerificationOutcome(
         "inconclusive", (), "no majority among independent executions"

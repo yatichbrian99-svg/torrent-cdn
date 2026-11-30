@@ -328,12 +328,45 @@ class TestVerification:
         assert not outcome.faulty_nodes
 
     @pytest.mark.asyncio
+    async def test_two_votes_from_one_owner_cannot_frame_an_honest_node(
+        self, ai_env, ai_worker_factory
+    ):
+        """C7/C1: a colluding pair's two executions are one vote, not a majority.
+
+        The cheater pair in the C1 soak produced the same forged hash twice (same
+        owner, same salt) and the honest third execution was penalised 38 times
+        and suspended. Votes from one owner must collapse to one vote, which
+        makes that shape inconclusive instead of a framing.
+        """
+        first = await ai_worker_factory()
+        second = await ai_worker_factory()  # same owner as first
+        third = await ai_worker_factory()  # same owner in this fixture, too
+        outcome = await ai_env.coordinator.record_verification(
+            "job-framing",
+            {
+                first.identity.node_id: "e" * 64,
+                second.identity.node_id: "e" * 64,
+                third.identity.node_id: "f" * 64,
+            },
+        )
+        assert outcome.status == "inconclusive"
+        assert outcome.faulty_nodes == ()
+        assert not any(
+            entry["event"] == "node.verification_failed"
+            for entry in ai_env.store.audit_log
+        )
+
+    @pytest.mark.asyncio
     async def test_service_penalises_and_suspends_faulty_nodes(
         self, ai_env, ai_worker_factory
     ):
         first = await ai_worker_factory()
         second = await ai_worker_factory()
         third = await ai_worker_factory()
+        # A majority needs two owners, so give each node its own owner here.
+        for index, agent in enumerate((first, second, third)):
+            node = await ai_env.store.get_node(agent.identity.node_id)
+            node.owner_id = f"00000000-0000-4000-8000-00000000000{index}"
         before = {
             node.node_id: node.reputation for node in await ai_env.store.list_nodes()
         }
