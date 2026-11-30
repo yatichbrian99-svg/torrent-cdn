@@ -12,6 +12,7 @@ completion text, and its key name is the opaque job id (see the canary scan).
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -47,11 +48,45 @@ class PullFrameStream:
     def _progress_key(job_id: str) -> str:
         return PROGRESS_KEY.format(job_id=job_id)
 
+    async def _reset_pool(self) -> None:
+        """Close every pooled connection so the next command dials afresh.
+
+        A restart leaves the pool holding sockets to the old process. Draining
+        the pool is the difference between "eventually one request happens to
+        pick a live connection" and "the next command works" (C8/W1).
+        """
+        pool = getattr(self.redis, "connection_pool", None)
+        if pool is None:
+            return
+        try:
+            await pool.disconnect()
+        except Exception:  # a reset must never mask the original failure
+            pass
+
+    async def _read_once_more(self, call: Any) -> Any:
+        """One retry for a read after a Redis restart.
+
+        The first command sent on a pooled connection from before a restart can
+        fail while a fresh connection succeeds. These reads are idempotent, so
+        reset the pool and retry once instead of returning 503 before the route
+        has even looked at the stream (C8/W1).
+        """
+        try:
+            return await call()
+        except Exception:
+            await self._reset_pool()
+            await asyncio.sleep(0.05)
+            return await call()
+
     async def exists(self, job_id: str) -> bool:
-        return bool(await self.redis.exists(self._key(job_id)))
+        return bool(
+            await self._read_once_more(lambda: self.redis.exists(self._key(job_id)))
+        )
 
     async def length(self, job_id: str) -> int:
-        return int(await self.redis.xlen(self._key(job_id)))
+        return int(
+            await self._read_once_more(lambda: self.redis.xlen(self._key(job_id)))
+        )
 
     async def in_flight(self) -> int:
         """Frame streams that exist right now (operator gauge, not a counter)."""
@@ -74,35 +109,60 @@ class PullFrameStream:
         releases the hold — no job is left behind (C5/L2).
         """
         key = self._key(job_id)
-        try:
-            entry_id = await self.redis.xadd(
-                key,
-                {FIELD: frame},
-                maxlen=self.settings.pull_frame_stream_maxlen,
-                approximate=True,
-            )
-            await self.redis.expire(key, self.settings.pull_frame_ttl_seconds)
-        except Exception as exc:
-            note_redis_failure("pull_frame_append", job_id, exc)
-            raise UnavailableError(
-                "the pull frame store is unavailable or full",
-                code="pull_frame_store_unavailable",
-                details={"retry_after": 2},
-            ) from exc
-        return int(entry_id.split(b"-")[0]) if isinstance(entry_id, bytes) else 0
+        # A pool that served the job before a Redis restart can hand out one
+        # dead connection on first use afterwards. That is a single retryable
+        # transport error, not a broken store: retrying once (redis-py discards
+        # the dead connection and replaces it) is what makes the first job
+        # after a restart work instead of failing its gateway 30 s later. A
+        # second failure is a real outage and keeps the stable code.
+        for attempt in (0, 1):
+            try:
+                entry_id = await self.redis.xadd(
+                    key,
+                    {FIELD: frame},
+                    maxlen=self.settings.pull_frame_stream_maxlen,
+                    approximate=True,
+                )
+                await self.redis.expire(key, self.settings.pull_frame_ttl_seconds)
+                return (
+                    int(entry_id.split(b"-")[0])
+                    if isinstance(entry_id, bytes)
+                    else 0
+                )
+            except Exception as exc:
+                note_redis_failure("pull_frame_append", job_id, exc)
+                if attempt == 0:
+                    await self._reset_pool()
+                    await asyncio.sleep(0.05)
+                    continue
+                raise UnavailableError(
+                    "the pull frame store is unavailable or full",
+                    code="pull_frame_store_unavailable",
+                    details={"retry_after": 2},
+                ) from exc
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def mark_consumer(self, job_id: str) -> None:
-        await self.redis.set(
-            self._progress_key(job_id),
-            str(int(self._clock())).encode(),
-            ex=self.settings.pull_frame_ttl_seconds,
-        )
+        async def _set() -> Any:
+            return await self.redis.set(
+                self._progress_key(job_id),
+                str(int(self._clock())).encode(),
+                ex=self.settings.pull_frame_ttl_seconds,
+            )
+
+        await self._read_once_more(_set)
 
     async def consumer_seen(self, job_id: str) -> bool:
-        return bool(await self.redis.exists(self._progress_key(job_id)))
+        return bool(
+            await self._read_once_more(
+                lambda: self.redis.exists(self._progress_key(job_id))
+            )
+        )
 
     async def consumer_age(self, job_id: str) -> float | None:
-        raw = await self.redis.get(self._progress_key(job_id))
+        raw = await self._read_once_more(
+            lambda: self.redis.get(self._progress_key(job_id))
+        )
         if raw is None:
             return None
         try:

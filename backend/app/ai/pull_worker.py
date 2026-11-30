@@ -121,8 +121,9 @@ class PullWorker:
                     delay = self._backoff(attempt)
                     attempt = min(attempt + 1, 16)
                     logger.warning(
-                        "pull park failed (%s); retry in %.1fs",
+                        "pull park failed (%s: %s); retry in %.1fs",
                         type(exc).__name__,
+                        exc,
                         delay,
                     )
                     await asyncio.sleep(delay)
@@ -143,7 +144,15 @@ class PullWorker:
         )
         if response.status_code == 204:
             return None
-        response.raise_for_status()
+        if response.status_code >= 400:
+            # Keep the coordinator's stable error code in the exception: a bare
+            # "park failed" cannot distinguish capacity, a dead pull store and
+            # a rejected signature, and that ambiguity hid a recovery bug.
+            raise httpx.HTTPStatusError(
+                f"park rejected with {response.status_code}: {response.text[:200]}",
+                request=response.request,
+                response=response,
+            )
         body = response.json()
         if not isinstance(body.get("job_id"), str) or not isinstance(
             body.get("claim_id"), str
@@ -167,7 +176,12 @@ class PullWorker:
             raise
         except Exception as exc:
             self.failures += 1
-            logger.warning("pull job %s failed: %s", job_id, type(exc).__name__)
+            logger.warning(
+                "pull job %s failed: %s: %s",
+                job_id,
+                type(exc).__name__,
+                exc,
+            )
             try:
                 await self.report_failure(client, job_id, claim_id)
             except Exception as report_exc:
@@ -198,10 +212,11 @@ class PullWorker:
             content=frames,
             headers=headers,
         ) as response:
-            await response.aread()
+            body = await response.aread()
             if response.status_code >= 400:
                 raise httpx.HTTPStatusError(
-                    f"upload rejected with {response.status_code}",
+                    f"upload rejected with {response.status_code}: "
+                    f"{body[:200].decode('utf-8', 'replace')}",
                     request=response.request,
                     response=response,
                 )

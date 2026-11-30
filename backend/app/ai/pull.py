@@ -390,6 +390,11 @@ class PullStore:
                 ex=self.settings.pull_nonce_ttl_seconds,
             )
         except Exception as exc:  # fail closed: no shared replay cache, no park
+            logger.warning(
+                "pull nonce consume failed (%s): %s",
+                type(exc).__name__,
+                str(exc)[:160],
+            )
             raise UnavailableError(
                 "the pull replay cache is unavailable",
                 code="pull_store_unavailable",

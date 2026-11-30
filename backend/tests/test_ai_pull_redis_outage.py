@@ -32,7 +32,9 @@ LANE = pytest.mark.skipif(
 
 pytestmark = [pytest.mark.asyncio, LANE]
 
-CONTAINER = "tcdn-ai-dev-redis-1"
+#: The container that serves TEST_REDIS_URL. C8 requires an isolated Redis for
+#: long and outage runs, so the name is overridable instead of hard-coded.
+CONTAINER = os.environ.get("TCDN_TEST_REDIS_CONTAINER", "tcdn-ai-dev-redis-1")
 
 
 def _docker_available() -> bool:
@@ -177,7 +179,13 @@ async def test_a_redis_outage_during_consume_recovers(real_app):
     env = real_app
     worker_info = await _register(env)
     worker = _worker(env, worker_info)
-    run = asyncio.create_task(worker.run(max_jobs=1))
+    # No job budget. The worker increments ``jobs`` only after its upload
+    # succeeds and exits at ``max_jobs``; with a one-job budget the park that
+    # proves recovery may never happen (the job can finish and the loop exit
+    # before the outage), which made this test a coin flip. The loop runs until
+    # the test stops it, so the second completion is necessarily served by a
+    # re-parked worker.
+    run = asyncio.create_task(worker.run())
     try:
         await _wait_parked(env, worker_info.identity.node_id)
         try:
@@ -205,14 +213,71 @@ async def test_a_redis_outage_during_consume_recovers(real_app):
 
         _docker("start")
         await _wait_up(env)
+        # No process restart: the same app processes and the same worker loop
+        # must re-park once Redis answers again.
         await _wait_parked(env, worker_info.identity.node_id)
         response = await _completion(env, "after consume outage")
         assert response.status_code == 200, response.text
-        await asyncio.wait_for(run, 30)
+        assert not run.done()  # still parking, not restarted
     finally:
         _docker("start")
         await _wait_up(env)
         worker.stop()
         run.cancel()
         await asyncio.gather(run, return_exceptions=True)
-    assert worker.jobs == 1
+    assert worker.jobs >= 1
+    assert worker.parks >= 2
+
+
+async def test_redis_restart_past_park_ttl_recovers_every_phase():
+    """C8/W1: stop Redis past the park TTL, restart, and run a full job.
+
+    No process is restarted. The park key is allowed to expire while the server
+    is down; after it comes back the worker must park again within a bounded
+    time, and the next job must exercise claim, frames and consume end to end.
+    """
+    env = None
+    seed = None
+    run = None
+    worker = None
+    from tests.test_ai_pull_real_app import _boot, _seed, _teardown
+
+    seed = await _seed()
+    env = await _boot(
+        seed,
+        count=1,
+        pool_size=4,
+        overrides={"TCDN_AI_PULL_PARK_TTL_SECONDS": "5"},
+    )
+    # One process here, so the helper's ``b`` client is None.
+    env.b = env.a
+    try:
+        worker_info = await _register(env)
+        worker = _worker(env, worker_info)
+        run = asyncio.create_task(worker.run(max_jobs=1))
+        await _wait_parked(env, worker_info.identity.node_id)
+        _docker("stop")
+        await _wait_down(env)
+        # Past the 5 s park TTL: the key written before the stop is gone, so the
+        # park observed afterwards is a new one, not the old key surviving.
+        await asyncio.sleep(7)
+        assert not run.done()
+        _docker("start")
+        await _wait_up(env)
+        await _wait_parked(env, worker_info.identity.node_id, timeout=30.0)
+        assert worker.parks >= 2
+        response = await _completion(env, "after restart past park ttl")
+        assert response.status_code == 200, response.text
+        await asyncio.wait_for(run, 30)
+        assert worker.jobs == 1
+    finally:
+        _docker("start")
+        if env is not None:
+            await _wait_up(env)
+        if worker is not None:
+            worker.stop()
+        if run is not None:
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+        if env is not None and seed is not None:
+            await _teardown(seed, env.clients, env.procs)
