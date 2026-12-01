@@ -1942,9 +1942,42 @@ class Coordinator:
         attempt: int,
         parent_job_id: str | None,
         reason: str,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         now = int(self.clock())
+        # K1: a canary takes the same atomic park reservation as a customer
+        # job. Without it the window between "this node is parked" and "push
+        # the handoff" is open, and a worker cycling its park (the normal case
+        # under load, and always at registration) leaves nothing to push into.
+        reserved_park_id: str | None = None
+        if self.pull is not None and node.transport == "pull":
+            park = await self.pull.current_park(node.node_id, raise_on_error=True)
+            if park is None:
+                await self.store.audit(
+                    "canary.deferred",
+                    subject=node.node_id,
+                    detail={"reason": "not_parked", "probe_id": probe.probe_id},
+                )
+                return None
+            reserved_park_id = str(park["park_id"])
         job_id = uuid.uuid4().hex
+        if self.pull is not None and reserved_park_id is not None:
+            ttl = (
+                max(
+                    int(self.settings.ticket_ttl_seconds),
+                    int(self.settings.pull_start_timeout_seconds),
+                )
+                + 30
+            )
+            reserved = await self.pull.reserve_park(
+                node.node_id, reserved_park_id, job_id, ttl
+            )
+            if not reserved:
+                await self.store.audit(
+                    "canary.deferred",
+                    subject=node.node_id,
+                    detail={"reason": "reservation_miss", "probe_id": probe.probe_id},
+                )
+                return None
         # The ticket's account id is a real account (the node's owner) and every
         # other field matches a customer/verification ticket: the worker has no
         # field that says "canary".
@@ -1971,7 +2004,12 @@ class Coordinator:
             ticket=ticket_document,
             created_at=now,
         )
-        await self.store.save_canary_run(run)
+        try:
+            await self.store.save_canary_run(run)
+        except BaseException:
+            if self.pull is not None:
+                await self.pull.release_park_reservation(job_id)
+            raise
         await self.store.audit(
             "canary.scheduled",
             subject=node.node_id,
@@ -2143,6 +2181,9 @@ class Coordinator:
                     parent_job_id=run.job_id,
                     reason="reprobe",
                 )
+                if assignment is None:
+                    # Not parked right now: the periodic loop probes again.
+                    return {"status": "deferred", "node_id": node.node_id}
                 return {
                     "status": "reprobe",
                     "node_id": node.node_id,
@@ -2200,6 +2241,8 @@ class Coordinator:
             reason=reason,
             completed_at=int(self.clock()),
         )
+        if self.pull is not None:
+            await self.pull.release_park_reservation(job_id)
         await self.store.audit(
             "canary.dispatch_failed",
             subject=run.node_id,
@@ -2575,7 +2618,15 @@ class Coordinator:
         S-c soak measured as zero completed comparisons.
         """
         record = await self.store.get_verification_by_shadow(job_id)
-        if record is None or record.status not in {"dispatched", "third_dispatched"}:
+        if record is None:
+            # K1: a canary has no verification row either. Its start-ack must
+            # pass the same proof as any other handoff, or the worker's frames
+            # are refused and the canary can never produce evidence.
+            canary = await self.store.get_canary_run(job_id)
+            if canary is None or canary.status not in {"scheduled", "dispatched"}:
+                return False
+            return canary.node_id == node_id
+        if record.status not in {"dispatched", "third_dispatched"}:
             return False
         return self._verification_claim_node(record, job_id) == node_id
 
@@ -2619,9 +2670,14 @@ class Coordinator:
                 canary_run = await self.store.get_canary_run(job_id)
                 if (
                     canary_run is None
-                    or canary_run.status != "scheduled"
+                    or canary_run.status not in {"scheduled", "dispatched"}
                     or canary_run.node_id != node_id
                 ):
+                    return False
+                # K1: the schedule took the park slot; the claim must be for
+                # that reservation, exactly as a customer claim is.
+                reservation = await self.pull.park_reservation(node_id)
+                if reservation is None or reservation[0] != job_id:
                     return False
             elif (
                 record.status not in {"dispatched", "third_dispatched"}
@@ -2711,13 +2767,17 @@ class Coordinator:
         if not pushed:
             # The park ended between the key read and the enqueue: the job was
             # never offered to anyone, so it fails early and its hold is free.
-            if not verification:
+            if canary_run is not None:
+                await self.pull.release_park_reservation(job_id)
+            elif not verification:
                 await self.fail_pull_job(job_id, "pull_park_ended")
             return False
         if canary_run is not None:
             # The handoff is on the wire; the run is no longer claimable and a
-            # missing receipt is a transport failure, not a pass.
+            # missing receipt is a transport failure, not a pass. Give the
+            # slot back now: a canary is one execution, like a job.
             await self.store.update_canary_run(job_id, status="dispatched")
+            await self.pull.release_park_reservation(job_id)
             return True
         if verification:
             # Nothing to watch: a verification id has no job row to fail.
