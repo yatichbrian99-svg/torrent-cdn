@@ -107,6 +107,12 @@ victim's own key. An attacker with no control of the victim's node cannot cause
 that mismatch, so the *expected* value of the 3-owner farm drops from "one strike
 per disagreement" to "nothing, unless the victim is genuinely broken".
 
+Measured, C9/L4 900 s soak with the gate on, five aged owners, three cheaters
+and a colluding pair (`docs/tcdn-ai/evidence/C9_L4_detection_soak.md`): 8 canary
+mismatches, 3 confirmed failures, 3 strikes, 2 cheating nodes punished at
+109.4 s and 396.9 s, **0 honest nodes penalised** (19 honest nodes, faults 0,
+penalties 0, suspended 0). No honest node was convicted by a majority.
+
 Residual: a **selectively cheating** operator (forges customer outputs, answers
 canaries correctly) passes the canary and is convicted by the majority path
 only for models with no confirmed probe. That is the documented trade-off:
