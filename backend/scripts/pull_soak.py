@@ -971,27 +971,36 @@ def _worker_plan(args: argparse.Namespace, keys: list[str]) -> list[dict[str, An
 
 
 async def _seed_canaries(seed: Any, model: str) -> str:
-    """Register one confirmed known-answer probe for the stub model.
+    """Register two confirmed known-answer probes for the stub model.
 
     The stub backend is deterministic, so the accepted hash can be computed
     here exactly as an honest worker digests its stream: the echo text without
     separators. A cheater prepends ``forged[...]``, which is what the canary
     must catch without a majority (C8/V2b, V3).
+
+    Two probes, not one: a mismatch schedules a re-probe with a *different*
+    confirmed probe, and a registry holding only one can never confirm a
+    failure -- the L4 soak otherwise measured 11 cheater mismatches and 11
+    ``canary.no_alternate_probe`` rows, i.e. no strikes.
     """
-    prompt = "Reply with exactly: blue"
-    expected = hashlib.sha256(f"echo[{model}]: {prompt}".encode()).hexdigest()
-    await seed.coordinator.register_canary_probe(
-        model_id=model,
-        probe_id="soak-1",
-        messages=[{"role": "user", "content": prompt}],
-    )
-    for source in ("engine-a", "engine-b"):
-        await seed.coordinator.record_canary_observation(
+    prompts = ("blue", "green")
+    expected = ""
+    for index, word in enumerate(prompts, start=1):
+        prompt = f"Reply with exactly: {word}"
+        expected = hashlib.sha256(f"echo[{model}]: {prompt}".encode()).hexdigest()
+        probe_id = f"soak-{index}"
+        await seed.coordinator.register_canary_probe(
             model_id=model,
-            probe_id="soak-1",
-            output_sha256=expected,
-            source=source,
+            probe_id=probe_id,
+            messages=[{"role": "user", "content": prompt}],
         )
+        for source in ("engine-a", "engine-b"):
+            await seed.coordinator.record_canary_observation(
+                model_id=model,
+                probe_id=probe_id,
+                output_sha256=expected,
+                source=source,
+            )
     return expected
 
 
@@ -1024,6 +1033,26 @@ async def _owner_account(seed: Any, label: str) -> str:
         kind="credit_purchase",
     )
     return api_key
+
+
+async def _age_owners(seed: Any, seconds: int) -> int:
+    """Make every soak owner verified and old enough for the Sybil gate (L4).
+
+    The gate reads ``users.verified`` and ``ai_accounts.created_at``, so aging
+    the accounts here exercises the production eligibility query instead of
+    switching the gate off.
+    """
+    if seconds <= 0:
+        return 0
+    async with seed.pool.acquire() as conn:
+        await conn.execute("UPDATE users SET verified = TRUE")
+        await conn.execute(
+            """UPDATE ai_accounts
+               SET created_at = created_at - make_interval(secs => $1)""",
+            float(seconds),
+        )
+        row = await conn.fetchrow("SELECT COUNT(*) AS n FROM ai_accounts")
+    return int(row["n"])
 
 
 async def _nodes_by_owner(seed: Any) -> dict[str, int]:
@@ -1403,6 +1432,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         keys = [env.api_key]
         for owner_index in range(1, max(2, args.owners)):
             keys.append(await _owner_account(seed, label=f"owner-{owner_index}"))
+        if args.age_owners_seconds:
+            report["owners_aged"] = await _age_owners(seed, args.age_owners_seconds)
         plan = _worker_plan(args, keys)
         slots: list[WorkerSlot] = []
         for index, spot in enumerate(plan):
@@ -1642,6 +1673,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--drain-timeout", type=float, default=180.0)
     parser.add_argument("--verification-sample-pct", type=int, default=0)
     parser.add_argument("--owners", type=int, default=2)
+    parser.add_argument(
+        "--age-owners-seconds",
+        type=int,
+        default=0,
+        help="backdate every soak account so the Sybil owner gate admits it (L4)",
+    )
     parser.add_argument("--cheaters", type=int, default=0)
     parser.add_argument(
         "--canaries",
