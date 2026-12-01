@@ -65,6 +65,45 @@ from tests.test_ai_pull_worker import _register
 logger = logging.getLogger("pull_soak")
 #: Why the park request failed, by the worker's own view of the status line.
 PARK_ERRORS: Counter[str] = Counter()
+#: Receipt POST failures, split by job family and by the coordinator's answer.
+RECEIPT_FAILURES: Counter[str] = Counter()
+
+
+class ReceiptFailureLog(logging.Handler):
+    """Tally the worker's receipt-submission failures with their reason.
+
+    The workers are in-process asyncio tasks, so their warning lines never
+    reach ``ProcLogs`` (which drains the uvicorn pipes). Z2 could not be
+    root-caused from the C9 soaks precisely because the line carried only the
+    exception class: the status and the coordinator's stable code are what
+    tell an already-settled replay from a shadow id on the customer route.
+
+    The job family is derived from the id's role in the database after the run
+    (``verification_receipt_failures`` in the report); here the raw status and
+    code are what get counted. Only the code is parsed out of the body -- the
+    body itself is never stored.
+    """
+
+    MARKER = "receipt submission failed"
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return
+        if self.MARKER not in message:
+            return
+        status = "transport"
+        code = "unknown"
+        pieces = message.split("status=", 1)
+        if len(pieces) == 2:
+            digits = pieces[1].split(" ", 1)[0]
+            if digits.isdigit():
+                status = digits
+        head = message.split('"code": "', 1)
+        if len(head) == 2:
+            code = head[1].split('"', 1)[0] or code
+        RECEIPT_FAILURES[f"{status} {code}"] += 1
 
 
 class SoakPullWorker(PullWorker):
@@ -1460,6 +1499,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     logs = ProcLogs()
     for index, process in enumerate(env.procs):
         logs.watch(process, f"coordinator_{index}")
+    receipt_log = ReceiptFailureLog(level=logging.WARNING)
+    worker_logger = logging.getLogger("app.ai.worker")
+    worker_logger.addHandler(receipt_log)
     events: list[dict[str, Any]] = []
     samples: list[Sample] = []
     stats = ClientStats()
@@ -1604,6 +1646,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         report["worker_jobs"] = sum(slot.jobs for slot in slots)
         await logs.close()
         report["app_logs"] = logs.as_dict()
+        report["receipt_failures"] = dict(RECEIPT_FAILURES)
         report["chaos"] = events
         report["clients"] = stats.as_dict()
         report["failure_classes"] = {
@@ -1634,6 +1677,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         if args.cheaters or args.colluding_pairs:
             report["cheaters"] = await _cheater_report(seed, slots)
     finally:
+        worker_logger.removeHandler(receipt_log)
         await logs.close()
         try:
             await real._teardown(seed, env.clients, env.procs)
@@ -1705,6 +1749,9 @@ def _summary(report: dict[str, Any]) -> str:
         lines.append(f"park error x{count}: {reason}")
     lines.append(f"clients cancelled at drain timeout: {report['drain_timeout_hit']}")
     lines.append(f"app log lines: {report['app_logs']}")
+    lines.append(
+        f"receipt submission failures: {report.get('receipt_failures', {})}"
+    )
     for event in report["chaos"]:
         lines.append(f"chaos {event}")
     return "\n".join(lines)
