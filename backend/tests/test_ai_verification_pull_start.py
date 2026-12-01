@@ -44,6 +44,10 @@ async def _sampled_run(env) -> tuple[VerificationRecord, str]:
     )
     await env.ai.store.save_verification(record)
     await _put_park(env)
+    # C9/L1: the handoff is only accepted against the slot its scheduling held.
+    assert await env.pull.reserve_park(
+        env.node_id, "p1", record.verification_job_id, 60
+    )
     claimed = await env.ai.coordinator.claim_pull_job(
         env.node_id,
         record.verification_job_id,

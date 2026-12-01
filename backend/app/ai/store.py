@@ -1701,6 +1701,10 @@ VERIFICATION_LOST_STATUSES = frozenset(
         "no_alternate_endpoint",
         "daily_cap_reached",
         "skipped_nondeterministic",
+        # C9/L1: the sample could not hold the verifier's pull slot. It was
+        # never offered to anyone, so it is a lost sample with a reason, not a
+        # transport failure.
+        "lost_sample",
     }
 )
 

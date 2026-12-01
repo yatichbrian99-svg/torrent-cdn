@@ -156,8 +156,16 @@ class TicketService:
         max_tokens: int,
         max_price_micro: int,
         now: int | None = None,
+        ttl_seconds: int | None = None,
     ) -> tuple[dict[str, Any], PlacementTicket]:
+        """Sign one placement ticket.
+
+        ``ttl_seconds`` overrides the service default for a caller whose run is
+        handed over later than a customer job's (a verification sample waits for
+        the primary completion, C9/L1). Omitted, it is the service TTL.
+        """
         issued_at = int(now if now is not None else self._clock())
+        lifetime = self.ttl_seconds if ttl_seconds is None else int(ttl_seconds)
         payload = PlacementTicket(
             job_id=job_id,
             account_id=account_id,
@@ -172,7 +180,7 @@ class TicketService:
             else "standard",
             jti=crypto.new_session_nonce(),
             issued_at=issued_at,
-            expires_at=issued_at + self.ttl_seconds,
+            expires_at=issued_at + lifetime,
         ).model_dump(mode="json")
         document = self.keyring.sign(TICKET_DOMAIN, payload)
         return document, PlacementTicket(**payload)

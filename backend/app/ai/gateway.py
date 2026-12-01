@@ -971,6 +971,7 @@ class Gateway:
                 "no_alternate_endpoint",
                 "daily_cap_reached",
                 "skipped_nondeterministic",
+                "lost_sample",
             }:
                 return None
             if time.monotonic() >= deadline:

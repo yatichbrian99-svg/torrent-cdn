@@ -991,44 +991,65 @@ class Coordinator:
             )
             return
 
-        try:
-            selection = select_worker(
-                candidates,
-                replace(requirements, verification=True),
-                now=now,
-                exclude=frozenset({primary_node.node_id}),
-                exclude_owners=(
-                    frozenset({primary_node.owner_id})
-                    if primary_node.owner_id
-                    else frozenset()
-                ),
-            )
-        except NoEligibleWorker:
-            await self.store.save_verification(
-                VerificationRecord(
-                    job_id=job_id,
-                    account_id=account_id,
-                    primary_node_id=primary_node.node_id,
-                    verification_job_id=uuid.uuid4().hex,
-                    verification_node_id="",
-                    status="no_alternate_node",
-                    outcome="not_sampled",
-                    reason="no_alternate_node",
-                    created_at=now,
-                )
-            )
-            await self.store.audit(
-                "job.verification_skipped",
-                actor=account_id,
-                subject=job_id,
-                detail={"reason": "no_alternate_node", "model": request.model},
-            )
-            return
-
-        second = await self.store.get_node(selection.worker.node_id)
-        if second is None:  # pragma: no cover - the candidate came from the store
-            return
+        # C9/L1: a pull verifier's single park slot is taken for this sample at
+        # the moment it is chosen, and held until the gateway hands it over. A
+        # candidate whose park ended, or whose slot is already a customer job's,
+        # is skipped; if no candidate is left the sample is lost with a reason
+        # rather than scheduled against a node that can never receive it.
+        tried: set[str] = set()
+        blocked_reason = ""
         verification_job_id = uuid.uuid4().hex
+        while True:
+            try:
+                selection = select_worker(
+                    candidates,
+                    replace(requirements, verification=True),
+                    now=now,
+                    exclude=frozenset({primary_node.node_id}) | tried,
+                    exclude_owners=(
+                        frozenset({primary_node.owner_id})
+                        if primary_node.owner_id
+                        else frozenset()
+                    ),
+                )
+            except NoEligibleWorker:
+                await self.store.save_verification(
+                    VerificationRecord(
+                        job_id=job_id,
+                        account_id=account_id,
+                        primary_node_id=primary_node.node_id,
+                        verification_job_id=verification_job_id,
+                        verification_node_id="",
+                        status="lost_sample" if tried else "no_alternate_node",
+                        outcome="not_sampled",
+                        reason=(blocked_reason or "verification_slot_busy")
+                        if tried
+                        else "no_alternate_node",
+                        created_at=now,
+                    )
+                )
+                await self.store.audit(
+                    "job.verification_skipped",
+                    actor=account_id,
+                    subject=job_id,
+                    detail={
+                        "reason": (blocked_reason or "verification_slot_busy")
+                        if tried
+                        else "no_alternate_node",
+                        "model": request.model,
+                    },
+                )
+                return
+
+            second = await self.store.get_node(selection.worker.node_id)
+            if second is None:  # pragma: no cover - the candidate came from the store
+                return
+            blocked_reason = await self._hold_verification_slot(
+                second, verification_job_id
+            )
+            if not blocked_reason:
+                break
+            tried.add(second.node_id)
         ticket_document, _ticket = self.tickets.issue(
             job_id=verification_job_id,
             account_id=account_id,
@@ -1039,6 +1060,7 @@ class Coordinator:
             max_tokens=request.max_tokens,
             max_price_micro=quote.total_micro,
             now=now,
+            ttl_seconds=self._verification_ticket_lifetime(),
         )
         await self.store.save_verification(
             VerificationRecord(
@@ -1065,6 +1087,94 @@ class Coordinator:
                 "owner_unknown": selection.owner_unknown,
             },
         )
+
+    def _verification_ticket_lifetime(self) -> int:
+        """A sample's ticket outlives the customer job it waits behind (C9/L1)."""
+        return max(
+            int(self.settings.ticket_ttl_seconds),
+            int(self.settings.verification_ticket_ttl_seconds),
+        )
+
+    async def _hold_verification_slot(self, node: NodeRecord, run_id: str) -> str:
+        """Hold a pull verifier's single park slot for ``run_id`` (C9/L1).
+
+        Returns ``""`` when the slot is ours (or when the node is not a pull
+        node and has no slot to hold), otherwise the reason it could not be
+        taken. Holding the slot is what makes the lane real: a customer
+        placement can no longer take the worker between the sample being chosen
+        and the gateway handing it over, which is exactly how the C8 soak lost
+        309 of 489 samples as ``verification_transport_failed``.
+        """
+        if self.pull is None or node.transport != "pull":
+            return ""
+        try:
+            park = await self.pull.current_park(node.node_id)
+        except UnavailableError:
+            return "verification_store_unavailable"
+        if park is None:
+            return "verification_no_park"
+        try:
+            held = await self.pull.reserve_park(
+                node.node_id,
+                str(park["park_id"]),
+                run_id,
+                int(self.settings.verification_reservation_ttl_seconds),
+            )
+        except UnavailableError:
+            return "verification_store_unavailable"
+        return "" if held else "verification_slot_busy"
+
+    async def _ensure_verification_slot(self, node: NodeRecord, run_id: str) -> str:
+        """Re-hold the slot at dispatch time, after a possible re-park (C9/L1)."""
+        if self.pull is None or node.transport != "pull":
+            return ""
+        held = await self.pull.park_reservation(node.node_id)
+        park = await self.pull.current_park(node.node_id)
+        if (
+            held is not None
+            and held[0] == run_id
+            and park is not None
+            and held[1] == str(park["park_id"])
+        ):
+            return ""
+        if held is not None and held[0] == run_id:
+            # The worker re-parked after the sample was scheduled: the old hold
+            # names a queue nobody reads any more, so take the current park.
+            await self.pull.release_park_reservation(run_id)
+        return await self._hold_verification_slot(node, run_id)
+
+    async def _release_verification_slots(
+        self, record: VerificationRecord | None
+    ) -> None:
+        """Give back every park slot a verification record was holding (L1)."""
+        if record is None or self.pull is None:
+            return
+        run_ids = [record.verification_job_id, record.tertiary_job_id or ""]
+        run_ids.extend(str(run.get("job_id") or "") for run in record.extra_runs)
+        for run_id in run_ids:
+            if run_id:
+                await self.pull.release_park_reservation(run_id)
+
+    async def _lose_verification_sample(self, job_id: str, reason: str) -> None:
+        """Record a sample that could not hold the verification lane (C9/L1).
+
+        Terminal, but not a transport failure: the run was never offered to
+        anyone, so the coverage report counts a lost sample with a reason and
+        no node is penalised.
+        """
+        record = await self.store.get_verification(job_id)
+        await self.store.update_verification(
+            job_id,
+            status="lost_sample",
+            reason=reason[:48],
+            completed_at=int(self.clock()),
+        )
+        await self.store.audit(
+            "job.verification_lost",
+            subject=job_id,
+            detail={"reason": reason[:300]},
+        )
+        await self._release_verification_slots(record)
 
     async def _claim_verification_slot(self, now: int) -> bool:
         """Take one slot from the shared per-UTC-day dispatch budget.
@@ -1109,6 +1219,14 @@ class Coordinator:
         node = await self.store.get_node(record.verification_node_id)
         if node is None or (not node.endpoint and node.transport != "pull"):
             await self.store.update_verification(job_id, status="no_alternate_endpoint")
+            return None
+        # C9/L1: the handoff only happens while the verifier's slot is held for
+        # this run. A re-parked worker is re-held here; a slot a customer job
+        # owns (or a park that ended) loses the sample instead of handing it to
+        # a queue nobody reads.
+        lost = await self._ensure_verification_slot(node, record.verification_job_id)
+        if lost:
+            await self._lose_verification_sample(job_id, lost)
             return None
         await self.store.update_verification(job_id, status="dispatched")
         await self.store.audit(
@@ -1318,6 +1436,7 @@ class Coordinator:
             "no_alternate_node",
             "no_alternate_endpoint",
             "dispatch_failed",
+            "lost_sample",
         }:
             return {"status": record.status, "outcome": record.outcome}
         primary_receipt = await self.store.get_receipt(record.job_id)
@@ -1515,6 +1634,10 @@ class Coordinator:
                     job_id, status="dispatch_failed", reason="extra_node_gone"
                 )
                 return None
+            lost = await self._ensure_verification_slot(node, str(run["job_id"]))
+            if lost:
+                await self._lose_verification_sample(job_id, lost)
+                return None
             extra_runs = [dict(item) for item in record.extra_runs]
             extra_runs[index] = {**extra_runs[index], "dispatched": True}
             await self.store.update_verification(
@@ -1550,6 +1673,10 @@ class Coordinator:
             await self.store.update_verification(
                 record.job_id, status="dispatch_failed", reason="tertiary_node_gone"
             )
+            return None
+        lost = await self._ensure_verification_slot(node, record.tertiary_job_id)
+        if lost:
+            await self._lose_verification_sample(record.job_id, lost)
             return None
         await self.store.update_verification(record.job_id, status="third_dispatched")
         await self.store.audit(
@@ -1625,24 +1752,35 @@ class Coordinator:
                 for node in (primary, second)
                 if node is not None and node.owner_id
             }
-            selection = select_worker(
-                candidates,
-                Requirements(
-                    model=job.model,
-                    vram_gb=model.required_vram_gb if model is not None else None,
-                    via_gateway=True,
-                    verification=True,
-                ),
-                now=now,
-                exclude=frozenset(
-                    {record.primary_node_id, record.verification_node_id}
-                ),
-                exclude_owners=frozenset(owners),
-            )
-            third = await self.store.get_node(selection.worker.node_id)
-            if third is None:  # pragma: no cover - the candidate came from the store
-                return False
+            # C9/L1: the tie-breaker holds its chosen pull node's park slot too,
+            # or it would be handed to a queue another job already took.
+            tried: set[str] = set()
             tertiary_job_id = uuid.uuid4().hex
+            while True:
+                selection = select_worker(
+                    candidates,
+                    Requirements(
+                        model=job.model,
+                        vram_gb=model.required_vram_gb if model is not None else None,
+                        via_gateway=True,
+                        verification=True,
+                    ),
+                    now=now,
+                    exclude=frozenset(
+                        {record.primary_node_id, record.verification_node_id}
+                    )
+                    | tried,
+                    exclude_owners=frozenset(owners),
+                )
+                third = await self.store.get_node(selection.worker.node_id)
+                if (
+                    third is None
+                ):  # pragma: no cover - the candidate came from the store
+                    return False
+                blocked = await self._hold_verification_slot(third, tertiary_job_id)
+                if not blocked:
+                    break
+                tried.add(third.node_id)
             ticket_document, _ticket = self.tickets.issue(
                 job_id=tertiary_job_id,
                 account_id=record.account_id,
@@ -1653,6 +1791,7 @@ class Coordinator:
                 max_tokens=job.max_tokens,
                 max_price_micro=job.max_price_micro or 0,
                 now=now,
+                ttl_seconds=self._verification_ticket_lifetime(),
             )
             await self.store.update_verification(
                 record.job_id,
@@ -1767,22 +1906,31 @@ class Coordinator:
                 node = await self.store.get_node(node_id) if node_id else None
                 if node is not None and node.owner_id:
                     used_owners.add(str(node.owner_id))
-            selection = select_worker(
-                candidates,
-                Requirements(
-                    model=job.model,
-                    vram_gb=model.required_vram_gb if model is not None else None,
-                    via_gateway=True,
-                    verification=True,
-                ),
-                now=now,
-                exclude=frozenset(used),
-                exclude_owners=frozenset(used_owners),
-            )
-            extra = await self.store.get_node(selection.worker.node_id)
-            if extra is None:  # pragma: no cover - the candidate came from the store
-                return False
+            # C9/L1: each extra execution holds its pull node's slot as well.
+            tried: set[str] = set()
             extra_job_id = uuid.uuid4().hex
+            while True:
+                selection = select_worker(
+                    candidates,
+                    Requirements(
+                        model=job.model,
+                        vram_gb=model.required_vram_gb if model is not None else None,
+                        via_gateway=True,
+                        verification=True,
+                    ),
+                    now=now,
+                    exclude=frozenset(used) | tried,
+                    exclude_owners=frozenset(used_owners),
+                )
+                extra = await self.store.get_node(selection.worker.node_id)
+                if (
+                    extra is None
+                ):  # pragma: no cover - the candidate came from the store
+                    return False
+                blocked = await self._hold_verification_slot(extra, extra_job_id)
+                if not blocked:
+                    break
+                tried.add(extra.node_id)
             ticket_document, _ticket = self.tickets.issue(
                 job_id=extra_job_id,
                 account_id=record.account_id,
@@ -1793,6 +1941,7 @@ class Coordinator:
                 max_tokens=job.max_tokens,
                 max_price_micro=job.max_price_micro or 0,
                 now=now,
+                ttl_seconds=self._verification_ticket_lifetime(),
             )
             runs = [dict(run) for run in record.extra_runs]
             runs.append(
@@ -2283,6 +2432,8 @@ class Coordinator:
             subject=job_id,
             detail={"reason": reason[:300]},
         )
+        # C9/L1: the sample is over, so its hold on the verifier's slot is too.
+        await self._release_verification_slots(record)
 
     # ── Redis failure signalling (the paths fail closed; say so) ───────────
 
@@ -2739,6 +2890,24 @@ class Coordinator:
             # a worker fault, so no start-window strike (C7/B3).
             await self.fail_pull_job(job_id, "pull_claim_miss_park_ended")
             return False
+        if verification and canary_run is None and node.transport == "pull":
+            # C9/L1: a sample is handed over only against the slot its own
+            # scheduling held. Without that check a verification could be
+            # pushed into a park another job reserved.
+            held = await self.pull.park_reservation(node_id)
+            if held is None or held[0] != job_id:
+                self.pull.metrics.record_claim_miss()
+                await self.store.audit(
+                    "pull.claim_miss",
+                    actor="coordinator",
+                    subject=job_id,
+                    detail={
+                        "reason": "verification_reservation_missing",
+                        "node_id": node_id,
+                    },
+                )
+                return False
+            reservation = held
         if reservation is not None and str(park.get("park_id") or "") != reservation[1]:
             # The node re-parked after this job reserved its previous park, so
             # the queue this job would push to no longer exists.
@@ -2780,7 +2949,10 @@ class Coordinator:
             await self.pull.release_park_reservation(job_id)
             return True
         if verification:
-            # Nothing to watch: a verification id has no job row to fail.
+            # Nothing to watch: a verification id has no job row to fail. The
+            # worker holds the handoff, so the slot is no longer ours (C9/L1).
+            if canary_run is None:
+                await self.pull.release_park_reservation(job_id)
             return True
         # The handoff is delivered: the park the reservation named has been
         # consumed by this worker, so the slot is no longer "held for this

@@ -74,4 +74,6 @@ def test_every_terminal_failure_is_a_lost_sample():
         "no_alternate_endpoint",
         "daily_cap_reached",
         "skipped_nondeterministic",
+        # C9/L1: no slot in the verification lane is a lost sample too.
+        "lost_sample",
     }

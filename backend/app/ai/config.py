@@ -346,6 +346,16 @@ class AISettings(BaseSettings):
     #: owner majority (primary + verifier + up to three more). Every extra run
     #: is platform-paid and counts against ``verification_daily_cap``.
     verification_max_executions: int = Field(default=5, ge=2, le=5)
+    # ── Verification lane (C9/L1) ───────────────────────────────────────────
+    # A sampled run is dispatched only after the primary completion, so its
+    # signed ticket must outlive the customer's own job, not the 120 s a
+    # customer ticket needs. Issued once, used once, never reached by a client.
+    verification_ticket_ttl_seconds: int = Field(default=300, ge=30, le=900)
+    #: How long a chosen pull verifier's single park slot is held for the sample
+    #: between scheduling and handoff. The lane is one handoff per parked worker
+    #: (the same slot a customer job takes), so a sample that cannot hold a slot
+    #: is ``lost_sample`` rather than a transport failure.
+    verification_reservation_ttl_seconds: int = Field(default=120, ge=30, le=900)
     # ── Operator gate (C8/V4) ──────────────────────────────────────────────
     # An owner counts as a distinct vote only when the account has a verified
     # email and is at least this old. A fresh inbox farm therefore cannot own
