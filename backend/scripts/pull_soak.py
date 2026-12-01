@@ -1257,6 +1257,65 @@ async def _sampler(
 # ── database report ─────────────────────────────────────────────────────────
 
 
+#: The ledger kinds a settled customer job produces. Exactly one row per
+#: (job, kind) is correct; a second row means the job was settled twice.
+CUSTOMER_SETTLEMENT_KINDS = ("job_compute", "job_seeder", "job_platform")
+
+
+async def duplicate_counts(conn: Any) -> dict[str, int]:
+    """Split duplicated ledger rows into money bugs and expected re-runs.
+
+    A customer job is executed once, so its settlement postings must be unique
+    per kind and its compute must be paid to exactly one node. A verification
+    sample, by contrast, is re-executed on purpose: a targeted canary, a
+    third verifier or an extra run each pay ``verification_compute`` under the
+    *customer's* job id with its own ``verification:{run}:compute`` key, to a
+    different verifier. Grouping by ``(job_id, kind)`` alone therefore reported
+    every extra verifier as a duplicate execution (C9 printed 20); the two
+    cases are counted separately here and only the customer one is a failure.
+    """
+    customer = await conn.fetchrow(
+        """SELECT COUNT(*) AS n FROM (
+               SELECT job_id FROM ai_ledger_entries
+               WHERE job_id IS NOT NULL AND kind = ANY($1::text[])
+               GROUP BY job_id, kind HAVING COUNT(*) > 1) g""",
+        list(CUSTOMER_SETTLEMENT_KINDS),
+    )
+    split_paid = await conn.fetchrow(
+        """SELECT COUNT(*) AS n FROM (
+               SELECT job_id FROM ai_ledger_entries
+               WHERE job_id IS NOT NULL AND kind = 'job_compute'
+               GROUP BY job_id HAVING COUNT(DISTINCT credit_account) > 1) g"""
+    )
+    verification = await conn.fetchrow(
+        """SELECT COUNT(*) AS jobs, COALESCE(SUM(n), 0) AS postings FROM (
+               SELECT job_id, COUNT(*) AS n FROM ai_ledger_entries
+               WHERE job_id IS NOT NULL AND kind = 'verification_compute'
+               GROUP BY job_id HAVING COUNT(*) > 1) g"""
+    )
+    receipts = await conn.fetchrow(
+        """SELECT COUNT(*) AS n FROM (
+               SELECT job_id FROM ai_receipts
+               GROUP BY job_id, kind HAVING COUNT(*) > 1) g"""
+    )
+    return {
+        "customer_duplicate_executions": int(customer["n"]),
+        "customer_split_paid_jobs": int(split_paid["n"]),
+        "verification_reexecutions": int(verification["jobs"]),
+        "verification_reexecution_postings": int(verification["postings"]),
+        "duplicate_receipts": int(receipts["n"]),
+    }
+
+
+def duplicate_gate(counts: dict[str, int]) -> bool:
+    """True only when no customer job was executed or paid twice."""
+    return (
+        counts["customer_duplicate_executions"] == 0
+        and counts["customer_split_paid_jobs"] == 0
+        and counts["duplicate_receipts"] == 0
+    )
+
+
 async def _db_report(
     pool: Any, *, sweep_ttl: int, pull_redis_url: str
 ) -> dict[str, Any]:
@@ -1305,15 +1364,7 @@ async def _db_report(
             """SELECT COUNT(*) AS n, COALESCE(SUM(amount_micro), 0) AS total
                FROM ai_holds WHERE status = 'open'"""
         )
-        duplicate_ledger = await conn.fetch(
-            """SELECT job_id, kind, COUNT(*) AS n
-               FROM ai_ledger_entries WHERE job_id IS NOT NULL
-               GROUP BY job_id, kind HAVING COUNT(*) > 1 LIMIT 20"""
-        )
-        duplicate_receipts = await conn.fetch(
-            """SELECT job_id, kind, COUNT(*) AS n
-               FROM ai_receipts GROUP BY job_id, kind HAVING COUNT(*) > 1 LIMIT 20"""
-        )
+        counts = await duplicate_counts(conn)
         ledger = await conn.fetchrow(
             """SELECT COUNT(*) AS entries,
                       COALESCE(SUM(amount_micro), 0) AS total,
@@ -1338,8 +1389,14 @@ async def _db_report(
         "settled_micro": int(settled["total"]),
         "open_holds": int(hold["n"]),
         "open_hold_micro": int(hold["total"]),
-        "duplicate_executions": [dict(row) for row in duplicate_ledger]
-        + [dict(row) for row in duplicate_receipts],
+        "customer_duplicate_executions": counts["customer_duplicate_executions"],
+        "customer_split_paid_jobs": counts["customer_split_paid_jobs"],
+        "verification_reexecutions": counts["verification_reexecutions"],
+        "verification_reexecution_postings": counts[
+            "verification_reexecution_postings"
+        ],
+        "duplicate_receipts": counts["duplicate_receipts"],
+        "duplicate_gate": duplicate_gate(counts),
         "ledger_entries": int(ledger["entries"]),
         "ledger_micro": int(ledger["total"]),
         "ledger_accounts": int(ledger["accounts"]),
@@ -1613,7 +1670,16 @@ def _summary(report: dict[str, Any]) -> str:
         f"jobs by status: {db['jobs_by_status']}",
         f"settled {db['settled_jobs']} for {db['settled_micro']} micro",
         f"open holds after sweep: {db['open_holds']} ({db['open_hold_micro']} micro)",
-        f"duplicate executions: {len(db['duplicate_executions'])}",
+        (
+            f"customer duplicate executions: {db['customer_duplicate_executions']} "
+            f"(split-paid jobs: {db['customer_split_paid_jobs']}, "
+            f"duplicate receipts: {db['duplicate_receipts']})"
+        ),
+        (
+            f"verification re-executions: {db['verification_reexecutions']} jobs "
+            f"/ {db['verification_reexecution_postings']} paid runs (expected)"
+        ),
+        f"duplicate gate: {'PASS' if db['duplicate_gate'] else 'FAIL'}",
         f"sweep passes={db['sweep']['passes']} expired={db['sweep']['expired']}",
         f"ledger invariants: {'PASS' if invariants['ok'] else 'FAIL'} ({failed_checks})",
         (
@@ -1710,7 +1776,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2) if args.json else _summary(report))
-    return 0 if report["ledger_invariants"]["ok"] else 1
+    ok = (
+        report["ledger_invariants"]["ok"]
+        and report["database_report"]["duplicate_gate"]
+    )
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
