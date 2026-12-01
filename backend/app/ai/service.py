@@ -2237,6 +2237,49 @@ class Coordinator:
             )
         return None
 
+    async def schedule_conviction_canary(
+        self, node_id: str, *, model_id: str | None, job_id: str
+    ) -> bool:
+        """Queue a known-answer probe because a majority disagreed (C9/L2).
+
+        The conviction rule: three agreeing owners are evidence that a fourth
+        output is wrong, but they can also be three colluding accounts. The
+        strike is therefore withheld until a canary -- accepted by two
+        independent trusted engines -- confirms this node cannot reproduce a
+        known answer. False means no confirmed probe exists for the model, and
+        the caller falls back to the lower-confidence majority strike.
+        """
+        if not model_id:
+            return False
+        node = await self.store.get_node(node_id)
+        if node is None or node.suspended:
+            return False
+        probes = [
+            probe
+            for probe in await self.store.list_canary_probes(model_id)
+            if probe.confirmed
+        ]
+        if not probes:
+            return False
+        run = await self._issue_canary_run(
+            node,
+            random.choice(probes),
+            attempt=1,
+            parent_job_id=job_id,
+            reason="conviction",
+            require_park=False,
+        )
+        await self.store.audit(
+            "canary.conviction_queued",
+            subject=node_id,
+            detail={
+                "job_id": job_id,
+                "model": model_id,
+                "queued": run is not None,
+            },
+        )
+        return True
+
     async def _issue_canary_run(
         self,
         node: NodeRecord,
@@ -2245,7 +2288,14 @@ class Coordinator:
         attempt: int,
         parent_job_id: str | None,
         reason: str,
+        require_park: bool = True,
     ) -> dict[str, Any] | None:
+        """Save one canary run, reserving its slot when the node is parked.
+
+        ``require_park=False`` (C9/L2) is for a conviction probe: the verdict
+        that queued it is already in, so the run is saved as ``scheduled`` and
+        the periodic dispatch hands it over as soon as the node has a slot.
+        """
         now = int(self.clock())
         # K1: a canary takes the same atomic park reservation as a customer
         # job. Without it the window between "this node is parked" and "push
@@ -2260,8 +2310,10 @@ class Coordinator:
                     subject=node.node_id,
                     detail={"reason": "not_parked", "probe_id": probe.probe_id},
                 )
-                return None
-            reserved_park_id = str(park["park_id"])
+                if require_park:
+                    return None
+            else:
+                reserved_park_id = str(park["park_id"])
         job_id = uuid.uuid4().hex
         if self.pull is not None and reserved_park_id is not None:
             ttl = (
@@ -2371,6 +2423,18 @@ class Coordinator:
                 completed_at=int(self.clock()),
             )
             return None
+        if self.pull is not None and node.transport == "pull":
+            # A conviction canary may have been queued while the node had no
+            # park; take its slot now, or leave the run scheduled for the next
+            # sweep. Never dispatch into a queue nobody reads (C9/L1).
+            lost = await self._ensure_verification_slot(node, job_id)
+            if lost:
+                await self.store.audit(
+                    "canary.deferred",
+                    subject=node.node_id,
+                    detail={"reason": lost, "job_id": job_id},
+                )
+                return None
         await self.store.update_canary_run(job_id, status="dispatched")
         await self.store.audit(
             "canary.dispatched",
@@ -4548,6 +4612,21 @@ class Coordinator:
             eligible_owners=trusted,
         )
         for node_id in outcome.faulty_nodes:
+            # C9/L2: a majority convicts, a canary confirms. The strike is
+            # withheld while the known-answer probe is queued, because the
+            # three agreeing owners may be three accounts of one operator; only
+            # a confirmed canary mismatch (two trusted engines) can prove this
+            # node's output wrong. A model with no confirmed probe keeps the
+            # lower-confidence majority strike.
+            if await self.schedule_conviction_canary(
+                node_id, model_id=model_id, job_id=job_id
+            ):
+                await self.store.audit(
+                    "node.verification_conviction_pending",
+                    subject=node_id,
+                    detail={"job_id": job_id, "model": model_id},
+                )
+                continue
             await self._record_verification_failure(
                 node_id,
                 kind="majority",
