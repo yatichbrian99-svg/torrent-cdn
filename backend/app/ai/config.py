@@ -356,6 +356,11 @@ class AISettings(BaseSettings):
     #: (the same slot a customer job takes), so a sample that cannot hold a slot
     #: is ``lost_sample`` rather than a transport failure.
     verification_reservation_ttl_seconds: int = Field(default=120, ge=30, le=900)
+    #: How long the dispatch waits for its chosen pull verifier to be free. The
+    #: verifier is chosen while parked, but it may take a customer job or let its
+    #: park expire before the primary finishes; it re-parks within seconds and
+    #: its ticket is still valid, so waiting is cheaper than losing the sample.
+    verification_slot_wait_seconds: float = Field(default=3.0, gt=0, le=30)
     # ── Operator gate (C8/V4) ──────────────────────────────────────────────
     # An owner counts as a distinct vote only when the account has a verified
     # email and is at least this old. A fresh inbox farm therefore cannot own
