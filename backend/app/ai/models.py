@@ -359,6 +359,22 @@ class SettlementResponse(_Strict):
     reason: str | None = None
 
 
+class VerificationReceiptResponse(_Strict):
+    """What a receipt for a verification run gets back.
+
+    A verification run reports on the customer receipt route because the wire
+    must not tell the run apart from a customer job (C9/X4). Nothing settles
+    and no customer money moves, so the answer carries the comparison state
+    and the verifier's payout instead of a settlement.
+    """
+
+    status: str
+    outcome: str | None = None
+    faulty_nodes: list[str] = Field(default_factory=list)
+    payout_micro: int = 0
+    reason: str | None = None
+
+
 # ── attestation ─────────────────────────────────────────────────────────────
 
 

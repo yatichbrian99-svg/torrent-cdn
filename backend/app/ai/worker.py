@@ -56,6 +56,24 @@ logger = logging.getLogger(__name__)
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 MAX_MESSAGE_CHARS = 200_000
+#: How much of a coordinator error body a failed-receipt warning may carry.
+RECEIPT_FAILURE_BODY_CHARS = 200
+
+
+def receipt_failure_detail(exc: Exception) -> str:
+    """Describe *why* a receipt POST failed, for the operator log.
+
+    ``httpx.HTTPStatusError.__str__`` is the request and the status line; the
+    coordinator's stable error code lives in the response body, and that code
+    (``unknown_job``, ``duplicate_receipt``, ``job_failed``) is the whole
+    diagnosis. Bodies are bounded and no prompt or key material is ever in
+    them -- the error handler echoes codes, never values.
+    """
+    response = getattr(exc, "response", None)
+    if response is None:
+        return ""
+    body = response.text[:RECEIPT_FAILURE_BODY_CHARS]
+    return f" status={response.status_code} body={body!r}"
 
 
 class InferenceBackend(Protocol):
@@ -604,7 +622,16 @@ class WorkerAgent:
                     receipt, coordinator_url=coordinator_url, api_key=api_key
                 )
             except Exception as exc:  # the SDK ack can still settle after a retry
-                logger.warning("receipt submission failed: %s", type(exc).__name__)
+                # The status and the coordinator's stable error code are what
+                # turn this warning into a diagnosis; the old line printed the
+                # exception class alone and left every soak with an
+                # unexplained "HTTPStatusError".
+                logger.warning(
+                    "receipt submission failed for job %s: %s%s",
+                    receipt_payload.get("job_id"),
+                    type(exc).__name__,
+                    receipt_failure_detail(exc),
+                )
         yield encode_frame(FINAL_FRAME, canonical_json(receipt))
 
     def transcript_for(self, job_id: str) -> list[TranscriptRecord]:

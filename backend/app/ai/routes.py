@@ -19,7 +19,7 @@ import json
 import logging
 import random
 import time
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, Response
@@ -60,6 +60,7 @@ from .models import (
     SignedEnvelope,
     TicketResponse,
     UsageResponse,
+    VerificationReceiptResponse,
 )
 from .ratelimit import TokenBucketLimiter
 from .service import AuthContext, Coordinator
@@ -269,13 +270,17 @@ async def create_placement(
 # ── receipts / acks ─────────────────────────────────────────────────────────
 
 
-@router.post("/jobs/{job_id}/receipt", response_model=SettlementResponse)
+# The body is the settlement for a customer job and the run's own result for a
+# verification or a canary: all three report on this one route because the wire
+# must not tell them apart (C9/X4). No single response model fits all three, so
+# the payload is returned as-is.
+@router.post("/jobs/{job_id}/receipt", response_model=None)
 async def submit_receipt(
     job_id: str,
     envelope: SignedEnvelope,
     coordinator: Annotated[Coordinator, Depends(get_coordinator)],
     _limit: Annotated[None, Depends(enforce_body_size)],
-) -> SettlementResponse:
+) -> Any:
     if envelope.payload.get("job_id") != job_id:
         raise ValidationError(
             "receipt job_id does not match the path", code="job_mismatch"

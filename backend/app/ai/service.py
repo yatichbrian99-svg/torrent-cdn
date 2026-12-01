@@ -74,6 +74,7 @@ from .models import (
     TicketResponse,
     UsageRecord,
     UsageResponse,
+    VerificationReceiptResponse,
     WorkerRegistrationPayload,
     parse_signed_payload,
 )
@@ -2474,13 +2475,21 @@ class Coordinator:
             raise ReceiptError(
                 "canary receipt is missing output_sha256", code="bad_receipt"
             )
-        if run.output_sha256 is not None and not crypto.constant_time_eq(
-            run.output_sha256, digest
-        ):
-            raise ConflictError(
-                "a different canary receipt already exists for this job",
-                code="duplicate_receipt",
-            )
+        if run.output_sha256 is not None:
+            if not crypto.constant_time_eq(run.output_sha256, digest):
+                raise ConflictError(
+                    "a different canary receipt already exists for this job",
+                    code="duplicate_receipt",
+                )
+            # The same receipt arrives twice: the worker posts it over HTTP and
+            # the gateway also reads it from the frame stream. The verdict is
+            # already recorded; re-running it would schedule a second re-probe
+            # and add strike weight twice, so answer with what is on record.
+            return {
+                "status": "replay",
+                "recorded": run.status,
+                "node_id": node.node_id,
+            }
         probe = await self.store.get_canary_probe(run.model_id, run.probe_id)
         now = int(self.clock())
         if probe is None:  # pragma: no cover - the run was issued from a probe
@@ -3555,7 +3564,9 @@ class Coordinator:
 
     # ── receipts and settlement ────────────────────────────────────────────
 
-    async def submit_receipt(self, envelope: SignedEnvelope) -> SettlementResponse:
+    async def submit_receipt(
+        self, envelope: SignedEnvelope
+    ) -> SettlementResponse | VerificationReceiptResponse | dict[str, Any]:
         payload = envelope.payload
         node_id = payload.get("node_id")
         if not isinstance(node_id, str):
@@ -3585,6 +3596,38 @@ class Coordinator:
             raise ReceiptError("receipt is missing job_id")
         job = await self.store.get_job(job_id)
         if job is None:
+            # A verification run's receipt arrives on this route too: the wire
+            # must not tell the run apart from a customer job (C9/X4), so the
+            # coordinator, not the worker, decides which ledger it belongs to.
+            # A shadow id has no ``ai_jobs`` row, only a verification record.
+            if await self.store.get_verification_by_shadow(job_id) is not None:
+                return VerificationReceiptResponse(
+                    **await self.submit_verification_receipt(envelope)
+                )
+            # A known-answer probe is a run on this transport too, with no
+            # customer row either -- the source of the C10/Z2 soak's remaining
+            # 7 `404 unknown_job` lines. It is acknowledged but *not* consumed
+            # here: the canary's verdict can schedule a re-probe with the
+            # plaintext, which only the gateway holding this run's stream can
+            # dispatch. The frame path is authoritative for it, exactly as it
+            # is for a verification run that arrives over the same wire.
+            canary_run = await self.store.get_canary_run(job_id)
+            if canary_run is not None:
+                # Acknowledge the first delivery and mark the run so the same
+                # receipt arriving a second time (worker HTTP post + gateway
+                # frame read) is reported as a replay instead of being
+                # processed twice. The run's output hash stays untouched here,
+                # so the frame path remains authoritative for the verdict.
+                if canary_run.reason == "http_acknowledged":
+                    return {
+                        "status": "replay",
+                        "recorded": canary_run.status,
+                        "node_id": canary_run.node_id,
+                    }
+                await self.store.update_canary_run(
+                    job_id, reason="http_acknowledged"
+                )
+                return {"status": "accepted", "deferred": "frame_stream"}
             raise NotFoundError("unknown job")
         await self._note_undispatched_verification(job_id)
         if job.status == "settled":
