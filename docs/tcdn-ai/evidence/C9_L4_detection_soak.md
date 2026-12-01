@@ -83,7 +83,8 @@ Honest side: `{"nodes": 19, "faults": 0, "suspended": 0, "penalties": 0,
   canary lands on it; with 24 nodes and one probe per dispatch round, coverage
   is probabilistic. Raising `canary_dispatch_batch` or lowering the interval
   trades cost for speed.
-* Coverage is still the weak link under saturation: 352 of 752 samples completed
-  (46.8 %), 330 were `lost_sample` because no free park slot could be held. The
+* Coverage is still the weak link under saturation: 352 of 745 samples completed
+  (47.2 %; the rest is 53 dispatch_failed and 8 still scheduled), 330 were
+  `lost_sample` because no free park slot could be held. The
   lane is one handoff per parked worker (L1), and at 24 clients/12 parks a
   sample competes with customer traffic for the same slots.
