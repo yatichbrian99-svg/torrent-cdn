@@ -1357,6 +1357,7 @@ class Coordinator:
         record = await self.store.get_verification(job_id)
         if record is None or record.status != "scheduled" or not record.ticket:
             return None
+        ticket = record.ticket
         node = await self.store.get_node(record.verification_node_id)
         if node is None or (not node.endpoint and node.transport != "pull"):
             await self.store.update_verification(job_id, status="no_alternate_endpoint")
@@ -1375,8 +1376,11 @@ class Coordinator:
                 )
                 if replacement is not None:
                     node = replacement
-                    record = await self.store.get_verification(job_id) or record
-                    lost = ""
+                    refreshed = await self.store.get_verification(job_id)
+                    if refreshed is not None and refreshed.ticket:
+                        record = refreshed
+                        ticket = refreshed.ticket
+                        lost = ""
         if lost:
             await self._lose_verification_sample(job_id, lost)
             return None
@@ -1394,7 +1398,7 @@ class Coordinator:
             record,
             node=node,
             verification_job_id=record.verification_job_id,
-            ticket=record.ticket,
+            ticket=ticket,
         )
 
     @staticmethod
