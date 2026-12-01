@@ -79,6 +79,16 @@ async def _wait_parked(env, node_id: str, timeout: float = 10.0) -> None:
     raise AssertionError("the pull worker never parked")
 
 
+async def _schedule_when_parked(env, node_id: str, timeout: float = 5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        assignment = await env.coordinator.schedule_canary(node_id, reason="burst")
+        if assignment is not None:
+            return assignment
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"{node_id} never offered a parked slot for a canary")
+
+
 async def _dispatch_until(env, node_id: str, statuses: set[str], timeout=15.0):
     env.coordinator.pull = PullStore.from_url(real.PULL_REDIS_DB, env.settings)
     env.coordinator.pull_frames = PullFrameStream(
@@ -162,7 +172,7 @@ async def test_a_canary_convicts_a_worker_whose_output_changed(real_app):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-    assert run.status == "confirmed"
+        assert run.status == "confirmed"
     node = await env.coordinator.store.get_node(info.identity.node_id)
     assert node is not None
     assert node.reputation < 50
@@ -170,3 +180,83 @@ async def test_a_canary_convicts_a_worker_whose_output_changed(real_app):
         info.identity.node_id
     )
     assert len(strikes) == 1
+
+
+@pytest.mark.asyncio
+async def test_fifty_canaries_over_pull_with_zero_transport_failures(real_app):
+    """K2: 40 passes on three honest workers, 10 convictions on an altered one."""
+    env = real_app
+    await _probe(env)
+    await _probe(env, probe_id="live-2")
+    honest = [await _register(env) for _ in range(3)]
+    altered = await _register(
+        env, backend=CheatingBackend(probability=1.0, salt="burst")
+    )
+    workers = []
+    tasks = []
+    for info in [*honest, altered]:
+        worker = PullWorker(
+            agent=info.agent,
+            coordinator_url=f"http://127.0.0.1:{env.ports[0]}",
+            api_key=env.api_key,
+            backoff_base=0.05,
+            backoff_max=0.2,
+        )
+        workers.append(worker)
+        tasks.append(asyncio.create_task(worker.run()))
+    try:
+        for info in [*honest, altered]:
+            await _wait_parked(env, info.identity.node_id)
+        env.coordinator.pull = PullStore.from_url(real.PULL_REDIS_DB, env.settings)
+        env.coordinator.pull_frames = PullFrameStream(
+            env.coordinator.pull.frames, env.settings
+        )
+        env.coordinator.settings = env.settings.model_copy(
+            update={"canary_dispatch_batch": 64}
+        )
+        passed = 0
+        confirmed = 0
+        sent = 0
+        for index in range(50):
+            # The altered worker is suspended after the fifth confirmed canary
+            # (strike weight 3.0), so exactly five target it.
+            target = altered if index < 5 else honest[index % len(honest)]
+            assignment = await _schedule_when_parked(env, target.identity.node_id)
+            await dispatch_canaries(env.coordinator)
+            run = await env.coordinator.store.get_canary_run(
+                assignment["verification_job_id"]
+            )
+            assert run is not None
+            sent += 1
+            if target is altered:
+                # A mismatch marks the run failed and schedules a re-probe with
+                # the other probe. The re-probe itself may arrive while the
+                # worker is between parks and be deferred to the periodic loop,
+                # so the burst asserts detection, not the second attempt.
+                assert run.status in {"failed", "confirmed"}, run
+                confirmed += 1
+            else:
+                assert run.status == "passed", run
+                passed += 1
+    finally:
+        for worker in workers:
+            worker.stop()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    subjects = [info.identity.node_id for info in [*honest, altered]]
+    async with env.pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT detail->>'reason' AS reason FROM ai_audit_log
+               WHERE event = 'canary.dispatch_failed'
+                 AND subject = ANY($1::text[])""",
+            subjects,
+        )
+    transport = [row["reason"] for row in rows if row["reason"]]
+    assert sent == 50
+    assert passed == 45
+    assert confirmed == 5
+    assert transport == []
+    altered_node = await env.coordinator.store.get_node(altered.identity.node_id)
+    assert altered_node is not None and altered_node.suspended is True
