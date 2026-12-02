@@ -171,6 +171,13 @@ class AISettings(BaseSettings):
     # gateway's estimate differ, is flagged too but keeps its own lower number).
     gateway_billing_authority: bool = True
     gateway_token_tolerance_pct: int = Field(default=25, ge=0, le=100)
+    #: How long a gateway-mode receipt waits for the gateway's own measurement
+    #: before it settles without one (C10/R9). The measurement is written by
+    #: ``Gateway.finalize`` right after the completion is handed over, so the
+    #: window only has to cover that handoff; a receipt that arrives first
+    #: defers to the count instead of becoming it. Closing the window with no
+    #: measurement bills zero output: unmeasured output is not billable.
+    gateway_measurement_wait_seconds: float = Field(default=5.0, ge=0, le=60)
     # ── Canonical token counting (Phase B2: shadow only) ────────────────────
     # The canonical count is the pinned tokenizer's count of the chat-rendered,
     # profile-normalized text. It is recorded next to the billing numbers and

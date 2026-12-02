@@ -734,13 +734,19 @@ async def _pull_handoff(env) -> tuple[dict, asyncio.Task, asyncpg.Record]:
     return body, completion, row
 
 
-async def test_a_pull_job_settled_from_a_receipt_before_the_frames(race):
-    """A handed-over pull job, settled by a receipt while the worker is silent.
+async def test_a_pull_receipt_before_the_frames_loses_to_the_abandon(race):
+    """A receipt for a pull job that never delivered a frame is refused.
 
-    The receipt is the proof of work in this design (the coordinator never holds
-    a pull node's plaintext), so settlement itself is expected; what this pins
-    is that the gateway's later ``pull_no_frames`` abandon cannot then charge,
-    fail or refund a second time.
+    C10/R9 made the gateway's measurement the output authority: a receipt that
+    arrives with no measurement is recorded and settlement is deferred inside a
+    bounded window (``gateway_measurement_wait_seconds``). Here the worker is
+    silent, so no measurement ever comes and the gateway's ``pull_no_frames``
+    abandon lands inside that window. The job is failed and its hold released
+    before the deferred settlement can run, so nothing is ever billed: the
+    acknowledgement says "running", the job's terminal state is ``failed``, and
+    the ledger has no leg for it. The zero-output settlement itself is pinned by
+    ``test_ai_gateway_measurement_authority.py``, where the window is shorter
+    than the abandon.
     """
     env = race
     counts: Counter = Counter()
@@ -749,27 +755,27 @@ async def test_a_pull_job_settled_from_a_receipt_before_the_frames(race):
         response = await _submit(env.a, job, env.identity)
         counts[_outcome(response)] += 1
         assert response.status_code == 200, response.text
-        settled_body = response.json()
+        assert response.json()["status"] == "running"
+        assert "awaiting the gateway measurement" in (
+            response.json().get("reason") or ""
+        )
         finished = await asyncio.wait_for(completion, 20)
         counts[f"gateway: {finished.status_code} {_outcome(finished)}"] += 1
         assert finished.status_code == 503
-        # The receipt claims 40 input tokens; the gateway placed the prompt at
-        # its own (lower) count, so the bill is capped there and flagged.
-        assert settled_body["billable_input_tokens"] <= 40
-        expected = settled_body["total_micro"]
-        assert expected == _cost(
-            settled_body["billable_input_tokens"],
-            settled_body["billable_output_tokens"],
-        )
-        await _assert_settled_once(env, job, total_micro=expected)
-        # The gateway's own abandon path ran after settlement; it must not have
-        # added a leg, released the settled hold, or de-settled the job.
-        record = await env.pool.fetchrow(
+        status = await env.pool.fetchval(
             "SELECT status FROM ai_jobs WHERE job_id = $1", job["job_id"]
         )
-        assert record["status"] == "settled"
+        assert status == "failed", status
+        legs = await env.pool.fetchval(
+            "SELECT COUNT(*) FROM ai_ledger_entries WHERE job_id = $1",
+            job["job_id"],
+        )
+        hold = await env.pool.fetchval(
+            "SELECT status FROM ai_holds WHERE job_id = $1", job["job_id"]
+        )
+        assert (legs, hold) == (0, "released")
 
-    _print_table("X2 pull job billed from a receipt, no frames delivered", counts)
+    _print_table("X2 pull receipt before the frames, abandon wins", counts)
     await _batch_assertions(env, f"pull-receipt-no-frames ({RACE_REPEATS} runs)")
 
 

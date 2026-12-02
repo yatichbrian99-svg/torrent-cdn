@@ -146,6 +146,10 @@ CREATE INDEX IF NOT EXISTS idx_ai_jobs_tokenizer ON ai_jobs(tokenizer_id, profil
 -- job never reached a worker and may be abandoned; set once, atomically, before
 -- the first byte is sent (gateway) or before the ticket is returned (direct).
 ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMP WITH TIME ZONE;
+-- C10/R9: whether this job's plaintext passed through the coordinator's own
+-- gateway, and so whether the gateway's measurement is the output authority.
+-- A direct/SDK placement has no such measurement and keeps the receipt.
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS via_gateway BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS ai_holds (
     job_id VARCHAR(64) PRIMARY KEY,
@@ -536,6 +540,10 @@ class JobRecord:
     #: Epoch seconds at first dispatch; ``None`` until the job leaves the
     #: coordinator. Abandonment is refused once this is set.
     dispatched_at: int | None = None
+    #: True when the coordinator's gateway held this job's plaintext, so the
+    #: gateway's own count of the delivered output bounds what may be billed
+    #: (C10/R9). A direct/SDK placement is billed from the worker receipt.
+    via_gateway: bool = False
     receipt: dict[str, Any] | None = None
     ack: dict[str, Any] | None = None
 
@@ -1918,6 +1926,7 @@ def _row_to_job(row: Any) -> JobRecord:
             else None
         ),
         dispute_reason=row["dispute_reason"],
+        via_gateway=bool(row["via_gateway"]),
     )
 
 
@@ -2212,8 +2221,9 @@ class PostgresStore:
                     confidentiality, max_tokens, max_price_micro, prompt_tokens_estimate,
                     ticket_hash, hold_micro, price_effective_from,
                     input_micro_per_mtok, output_micro_per_mtok,
-                    split_compute_pct, split_seeder_pct, split_platform_pct
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+                    split_compute_pct, split_seeder_pct, split_platform_pct,
+                    via_gateway
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
                 """,
                 job.job_id,
                 _uuid(job.account_id),
@@ -2234,6 +2244,7 @@ class PostgresStore:
                 job.split.compute_pct,
                 job.split.seeder_pct,
                 job.split.platform_pct,
+                job.via_gateway,
             )
 
     async def get_job(self, job_id: str) -> JobRecord | None:

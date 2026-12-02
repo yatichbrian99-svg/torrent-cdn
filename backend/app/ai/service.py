@@ -204,6 +204,10 @@ class Coordinator:
                 job_id, "pull_park_cancelled"
             )
         self._pull_watch_tasks: set[asyncio.Task[Any]] = set()
+        # Deferred settlements waiting out the R9 measurement window (C10/R9).
+        # Held so the loop does not garbage-collect a pending task; a process
+        # that exits with one pending leaves the job to the TTL sweep.
+        self._background_settles: set[asyncio.Task[None]] = set()
         # How many parked slots the last customer placement left for
         # verification (C10/D2). Read by the overload path so a shed placement
         # says whether the floor or genuine saturation caused it.
@@ -879,6 +883,7 @@ class Coordinator:
             input_micro_per_mtok=quote.input_rate,
             output_micro_per_mtok=quote.output_rate,
             created_at=now,
+            via_gateway=via_gateway,
         )
         try:
             await self.store.create_job(job)
@@ -3860,6 +3865,24 @@ class Coordinator:
                 job, "measured; awaiting the worker receipt"
             )
         if job.status == "settled":
+            if job.via_gateway and measurement.completion_tokens != job.output_tokens:
+                # The receipt settled before this count existed (the bounded
+                # window closed, or a gateway held its measurement until the
+                # handoff finished). The charge is not rewritten — money moves
+                # only through a refund — but an operator must see that the
+                # billed output and the measured output disagree.
+                await self.store.flag_job_for_review(
+                    job.job_id, "gateway_measured_after_settlement"
+                )
+                await self.store.audit(
+                    "job.billing_review",
+                    subject=job.job_id,
+                    detail={
+                        "reason": "gateway_measured_after_settlement",
+                        "charged_output_tokens": job.output_tokens,
+                        "gateway_measured_output_tokens": measurement.completion_tokens,
+                    },
+                )
             return self._settlement_response(job, "already settled")
         return await self._reconcile_and_settle(job, receipt)
 
@@ -3945,8 +3968,73 @@ class Coordinator:
             input_tokens * job.input_micro_per_mtok, MICRO_PER_MTOK
         ) + ceil_div(output_tokens * job.output_micro_per_mtok, MICRO_PER_MTOK)
 
+    @staticmethod
+    def _deferred_settlement(job: JobRecord, window: float) -> SettlementResponse:
+        """Receipt recorded; settlement waits, out of band, for the measurement."""
+        return SettlementResponse(
+            job_id=job.job_id,
+            status=JobStatus.RUNNING,
+            billable_input_tokens=0,
+            billable_output_tokens=0,
+            total_micro=0,
+            compute_micro=0,
+            seeder_micro=0,
+            platform_micro=0,
+            reason=(
+                "receipt_recorded; awaiting the gateway measurement "
+                f"(settles at zero output after {window:g}s without one)"
+            ),
+        )
+
+    def _settle_unmeasured_after_window(
+        self, job_id: str, window: float
+    ) -> asyncio.Task[None]:
+        """Close the R9 window without holding the request that opened it.
+
+        The wait has to be out of band. A pull worker posts its receipt *inside*
+        its frame upload and only then sends the final frame the gateway needs to
+        measure, so sleeping in the receipt request would block the very request
+        that produces the measurement — and starve the gateway's idle timer into
+        failing the job (observed as ten lane failures).
+
+        Any replica may own this task: settlement is idempotent and re-checks the
+        job, so the measurement path, the terminal paths and a sweep all win over
+        it. A process that dies before the window closes leaves the job to the
+        TTL sweep, which releases the hold — still zero billed.
+        """
+        task = asyncio.create_task(self._settle_unmeasured_later(job_id, window))
+        self._background_settles.add(task)
+        task.add_done_callback(self._background_settles.discard)
+        return task
+
+    async def _settle_unmeasured_later(self, job_id: str, window: float) -> None:
+        try:
+            await asyncio.sleep(window)
+            job = await self.store.get_job(job_id)
+            if job is None or job.status in {"settled", "failed", "expired"}:
+                return
+            if await self.store.get_gateway_measurement(job_id) is not None:
+                # The measurement landed; its own path settles (or has settled).
+                return
+            receipt_doc = job.receipt or await self.store.get_receipt(job_id)
+            if receipt_doc is None:
+                return
+            await self._reconcile_and_settle(
+                job, ReceiptPayload(**receipt_doc["payload"]), allow_wait=False
+            )
+        except asyncio.CancelledError:  # pragma: no cover - process teardown
+            raise
+        except Exception:
+            # Nothing here may fail a request: the worst case is that the job is
+            # left to the sweep, which bills nothing.
+            logger.exception("deferred settlement failed for job %s", job_id)
+
     async def _reconcile_and_settle(
-        self, job: JobRecord, receipt: ReceiptPayload | None
+        self,
+        job: JobRecord,
+        receipt: ReceiptPayload | None,
+        *,
+        allow_wait: bool = True,
     ) -> SettlementResponse:
         """Bill the job from the WORKER'S SIGNED RECEIPT.
 
@@ -3993,12 +4081,41 @@ class Coordinator:
         # recorded, not charged). This is the authority the ack must never have:
         # the ack is client-supplied, the measurement is not (no HTTP route).
         measurement = await self.store.get_gateway_measurement(job.job_id)
+        window = float(self.settings.gateway_measurement_wait_seconds)
+        if (
+            measurement is None
+            and job.via_gateway
+            and self.settings.gateway_billing_authority
+            and allow_wait
+            and window > 0
+        ):
+            # R9: the receipt may legitimately beat the gateway's own count to
+            # the database (the gateway measures at handoff, the worker posts
+            # its receipt as soon as it finishes). Record the receipt and settle
+            # out of band: the measurement settles the job when it lands, and
+            # this task closes the window at zero output if it never does. Never
+            # sleep here — a pull worker's receipt is posted inside the upload
+            # that still owes the gateway its frames.
+            self._settle_unmeasured_after_window(job.job_id, window)
+            return self._deferred_settlement(job, window)
         overclaim = False
         if self.settings.gateway_billing_authority and measurement is not None:
             gateway_input = int(measurement.get("prompt_tokens", 0) or 0)
             gateway_output = int(measurement.get("completion_tokens", 0) or 0)
             gateway_total = self._cost(job, gateway_input, gateway_output)
             tolerance = self.settings.gateway_token_tolerance_pct
+            if job.via_gateway and billed_output > gateway_output:
+                # R9: for a job whose plaintext went through the gateway, the
+                # output it delivered is the exact ceiling on billable output —
+                # not a tolerance band. A token frame it never streamed is
+                # output it never measured, and the claim for it is an overclaim
+                # however small. Input keeps the tolerance comparison below: a
+                # chat-template offset is a counting difference, not a missing
+                # delivery.
+                billed_output = gateway_output
+                total = self._cost(job, billed_input, billed_output)
+                overclaim = True
+                review_reason = review_reason or "node_overclaim"
             if total > gateway_total + (gateway_total * tolerance // 100):
                 billed_input, billed_output, total = (
                     gateway_input,
@@ -4013,6 +4130,23 @@ class Coordinator:
                 # an under-claiming engine is a correctness signal about the
                 # node, not a reason to charge the customer more.
                 review_reason = review_reason or "node_receipt_underclaim"
+        elif job.via_gateway and self.settings.gateway_billing_authority:
+            # R9: the bounded window closed with no measurement at all — the
+            # gateway streamed zero frames, so there is no delivered output to
+            # bill. Charging the receipt's output here was the bypass: a pull
+            # worker could forge a receipt for an answer nobody received. The
+            # input is still bounded by what was placed, exactly as direct mode
+            # bounds it, and the hold is released by the settlement below.
+            placed_input = int(job.prompt_tokens_estimate or 0)
+            tolerance = self.settings.gateway_token_tolerance_pct
+            if placed_input > 0 and receipt.input_tokens > placed_input + (
+                placed_input * tolerance // 100
+            ):
+                billed_input = placed_input
+            billed_output = 0
+            total = self._cost(job, billed_input, 0)
+            overclaim = True
+            review_reason = review_reason or "gateway_output_unmeasured"
         else:
             # R-08: direct (non-gateway) placements have no coordinator
             # measurement of the OUTPUT — the plaintext never comes back through
@@ -4102,7 +4236,15 @@ class Coordinator:
                 "compute_micro": job.compute_micro,
                 "seeder_micro": job.seeder_micro,
                 "platform_micro": job.platform_micro,
-                "billed_from": "gateway_measurement" if overclaim else "worker_receipt",
+                "billed_from": (
+                    "gateway_measurement"
+                    if overclaim and measurement is not None
+                    else (
+                        "gateway_measurement_absent"
+                        if overclaim and job.via_gateway
+                        else "worker_receipt"
+                    )
+                ),
             },
         )
         await self._account_node_billing(
