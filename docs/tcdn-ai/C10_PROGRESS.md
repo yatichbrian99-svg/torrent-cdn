@@ -65,9 +65,9 @@ coverage number).
 | X2 (0c57a33) | 1054 passed, 12 skipped, 0 failed (417.32 s) |
 | X3 (fa61454) | 1065 passed, 12 skipped, 0 failed (365.95 s) |
 
-## CI on c56af6e
+## CI on c7bec2c (X3 pushed)
 
-ruff check, ruff format + mypy, ai-store, container-scan: pass. `tests` and
-ZAP: pending when this was written. dependency-audit: **fail** on a new npm
-HIGH advisory in the transitive `ws` package — not caused by this branch (see
-report §10).
+`gh pr checks 89`: ruff check, ruff format + mypy, dependency-audit (green since
+`f950413`), ai-store, container-scan, frontend-checks, fullstack-audit, fuzz,
+gitleaks, sast, secret-scan, static-audit, storage-publicity, Semgrep OSS and
+`tests`: **pass**. ZAP: still running when this was written (~20 min job).
