@@ -96,10 +96,12 @@ samples per run class) still listed as "not measured".
 gitleaks, sast, secret-scan, static-audit, storage-publicity, Semgrep OSS and
 `tests`: **pass**. ZAP: still running when this was written (~20 min job).
 
-## CI on 1fe0189 (R9 pushed)
+## CI on 1fe0189 and 55c32e9 (R9 pushed)
 
-`gh pr checks 89`: 18 pass, 0 fail, 4 skipping (the live-only lanes), `tests`
-pass (2m55s), **ZAP pass (19m42s)** — no pending checks left.
+`gh pr checks 89` on 1fe0189: 18 pass, 0 fail, 4 skipping (the live-only lanes),
+`tests` pass (2m55s), **ZAP pass (19m42s)** — no pending checks left. The docs
+follow-up 55c32e9 re-ran the suite: 18 pass, 0 fail, 4 skipping, **ZAP pass
+(18m42s)**.
 
 ## CI on f9bfab0 (X4 pushed)
 
