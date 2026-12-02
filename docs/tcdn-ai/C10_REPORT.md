@@ -147,6 +147,34 @@ No defect was found in X1: the model pattern (`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,12
 `get_client_ip`'s normalisation and the settlement idempotency already held. The
 tests exist so they cannot regress; that is the whole of this item's evidence.
 
+## 3d. X5 — fuzz (PARTIAL: parser targets run, per-route table not produced)
+
+`backend/scripts/fuzz_ai.py --seconds-per-target 20 --seed 20261202` on the
+isolated lane, pasted:
+
+```
+ticket.verify                     566922 cases  0 findings
+receipt.verify                    213973 cases  0 findings
+shards.verify_merkle_proof        978458 cases  0 findings
+crypto.aead_decrypt              1695903 cases  0 findings
+models.PlacementRequest          1248490 cases  0 findings
+payments.verify_webhook          1444444 cases  0 findings
+models.parse_signed_payload       751397 cases  0 findings
+
+0 finding(s) in 140.0s
+```
+
+7 targets, 6,899,587 cases, 0 findings, exit 0. The fuzzer's contract is that a
+typed `AIError`/`ValidationError` is a pass and any other exception (e.g.
+`IndexError`, `OverflowError`, a hang) is a finding; there were none.
+
+Not covered: a per-route HTTP fuzz of the gateway, pull, canary, verification
+and admin routes against a live app, with case counts per route.
+`tests/test_ai_sqli_routes.py` and the ZAP pass cover part of that surface, but
+X5's per-route table is not produced, so X5 stays PARTIAL. This run was
+collected out of order (before X2) because the remaining session budget could
+not build X2's two-process harness; X2 is still the next item.
+
 ## 4. D — detection
 
 ### D1 — deterministic canary schedule

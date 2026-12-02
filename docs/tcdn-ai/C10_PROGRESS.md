@@ -10,11 +10,11 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | Z1 — duplicate-execution counter | DONE | d86f452 | report §2.1; `tests/test_ai_soak_duplicate_counter.py` (4 tests) |
 | Z2 — receipt route review + attacks | DONE | 6188e71, 03a8e63, 98c233f | report §2.2; `tests/test_ai_verification_receipt_route.py` (13 tests) |
 | Z3 — ZAP + CI table | DONE | 5251d2e / 98c233f | report §3, §8 |
-| X1 — header/body injection, double-settle replay | DONE | (X1 commit) | report §3c; `tests/test_ai_injection_boundary.py` (13 tests) |
+| X1 — header/body injection, double-settle replay | DONE | e74d78b | report §3c; `tests/test_ai_injection_boundary.py` (13 tests) |
 | X2 — money races, two uvicorn processes | NOT DONE | — | — |
 | X3 — hostile coordinator vs pull loop | NOT DONE | — | — |
 | X4 — verification-path attacks | NOT DONE | — | — |
-| X5 — fuzz report | NOT DONE | — | — |
+| X5 — fuzz report | PARTIAL | no commit (artifact only) | report §3d: 7 parser targets, 6,899,587 cases, 0 findings; per-route HTTP table not produced |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
 | F1 — soak S-a / S-b at final commit | NOT DONE | — | — |
@@ -61,7 +61,7 @@ F1-F4 (F1 also carries D2's saturation coverage number).
 | Z2 fix (98c233f) | 1012 passed, 12 skipped, 0 failed (272.90 s) |
 | D1 (222a5cc) | 1017 passed, 12 skipped, 0 failed (286.92 s) |
 | D2 (c56af6e) | 1029 passed, 12 skipped, 0 failed (284.15 s) |
-| X1 ((X1 commit)) | 1042 passed, 12 skipped, 0 failed (286.33 s) |
+| X1 (e74d78b) | 1042 passed, 12 skipped, 0 failed (286.33 s) |
 
 ## CI on c56af6e
 
