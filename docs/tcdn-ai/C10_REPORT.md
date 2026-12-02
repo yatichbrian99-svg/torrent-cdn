@@ -16,7 +16,7 @@ every number below comes from a run with that configuration.
 | X3 hostile coordinator vs pull loop | NOT DONE | — |
 | X4 verification-path attacks | NOT DONE | — |
 | X5 fuzz report | NOT DONE | — |
-| D1 deterministic canary schedule | NOT DONE | — |
+| D1 deterministic canary schedule | DONE | §4 |
 | D2 reserved verification capacity | NOT DONE | — |
 | F1 soak S-a / S-b | NOT DONE | — |
 | F2 slice standalone proof | NOT DONE | — |
@@ -104,7 +104,49 @@ when this was written.
 
 ## 4. D — detection
 
-Not started.
+### D1 — deterministic canary schedule
+
+Before: `dispatch_canaries` shuffled the eligible nodes and scheduled a run for
+the first one that accepted it, once per interval. A cheater was probed with
+probability roughly `1 / nodes` per interval.
+
+After: each node has a persisted `canary_next_due` (`ai_nodes.canary_next_due`,
+`NULL` = never probed, so it goes first). The sweep sorts the due nodes by
+`(canary_next_due, node_id)` — deterministic, no randomness — and starts a
+probe for as many as `canary_dispatch_batch` allows. A started probe sets
+`next_due = now + interval * (1 + jitter * fraction)` where `fraction` is the
+first 8 bytes of `sha256(f"{node_id}:{cycle}")` over 2^64, so the jitter is
+deterministic per node and cycle.
+
+Defaults and bound:
+
+| Setting | Default |
+|---|---|
+| `canary_interval_seconds` | 600 s |
+| `canary_jitter_fraction` (new) | 0.1 |
+| sweep tick (`max(5, min(60, interval // 6))`) | 60 s |
+
+Worst-case detection latency = `interval * (1 + jitter) + tick`
+= `600 * 1.1 + 60` = **720 s (12 min)**, from the moment a node becomes
+cheatable to the probe being dispatched. A node that cannot be asked now (a
+pull node between parks, or no confirmed probe) keeps its past due time, so it
+is retried on the next tick rather than skipped for an interval; a node with no
+probe for any of its models is pushed back by one interval so it cannot block
+the queue.
+
+Tests (`tests/test_ai_canary_schedule.py`, 5 tests): every node probed within
+the bound under no load; the sweep order is deterministic and most-overdue
+first; the period is deterministic and bounded; a probe that cannot be handed
+off is retried next tick with its due time unchanged; a finished probe leaves a
+persisted `next_due` that a restart keeps.
+
+A defect this work exposed and fixed: the first version capped the scan at
+`batch * 4` nodes, which let a block of 65 never-probed stale nodes in the
+shared test database starve a freshly registered node — the canary-live tests
+failed with `canary for node_… never reached {'passed'}: []`. The cap now
+applies to probes *started*, not nodes examined (`batch` successes per tick),
+so a between-parks worker cannot hide the nodes behind it. Both canary suites
+pass together (`8 passed in 71.90s`).
 
 ## 5. F — proofs at the final commit
 

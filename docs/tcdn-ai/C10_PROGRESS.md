@@ -14,7 +14,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | X3 — hostile coordinator vs pull loop | NOT DONE | — | — |
 | X4 — verification-path attacks | NOT DONE | — | — |
 | X5 — fuzz report | NOT DONE | — | — |
-| D1 — deterministic canary schedule | NOT DONE | — | — |
+| D1 — deterministic canary schedule | DONE | 39416ac-pending | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | NOT DONE | — | — |
 | F1 — soak S-a / S-b at final commit | NOT DONE | — | — |
 | F2 — slice standalone proof | NOT DONE | — | — |
@@ -45,4 +45,4 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-D1 (deterministic canary schedule), then D2.
+D2 (reserved verification capacity), then X1.

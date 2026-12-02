@@ -329,6 +329,8 @@ ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS review_reason TEXT;
 -- Transport is a new registration field (C2/P1). Old rows are push nodes,
 -- which is exactly what they behaved as before the column existed.
 ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS transport VARCHAR(16) NOT NULL DEFAULT 'push';
+--: C10/D1: persisted canary schedule, so a restart does not reset it.
+ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS canary_next_due BIGINT;
 
 -- The receipt table gained the 'gateway' kind. An older database has the
 -- two-value CHECK, so it is replaced (the constraint is named, not implicit).
@@ -483,6 +485,9 @@ class NodeRecord:
     mismatch_events: int = 0
     #: Set when the node is under review: pending payouts are held, not paid.
     review_reason: str | None = None
+    #: Epoch seconds when the deterministic sweep next probes this node
+    #: (C10/D1). ``None`` means never scheduled yet: probe it first.
+    canary_next_due: int | None = None
 
     @property
     def overclaim_rate_pct(self) -> int:
@@ -702,6 +707,14 @@ class Store(Protocol):
 
     async def hold_node_for_review(self, node_id: str, reason: str) -> NodeRecord:
         """Suspend the node and hold its pending payouts until an operator clears it."""
+
+    async def set_canary_due(self, node_id: str, due: int | None) -> None:
+        """Persist when the next scheduled known-answer probe is due (C10/D1).
+
+        Without this the sweep picked nodes at random each interval, so a
+        cheater could go many intervals unprobed; with it every node has its
+        own due time that survives a coordinator restart.
+        """
 
     async def get_gateway_measurement(self, job_id: str) -> dict | None: ...
 
@@ -1115,6 +1128,12 @@ class MemoryStore:
         node.suspended = True
         node.review_reason = reason
         return node
+
+    async def set_canary_due(self, node_id: str, due: int | None) -> None:
+        node = self.nodes.get(node_id)
+        if node is None:
+            raise NotFoundError("unknown node")
+        node.canary_next_due = due
 
     async def create_job(self, job: JobRecord) -> None:
         self.jobs[job.job_id] = job
@@ -1688,6 +1707,7 @@ def _row_to_node(row: Any) -> NodeRecord:
         overclaim_events=int(row["overclaim_events"] or 0),
         mismatch_events=int(row["mismatch_events"] or 0),
         review_reason=row["review_reason"],
+        canary_next_due=row["canary_next_due"],
     )
 
 
@@ -2141,6 +2161,16 @@ class PostgresStore:
         if row is None:
             raise NotFoundError("unknown node")
         return _row_to_node(row)
+
+    async def set_canary_due(self, node_id: str, due: int | None) -> None:
+        async with self.pool.acquire() as conn:
+            status = await conn.execute(
+                "UPDATE ai_nodes SET canary_next_due = $2 WHERE node_id = $1",
+                node_id,
+                due,
+            )
+        if status == "UPDATE 0":
+            raise NotFoundError("unknown node")
 
     async def save_attestation(self, node_id: str, **kwargs: Any) -> None:
         async with self.pool.acquire() as conn, conn.transaction():

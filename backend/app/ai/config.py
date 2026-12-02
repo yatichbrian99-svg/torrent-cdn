@@ -412,6 +412,13 @@ class AISettings(BaseSettings):
     # failure counts, and only for a probe with two independent sources. No
     # majority is involved, so a canary cannot frame an honest node.
     canary_interval_seconds: int = Field(default=600, ge=30, le=86_400)
+    #: Deterministic sweep (C10/D1): every eligible node is probed once per
+    #: interval, staggered by up to this fraction of it so a sweep is not a
+    #: thundering herd. The node's ``canary_next_due`` is persisted, so a
+    #: restart does not reset the schedule. Worst-case detection latency is
+    #: ``interval * (1 + fraction) + tick``, where the sweep tick is
+    #: ``interval // 6`` (at most 60 s): 660 s + 60 s = 720 s at the defaults.
+    canary_jitter_fraction: float = Field(default=0.1, ge=0.0, le=0.5)
     canary_reprobe_attempts: int = Field(default=2, ge=2, le=3)
     canary_max_tokens: int = Field(default=16, ge=1, le=256)
     #: Extra runs in flight per canary dispatch; 0 disables the background loop

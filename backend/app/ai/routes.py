@@ -15,9 +15,9 @@ auth), then delegates to ``Coordinator``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
-import random
 import time
 from typing import Annotated, Any
 
@@ -833,12 +833,33 @@ async def expire_jobs_loop(interval_seconds: int = 60) -> None:
         await asyncio.sleep(interval_seconds)
 
 
+def _canary_period(
+    interval: int, jitter_fraction: float, node_id: str, now: int
+) -> int:
+    """Jittered period before this node's next probe (C10/D1).
+
+    Deterministic in the node and the interval index (so every coordinator
+    derives the same schedule and a test can pin it) while still spreading
+    probes out instead of firing a whole sweep at the interval boundary.
+    """
+    cycle = now // interval
+    digest = hashlib.sha256(f"{node_id}:{cycle}".encode()).digest()
+    fraction = int.from_bytes(digest[:8], "big") / float(2**64)
+    return max(1, int(interval * (1 + jitter_fraction * fraction)))
+
+
 async def dispatch_canaries(coordinator: Coordinator) -> int:
-    """Run every scheduled canary and, when idle, probe one random node.
+    """Run every scheduled canary and, when idle, probe every due node.
 
     Dispatch uses ``Gateway``, the same component that sends customer jobs and
     verification runs, so the envelope a node receives is byte-for-byte the
     same shape. Only the coordinator knows the prompt is a known-answer probe.
+
+    C10/D1: the sweep is deterministic, not a random draw. Each eligible
+    node has a persisted ``canary_next_due`` (``None`` probes first), the most
+    overdue nodes are probed first, ties break by node id, and a successful
+    probe sets the next due time with a jittered period. A pull node that is
+    not parked keeps its past due time, so the probe is retried next tick.
     """
     from .gateway import Gateway
 
@@ -848,24 +869,54 @@ async def dispatch_canaries(coordinator: Coordinator) -> int:
         return 0
     runs = await coordinator.store.list_canary_runs(status="scheduled", limit=batch)
     if not runs:
-        nodes = []
-        for node in await coordinator.store.list_nodes():
-            if node.suspended or node.last_heartbeat is None:
-                continue
-            # A pull node can only receive a handoff while it is parked; a
-            # live heartbeat is not enough (C8/V2b, measured as
-            # ``canary_transport_failed`` on every dispatch).
-            if coordinator.pull is not None and node.transport == "pull":
-                try:
-                    if not await coordinator.pull.is_parked(node.node_id):
-                        continue
-                except Exception:
-                    continue
-            nodes.append(node)
-        random.shuffle(nodes)
-        for node in nodes:
-            if await coordinator.schedule_canary(node.node_id, reason="random"):
+        now = int(coordinator.clock())
+        interval = max(30, int(settings.canary_interval_seconds))
+        due = sorted(
+            (
+                node
+                for node in await coordinator.store.list_nodes()
+                if not node.suspended
+                and node.last_heartbeat is not None
+                # A pull node that is not parked refuses the handoff and
+                # returns None, so its due time stays past: retried next
+                # tick, not skipped for an interval.
+                and (node.canary_next_due is None or node.canary_next_due <= now)
+            ),
+            key=lambda node: (node.canary_next_due or 0, node.node_id),
+        )
+        # ``batch`` caps probes *started*, not nodes looked at. A node that
+        # cannot be asked (no confirmed probe, or a pull node between parks)
+        # keeps its past due time so it is retried next tick -- but it must not
+        # consume the batch, or a fleet of between-parks workers hides every
+        # node behind them for as long as it is parked. Every due node is
+        # therefore examined; only a started probe counts.
+        sent = 0
+        for node in due:
+            if sent >= batch:
                 break
+            known = False
+            for model_id in node.models:
+                if await coordinator.store.list_canary_probes(model_id):
+                    known = True
+                    break
+            if not known:
+                # Nothing to ask this node: retry next interval, behind the
+                # nodes that can actually be probed.
+                await coordinator.store.set_canary_due(node.node_id, now + interval)
+                continue
+            if (
+                await coordinator.schedule_canary(node.node_id, reason="schedule")
+                is None
+            ):
+                continue
+            sent += 1
+            await coordinator.store.set_canary_due(
+                node.node_id,
+                now
+                + _canary_period(
+                    interval, settings.canary_jitter_fraction, node.node_id, now
+                ),
+            )
         runs = await coordinator.store.list_canary_runs(status="scheduled", limit=batch)
     gateway = Gateway(coordinator)
     sent = 0
@@ -894,7 +945,9 @@ async def canary_loop() -> None:
             await dispatch_canaries(coordinator)
         except Exception as exc:  # never let the canary sweep kill the process
             logger.warning("canary sweep failed: %s", exc)
-        await asyncio.sleep(interval)
+        # Tick faster than the interval: the due times spread the probes (D1),
+        # so a cheater is caught within interval * (1 + jitter) + tick.
+        await asyncio.sleep(max(5, min(60, interval // 6)))
 
 
 #: Store outages are transient and retryable: tell clients how long to wait so
