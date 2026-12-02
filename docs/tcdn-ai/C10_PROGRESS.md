@@ -6,11 +6,11 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | Item | Status | Commit | Evidence |
 |------|--------|--------|----------|
 | STEP 0 — spec persisted | DONE | 5251d2e | this file + C10_SPEC.md |
-| ws HIGH advisory (GHSA-37g9-w4hg-h9qr) | DONE | (ws commit) | report §3b |
+| ws HIGH advisory (GHSA-37g9-w4hg-h9qr) | DONE | f950413 | report §3b; CI dependency-audit green on f950413 |
 | Z1 — duplicate-execution counter | DONE | d86f452 | report §2.1; `tests/test_ai_soak_duplicate_counter.py` (4 tests) |
 | Z2 — receipt route review + attacks | DONE | 6188e71, 03a8e63, 98c233f | report §2.2; `tests/test_ai_verification_receipt_route.py` (13 tests) |
 | Z3 — ZAP + CI table | DONE | 5251d2e / 98c233f | report §3, §8 |
-| X1 — header/body injection, double-settle replay | NOT DONE | — | — |
+| X1 — header/body injection, double-settle replay | DONE | (X1 commit) | report §3c; `tests/test_ai_injection_boundary.py` (13 tests) |
 | X2 — money races, two uvicorn processes | NOT DONE | — | — |
 | X3 — hostile coordinator vs pull loop | NOT DONE | — | — |
 | X4 — verification-path attacks | NOT DONE | — | — |
@@ -46,11 +46,13 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-**X1** — header/body injection at below-capacity load with a free worker
-(CRLF/NUL/bidi in prompt, model and user fields; assert response headers, logs
-and Redis keys carry no injected content), plus double-settle replay on a
-really completed job (receipt, settle, pull-fail) with balances and the ledger
-unchanged. Then X2, X3, X4, X5, the missing D2 saturation number, and F1-F4.
+**X2** — money races with real concurrency across TWO uvicorn processes on
+real PG+Redis: double-settle race, refund vs settlement, pull job presented as
+push, receipt for an expired job, receipt for another node's job,
+negative/zero/overflow token and amount fields, overclaim receipts, concurrent
+receipts from two replicas, verification receipt to the customer route and the
+reverse; run `scripts/ledger_invariants.py` after each batch. Then X3, X4, X5,
+F1-F4 (F1 also carries D2's saturation coverage number).
 
 ## Lane results so far
 
@@ -59,6 +61,7 @@ unchanged. Then X2, X3, X4, X5, the missing D2 saturation number, and F1-F4.
 | Z2 fix (98c233f) | 1012 passed, 12 skipped, 0 failed (272.90 s) |
 | D1 (222a5cc) | 1017 passed, 12 skipped, 0 failed (286.92 s) |
 | D2 (c56af6e) | 1029 passed, 12 skipped, 0 failed (284.15 s) |
+| X1 ((X1 commit)) | 1042 passed, 12 skipped, 0 failed (286.33 s) |
 
 ## CI on c56af6e
 

@@ -10,8 +10,8 @@ every number below comes from a run with that configuration.
 |------|--------|----------|
 | Z1 duplicate-execution counter | DONE | §2.1 |
 | Z2 receipt-route review and attacks | DONE | §2.2 |
-| Z3 ZAP + CI table | DONE | §8 |
-| X1 header/body injection, double-settle replay | NOT DONE | — |
+| Z3 ZAP + CI table | DONE | §3, §8 |
+| X1 header/body injection, double-settle replay | DONE | §3c |
 | X2 money races, two uvicorn processes | NOT DONE | — |
 | X3 hostile coordinator vs pull loop | NOT DONE | — |
 | X4 verification-path attacks | NOT DONE | — |
@@ -127,6 +127,25 @@ automatic pong responses", affected range `>=8.0.0 <8.23.0`, patched
 - Frontend gates after the bump: `npx tsc --noEmit` clean; `npm run test:coverage`
   → **211 passed (211)**; `npm run build` succeeds and the webtorrent patch
   guard reports OK.
+
+## 3c. X1 — hostile input at the boundary, and settlement replays
+
+Attack table (`tests/test_ai_injection_boundary.py`, 13 tests):
+
+| Attack | Result | Severity if it had worked | Fix |
+|---|---|---|---|
+| CRLF + header-shaped `model` (`\r\nX-Injected: 1`) | 4xx, stable validation code, no injected header, no echo, no job | high (response splitting / Redis key injection) | none needed — pinned (model pattern) |
+| NUL in `model` | refused the same way; no log line truncated | medium | pinned |
+| bidi RLO (U+202E), ANSI escape, spaces, `../../etc/passwd`, 4096-char `model` | all refused; every log line stayed one line | medium (log spoofing) | pinned |
+| hostile `X-Forwarded-For` (`1.1.1.1\r\nX-Injected: 1, …`) with `TRUSTED_PROXY_HOPS=2`, free worker, below capacity | placement succeeded (200), the IP limiter key was the socket peer — never the header text | high (Redis key injection / rate-limit evasion) | none needed — pinned (`get_client_ip` normalises with `ip_address`, falls back to the peer) |
+| Redis limiter keys on the real store (`ip:…`, `key:…`) | 2 keys written, both byte-clean, printable, marker-free | — | pinned |
+| double settle: receipt replayed on a settled job | `settled` response, no second posting | critical | pinned |
+| ack twice after settlement + `fail_pull_job` on the settled job | returns `False`, balances, hold and ledger rows identical, `invariant_ok()` | critical | pinned |
+| receipt for a job already marked `failed` | refused, balance unchanged, zero ledger rows for the job | critical | pinned |
+
+No defect was found in X1: the model pattern (`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`),
+`get_client_ip`'s normalisation and the settlement idempotency already held. The
+tests exist so they cannot regress; that is the whole of this item's evidence.
 
 ## 4. D — detection
 
