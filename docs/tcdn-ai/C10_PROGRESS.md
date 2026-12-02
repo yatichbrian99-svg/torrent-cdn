@@ -15,7 +15,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | X4 — verification-path attacks | NOT DONE | — | — |
 | X5 — fuzz report | NOT DONE | — | — |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
-| D2 — reserved verification capacity | PARTIAL | (D2 commit) | report §4; `tests/test_ai_verification_capacity.py` (12 tests); missing: 50-client saturation coverage number |
+| D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); missing: 50-client saturation coverage number |
 | F1 — soak S-a / S-b at final commit | NOT DONE | — | — |
 | F2 — slice standalone proof | NOT DONE | — | — |
 | F3 — ci_local.sh full run | NOT DONE | — | — |
@@ -45,4 +45,23 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-X1 (hostile input + double-settle replay), then X2-X5, then the missing D2 saturation measurement, then F1-F4.
+**X1** — header/body injection at below-capacity load with a free worker
+(CRLF/NUL/bidi in prompt, model and user fields; assert response headers, logs
+and Redis keys carry no injected content), plus double-settle replay on a
+really completed job (receipt, settle, pull-fail) with balances and the ledger
+unchanged. Then X2, X3, X4, X5, the missing D2 saturation number, and F1-F4.
+
+## Lane results so far
+
+| After | Full AI lane |
+|---|---|
+| Z2 fix (98c233f) | 1012 passed, 12 skipped, 0 failed (272.90 s) |
+| D1 (222a5cc) | 1017 passed, 12 skipped, 0 failed (286.92 s) |
+| D2 (c56af6e) | 1029 passed, 12 skipped, 0 failed (284.15 s) |
+
+## CI on c56af6e
+
+ruff check, ruff format + mypy, ai-store, container-scan: pass. `tests` and
+ZAP: pending when this was written. dependency-audit: **fail** on a new npm
+HIGH advisory in the transitive `ws` package — not caused by this branch (see
+report §10).

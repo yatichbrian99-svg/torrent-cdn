@@ -182,6 +182,8 @@ Not started.
 |------|-------|
 | STEP 0 | `docs/tcdn-ai/C10_SPEC.md`, `docs/tcdn-ai/C10_PROGRESS.md` |
 | Z1 | `backend/scripts/pull_soak.py`, `backend/tests/test_ai_soak_duplicate_counter.py` |
+| D1 | `backend/app/ai/config.py`, `backend/app/ai/store.py`, `backend/app/ai/routes.py`, `backend/tests/test_ai_canary_schedule.py` |
+| D2 | `backend/app/ai/config.py`, `backend/app/ai/service.py`, `backend/tests/test_ai_verification_capacity.py` |
 | Z2 | `backend/app/ai/models.py`, `backend/app/ai/routes.py`, `backend/app/ai/service.py`, `backend/app/ai/worker.py`, `backend/tests/test_ai_verification_receipt_route.py`, `backend/scripts/pull_soak.py` |
 
 ## 7. Tests
@@ -219,8 +221,16 @@ isolated Postgres 55432 / Redis 56379, flag on):
 
 ## 9. Not verified, and why
 
-- Everything under X, D and F: not started.
-- The QoS numbers from the earlier soaks are not re-measured here.
+- X1-X5: not started.
+- D2's saturation coverage number (completed/sampled with loss reasons at 50
+  clients): not measured. It needs a saturation soak on the isolated
+  containers; the code and its 12 tests are in place.
+- F1-F4: not started, so no final-commit soak, no slice standalone proof, no
+  full `ci_local.sh` run and no gate table.
+- No soak was run in this session at all, so the Z1 gate (`customer duplicate
+executions: 0`) is proven by the unit tests of the counter, not by fresh soak
+  output. That fresh paste belongs to F1 at the final commit.
+- CI `tests` and ZAP for c56af6e were still running when this was written.
 
 ## 10. Decisions needed
 
@@ -237,3 +247,6 @@ isolated Postgres 55432 / Redis 56379, flag on):
 | 6188e71 | Z2 — accept verification and canary receipts on the receipt route |
 | 03a8e63 | Z2 — receipt-failure diagnostics in the soak report |
 | 98c233f | Z2 — only the assigned node can acknowledge a canary run; lint |
+| 39416ac | Z3 — ZAP result and CI table |
+| 222a5cc | D1 — deterministic, persisted canary schedule |
+| c56af6e | D2 — reserved verification capacity (partial: code + tests) |
