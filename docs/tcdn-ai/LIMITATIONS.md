@@ -174,11 +174,29 @@ your deployment, the corresponding guarantee does not exist.
 18. **The gateway's token count is a count of frames plus a text estimate, not a
 tokenizer.** No tokenizer ships with this build (row 2.8 is `MISSING`), so the
 gateway measures the completion as the number of token frames the worker
-streamed, floored by `len(text) // 4`. That is enough to catch an overclaim of
-whole tokens (the case that costs money), but a worker whose frames are large
-can bill up to the tolerance above it, and an engine whose own tokenisation
-differs from the estimate is flagged as an under-claim rather than corrected.
-The fix is a real tokenizer at the gateway, which is the same work as row 2.8.
+streamed, floored by `len(text) // 4`. For a gateway-mode job that measurement is
+the exact ceiling on billable output (C10/R9), so the count being approximate is
+what limits the ceiling: a worker that streams fewer, larger frames than its
+engine's real token count is paid for what the gateway counted, not for what it
+produced. An engine whose own tokenisation differs from the estimate is flagged
+as an under-claim rather than corrected. The fix is a real tokenizer at the
+gateway, which is the same work as row 2.8.
+
+19. **An unmeasured gateway job bills zero output, and a measurement that lands
+late only flags.** R9 makes unmeasured output unbillable. A gateway-mode receipt
+that arrives without a measurement is acknowledged as `running` and settled out
+of band: the measurement settles it, and a background task closes the window at
+zero output (`gateway_output_unmeasured`) after
+`TCDN_AI_GATEWAY_MEASUREMENT_WAIT_SECONDS` (default 5 s). That is the safe
+direction: it costs the node revenue and never charges the customer for
+undelivered tokens. A measurement that arrives after that settlement is recorded
+and flags `gateway_measured_after_settlement`; it does not rewrite the settled
+charge, because money moves only through the admin refund path. Two residual
+properties: the window is a wall-clock bound, not an ordering guarantee (a
+gateway stalled past it bills zero output just like a gateway that measured
+nothing); and the deferred settlement lives in the receiving process, so a
+replica that exits inside the window leaves the job to the TTL sweep — which
+releases the hold and likewise bills nothing.
 
 ## Canonical token counting is shadow-only (Phase B2)
 

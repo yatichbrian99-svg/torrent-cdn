@@ -14,8 +14,9 @@ every number below comes from a run with that configuration.
 | X1 header/body injection, double-settle replay | DONE | §3c |
 | X2 money races, two uvicorn processes | DONE | §3e |
 | X3 hostile coordinator vs pull loop | DONE | §3f |
-| X4 verification-path attacks | NOT DONE | — |
-| X5 fuzz report | NOT DONE | — |
+| X4 verification-path attacks | DONE | §3g |
+| R9 gateway-measurement authority (Addendum 1) | DONE | §3h |
+| X5 fuzz report | PARTIAL — library-level only; per-route HTTP table outstanding | §3d |
 | D1 deterministic canary schedule | DONE | §4 |
 | D2 reserved verification capacity | PARTIAL — code+tests DONE, 50-client coverage number missing | §4 |
 | F1 soak S-a / S-b | NOT DONE | — |
@@ -495,6 +496,161 @@ It now gets the pull start window (capped at 5 s) before being declared idle;
 a stream that delivered frames and then stopped keeps the 1 s idle. Before and
 after: 1 failure in the lane run, then 3 consecutive `3 passed` runs of
 `test_ai_canary_live.py`; full lane green below.
+
+## 3h. R9 — the gateway's measurement, not the receipt, is the output authority
+
+Addendum 1, item 1. The hole: `_reconcile_and_settle` read
+`get_gateway_measurement`, and when the row did not exist it fell through to
+billing the receipt in full. "No measurement yet" therefore meant "believe the
+claim" — and a pull worker could stream zero frames, sign a receipt for a full
+answer, and be paid for output nobody received.
+
+Reproduced first against two real uvicorn replicas on real Postgres + Redis
+(`tests/test_ai_gateway_measurement_authority.py`, seeded before the fix):
+
+```
+E   AssertionError: {'job_id': '8e0feb5c95ad48cb8e344cd8bf7e03bd', 'status': 'settled',
+ 'billable_input_tokens': 1, 'billable_output_tokens': 8, ...}
+E   AssertionError: {'job_id': '2243df167489486a85629acbb64ccfc4', 'status': 'settled',
+ 'billable_input_tokens': 40, 'billable_output_tokens': 8, ...}
+5 failed, 1 passed in 34.15s
+```
+
+That is the hostile case billed in full: 8 output tokens after zero frames. The
+second failure is the tolerance hole on a *partial* delivery — gateway measured
+3 delivered tokens against a receipt claiming 8, and the 25 % total comparison
+(138 + 34 > 168) let the higher output through. R9's ceiling is exact on output,
+not within a band.
+
+Fix (`backend/app/ai/service.py`, `store.py`, `config.py`):
+
+- `ai_jobs.via_gateway` records that the coordinator's gateway held the job's
+  plaintext; `JobRecord.via_gateway` carries it into settlement. Only
+  `Coordinator._place` writes job rows, so the flag is set from the same
+  `via_gateway=` argument the scheduler already uses.
+- New knob `gateway_measurement_wait_seconds` (default 5 s). A gateway-mode
+  receipt with no measurement is acknowledged `running` and settlement is
+  deferred *out of band*: the measurement settles the job when it lands, and a
+  background task closes the window at zero output if it never does. Out of
+  band is the load-bearing part — a pull worker posts its receipt inside its
+  frame upload, and the gateway cannot measure until that upload's final frame
+  arrives (see the finding below).
+- With a measurement present: `billed_output = min(receipt, measured)` exactly
+  for gateway-mode jobs. Input keeps the existing tolerance comparison — a
+  chat-template offset is a counting difference, a token frame never streamed is
+  not.
+- With the window closed and no measurement: output bills **zero**
+  (`gateway_output_unmeasured`), input is bounded by the placed count exactly as
+  direct mode bounds it, the hold is released by the normal settlement, and the
+  node records an overclaim event.
+- A measurement that arrives after the settlement is recorded and flags
+  `gateway_measured_after_settlement`; the settled charge is not rewritten.
+- Audit `billed_from` now distinguishes `gateway_measurement`,
+  `gateway_measurement_absent` and `worker_receipt`.
+- SDK/direct mode is untouched: no `via_gateway`, no measurement, receipt is the
+  only count (pinned by the last test below).
+
+Evidence, 50 runs per case across two replicas (receipt alternates A/B), the
+harness's 0.5 s window and 1 s no-frame idle (the deferred settlement must beat
+the abandon), each batch its own fresh database:
+
+```
+R9 zero frames, receipt claims 8 output tokens (100 runs)
+outcomes                                                          runs
+200 running (receipt_recorded; awaiting the gateway measurement (settles at zero output after 0.5s without one))  50
+gateway: 503                                                       50
+
+R9 zero frames (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+ledger_invariants.py after R9 zero frames (50 runs):
+database: 127.0.0.1:55432/c10_x2_41a1197d91
+PASS ledger_balanced (101) — 101 postings, 100000150 micro moved
+PASS job_totals_match_ledger (50) — 50 settled jobs match their postings
+PASS splits_exact (50) — 50 settled jobs split exactly
+PASS no_negative_available (1) — 1 customer accounts have a non-negative balance
+PASS no_orphan_holds (0) — no open hold belongs to a finished job
+open holds: 0 (0 micro); ledger entries: 101 (100000150 micro)
+
+R9 partial frames, receipt claims 8 output tokens (50 runs)
+outcomes                                                          runs
+200 settled (billed from the worker receipt; flagged for review: node_overclaim)  50
+PASS ledger_balanced (151) — 151 postings, 100006900 micro moved
+PASS job_totals_match_ledger (50) — 50 settled jobs match their postings
+
+R9 receipt before measurement (50 runs, two replicas) (50 runs)
+outcomes                                                          runs
+200 running (receipt_recorded; awaiting the gateway measurement (settles at zero output after 0.5s without one))  50
+PASS ledger_balanced (151) — 151 postings, 100006900 micro moved
+(settled at 40 in / 3 out after the measurement landed)
+
+R9 measurement before receipt (50 runs, two replicas) (50 runs)
+outcomes                                                          runs
+200 settled (billed from the worker receipt; flagged for review: node_overclaim)  50
+PASS ledger_balanced (151) — 151 postings, 100006900 micro moved
+
+R9 direct-mode receipt still billed in full (10 runs)
+outcomes                                                          runs
+200 settled (billed from the worker receipt)                       10
+PASS ledger_balanced (31) — 31 postings, 100001680 micro moved
+
+R9 measurement after settlement (50 runs) (50 runs)
+outcomes                                                          runs
+200 running (receipt_recorded; awaiting the gateway measurement (settles at zero output after 0.5s without one))  50
+PASS ledger_balanced (101) — 101 postings, 100000150 micro moved
+
+6 passed in 175.39s (0:02:55)
+```
+
+Every run of the first and fourth blocks settled at `1 in / 0 out = 3 micro`
+(`1*3`) and was flagged `gateway_output_unmeasured` after the window; every run
+of the third block deferred, then settled at `40 in / 3 out = 138 micro`
+(`120 + 18`) as soon as the measurement landed — never the claimed
+`40 in / 8 out = 168 micro` (`120 + 48`).
+
+### Finding: the bounded wait deadlocked the normal pull flow
+
+The first full lane after the change failed ten pull tests
+(`test_ai_pull_worker`, `test_ai_pull_canary`, `test_ai_pull_openai_client`,
+`test_ai_pull_redis_outage`) with `worker frame stream went idle` / 503 at the
+gateway and a `ClientDisconnect` in the upload handler. Root cause is ordering,
+not billing: a pull worker posts its signed receipt *inside* its frame upload
+and only then yields the final frame (`WorkerAgent.stream_frames`), and the
+gateway cannot measure until that final frame arrives. Waiting in the receipt
+request therefore blocked the very request that produces the measurement; with
+the harness's 1 s idle the gateway gave up first, and in production (30 s idle,
+5 s window) the same ordering would have settled an honest job at zero output.
+
+Fix: when the measurement is missing and a frame stream for the job is still
+open, the receipt is recorded and settlement is **deferred**
+(`receipt_recorded; awaiting the gateway measurement`) — the `finalize` that
+follows settles it with the count. The bounded wait applies only when no upload
+is in flight, which is exactly the hostile zero-frame case and the receipt-first
+ordering above. Before/after on the affected modules:
+
+```
+# before (full lane, code as first written)
+10 failed, 1067 passed, 12 skipped, 11 warnings in 1056.56s (0:17:36)
+
+# after the deferral
+tests/test_ai_pull_worker.py + tests/test_ai_gateway_measurement_authority.py
+10 passed in 194.56s (0:03:14)
+```
+
+The one existing test whose expectation R9 changed is X2's no-frame pull case.
+Its window (5 s, the shipping default) is longer than the harness's 0.2 s
+no-frame idle, so the gateway's abandon now lands *inside* the wait and the job
+is failed (hold released, no ledger leg) before the receipt can settle. It was
+rewritten as `test_a_pull_receipt_before_the_frames_loses_to_the_abandon`: the
+receipt is refused with the stable `job_failed` code, `legs=0`, `hold=released`
+— still nothing billed, and zero-output settlement is pinned in the R9 suite
+where the window is shorter than the abandon. A job the gateway already failed
+can no longer be settled by a receipt that was waiting for its measurement; the
+wait re-reads the job and refuses a terminal one.
+
+For comparison, the seeded model's prices restated: before the fix the zero-frame
+claim settled at `1 in / 8 out = 51 micro` (`1*3 + 8*6`); after it settles at
+`1 in / 0 out = 3 micro`, with the gateway's own 503 abandon afterwards adding
+no ledger leg. Every batch above is its own fresh database, so each pasted
+`ledger_invariants.py` covers only that batch.
 
 ## 4. D — detection
 

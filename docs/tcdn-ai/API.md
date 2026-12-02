@@ -92,9 +92,22 @@ is placed atomically. Insufficient balance → `402 insufficient_credits`.
 ```
 
 In gateway mode the `usage` in every response is the **gateway's own measurement**
-of the prompt it encrypted and the tokens it delivered, not the worker's claim:
-where the two disagree beyond tolerance the lower count is billed and the node is
-flagged. In SDK mode the receipt is the only count there is.
+of the prompt it encrypted and the tokens it delivered, not the worker's claim.
+That measurement is the authority for output: billable output is
+`min(receipt_output_tokens, gateway-measured delivered tokens)` — a token frame
+the gateway never delivered is output it cannot bill, exactly rather than within
+a tolerance band. Where the two disagree the lower count is billed and the node
+is flagged. A pull job that streamed zero frames therefore bills **zero output**
+(the input hold is released by the same settlement). A gateway-mode receipt
+that arrives before the measurement is **recorded and deferred**: the response
+is a 200 with `status: running` and a reason naming the measurement, because a
+pull worker posts its receipt inside the frame upload that the gateway still has
+to consume. The measurement settles the job when it lands; if none arrives
+within `TCDN_AI_GATEWAY_MEASUREMENT_WAIT_SECONDS` (default 5 s), a background
+task closes the job at zero output and flags `gateway_output_unmeasured`. A
+measurement that lands after settlement flags
+`gateway_measured_after_settlement` instead of rewriting the charge. In SDK mode
+the receipt is the only count there is and none of this applies.
 
 The receipt settles the job by itself: it is the worker's signed claim, and it is
 billed on its own token counts (capped at the placed hold) **whether or not the

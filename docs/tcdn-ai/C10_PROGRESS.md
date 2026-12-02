@@ -14,6 +14,8 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | X2 — money races, two uvicorn processes | DONE | 0c57a33 | report §3e; `tests/test_ai_money_races.py` (12 tests, 50 runs per race); 2 defects fixed (refund 2**63 → 500; string token coercion) |
 | X3 — hostile coordinator vs pull loop | DONE | fa61454 | report §3f; `tests/test_ai_hostile_coordinator.py` (11 tests); 2 availability defects fixed (instant-204 hot loop; refused pull-start killed the loop); policy-lane readiness flake fixed |
 | X4 — verification-path attacks | DONE | a0fdbc3 | report §3g; `tests/test_ai_verification_paths.py` (6 tests, 50 runs per attack); 2 fixes (verification ticket TTL tell; canary bank fingerprint) + 1 lane flake root-caused (canary no-frame idle) |
+| STEP 0 (Addendum 1) — rulings persisted | DONE | 3302f27 | C10_SPEC.md "Addendum 1" |
+| R9 (Addendum 1, item 1) — gateway-measurement authority | DONE | 919d13a | report §3h; `tests/test_ai_gateway_measurement_authority.py` (6 tests, 50 runs per case across two replicas); zero-frame claim billed 8 → 0 output; strict output ceiling; deferred settlement + bounded window knob |
 | X5 — fuzz report | PARTIAL | no commit (artifact only) | report §3d: 7 parser targets, 6,899,587 cases, 0 findings; per-route HTTP table not produced |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
@@ -46,18 +48,19 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-**X2 row 9 — gateway-measurement authority** (the ruling issued with this
-session's scope): a receipt must never bill for output the gateway did not
-measure. For gateway-mode pull jobs, billable output = min(receipt,
-gateway-measured delivered tokens); zero delivered frames bills zero for
-output; a receipt that arrives before the measurement waits for it within a
-configurable bounded window and never settles above it. Reproduce first with a
-failing test (hostile pull worker, valid signed receipt, zero frames), then
-partial frames + a larger claim, then both orderings 50 runs each across two
-processes. SDK/direct mode unchanged.
-Then a complete X5 (per-route HTTP fuzz table with per-route case counts and
-every distinct non-4xx result), then F1-F4 (F1 carries D2's saturation
-coverage number).
+**C-PRIV — canary bank privacy** (Addendum 1, item 2). The committed canary
+bank is public: the repo keeps only the mechanism plus synthetic fixtures, the
+real bank lives in the DB registry loaded from a gitignored file by an
+admin-only route/script, with rotation (retire/add, per-probe use count and
+cooldown), parametric probes whose expected output is derived deterministically,
+history scan for the old bank (treat it as burned), tests moved to synthetic
+fixtures, soak seeding from the private file, re-measured indistinguishability,
+a test that fails if a production canary prompt appears under `backend/` or
+`docs/`, and a commit block on the private canary path.
+Then the complete HTTP-level X5 (per-route fuzz table with per-route case counts
+and every distinct non-4xx result), then F1-F4 (F1 carries D2's saturation
+coverage number), then the X4 dispatch-delay distribution measurement (200
+samples per run class) still listed as "not measured".
 
 ## Lane results so far
 
@@ -70,6 +73,7 @@ coverage number).
 | X2 (0c57a33) | 1054 passed, 12 skipped, 0 failed (417.32 s) |
 | X3 (fa61454) | 1065 passed, 12 skipped, 0 failed (365.95 s) |
 | X4 (a0fdbc3) | 1071 passed, 12 skipped, 0 failed (516.93 s) |
+| R9 (919d13a) | 1077 passed, 12 skipped, 0 failed (656.48 s) |
 
 ## CI on c7bec2c (X3 pushed)
 
