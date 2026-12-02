@@ -77,3 +77,8 @@ coverage number).
 `f950413`), ai-store, container-scan, frontend-checks, fullstack-audit, fuzz,
 gitleaks, sast, secret-scan, static-audit, storage-publicity, Semgrep OSS and
 `tests`: **pass**. ZAP: still running when this was written (~20 min job).
+
+## CI on f9bfab0 (X4 pushed)
+
+`gh pr checks 89`: 18 pass, 0 fail, 4 skipping (the live-only lanes),
+`tests` pass (2m52s), ZAP pass (19m29s) — no pending checks left.
