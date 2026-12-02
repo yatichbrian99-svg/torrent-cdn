@@ -6,6 +6,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | Item | Status | Commit | Evidence |
 |------|--------|--------|----------|
 | STEP 0 — spec persisted | DONE | 5251d2e | this file + C10_SPEC.md |
+| ws HIGH advisory (GHSA-37g9-w4hg-h9qr) | DONE | (ws commit) | report §3b |
 | Z1 — duplicate-execution counter | DONE | d86f452 | report §2.1; `tests/test_ai_soak_duplicate_counter.py` (4 tests) |
 | Z2 — receipt route review + attacks | DONE | 6188e71, 03a8e63, 98c233f | report §2.2; `tests/test_ai_verification_receipt_route.py` (13 tests) |
 | Z3 — ZAP + CI table | DONE | 5251d2e / 98c233f | report §3, §8 |
@@ -15,7 +16,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | X4 — verification-path attacks | NOT DONE | — | — |
 | X5 — fuzz report | NOT DONE | — | — |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
-| D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); missing: 50-client saturation coverage number |
+| D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
 | F1 — soak S-a / S-b at final commit | NOT DONE | — | — |
 | F2 — slice standalone proof | NOT DONE | — | — |
 | F3 — ci_local.sh full run | NOT DONE | — | — |

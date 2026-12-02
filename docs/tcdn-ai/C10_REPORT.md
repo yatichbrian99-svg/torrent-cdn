@@ -102,6 +102,32 @@ format+mypy green; dependency-audit is red on the new `ws` advisory, which is
 not caused by this item (see §10), and ZAP for that commit was still running
 when this was written.
 
+## 3b. dependency-audit: the npm `ws` HIGH (fixed)
+
+Ruling: fix in its own commit by moving to the patched version in the
+lockfile; do not regenerate the baseline or accept a HIGH.
+
+- Advisory: **GHSA-37g9-w4hg-h9qr**, "ws: Memory exhaustion DoS via unbounded
+automatic pong responses", affected range `>=8.0.0 <8.23.0`, patched
+**8.23.0**.
+- Who pulls it in: `webtorrent@2.8.5` (a **production** dependency)
+  → `torrent-discovery@11.0.21` → `bittorrent-tracker@11.2.3` → `ws`, and
+  `bittorrent-tracker@11.2.3` → `@thaunknown/simple-websocket@9.1.5` → `ws`.
+  Both dependents declare a caret range (`^8.17.0`, `^8.21.1`), so no direct
+  dependency had to change.
+- Reachability: the tracker's `browser` field maps its Node-only modules to
+  `false` (`./server.js`, `./lib/client/http-tracker.js`, `./lib/client/udp-tracker.js`),
+  and `ws` internals (`perMessageDeflate`) appear only in the **server** bundle
+  (`.next/server/chunks/4943.js`), never in `.next/static`. So it is a
+  production-runtime dependency of the Node/SSR side and is not shipped to the
+  browser — still fixed, because the SSR path opens tracker sockets.
+- Change: `frontend/package-lock.json` only, 3 lines, `ws 8.22.2 → 8.23.1`
+  (`package.json` byte-identical).
+- Before: `npm audit --json` → `{"high": 1, "total": 1}`. After: `{"high": 0, "total": 0}`.
+- Frontend gates after the bump: `npx tsc --noEmit` clean; `npm run test:coverage`
+  → **211 passed (211)**; `npm run build` succeeds and the webtorrent patch
+  guard reports OK.
+
 ## 4. D — detection
 
 ### D1 — deterministic canary schedule
