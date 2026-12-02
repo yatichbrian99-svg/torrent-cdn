@@ -76,6 +76,11 @@ def _validate_money(value: int, field: str) -> int:
         raise TypeError(f"{field} must be an integer number of micro-credits")
     if value < 0:
         raise ValueError(f"{field} must be >= 0")
+    if value > 2**63 - 1:
+        # The ledger column is BIGINT. Without this the insert failed inside
+        # the store and an admin's oversized amount surfaced as a 500 (C10/X2)
+        # instead of a refusal naming the field.
+        raise ValueError(f"{field} must fit a signed 64-bit integer")
     return value
 
 
@@ -281,8 +286,11 @@ class ReceiptPayload(_Strict):
     account_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     model: str
     manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    input_tokens: int = Field(ge=0, le=10**9)
-    output_tokens: int = Field(ge=0, le=10**9)
+    #: ``strict``: a receipt is a signed claim about money. "10" or True is not
+    #: 10, and coercing it here made the value the coordinator billed differ in
+    #: type from the value the worker signed (C10/X2).
+    input_tokens: int = Field(ge=0, le=10**9, strict=True)
+    output_tokens: int = Field(ge=0, le=10**9, strict=True)
     output_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     started_at: int
     finished_at: int
@@ -463,7 +471,7 @@ class RefundRequest(_Strict):
     """An admin credit adjustment. Money only moves as a ledger entry (4.6)."""
 
     account_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
-    amount_micro: int
+    amount_micro: int = Field(strict=True)
     reason: str = Field(min_length=3, max_length=500)
     #: Operator reference (ticket id). Required because it is the idempotency
     #: key: a retried refund must not credit the account twice.
