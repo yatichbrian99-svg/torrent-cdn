@@ -2457,6 +2457,7 @@ class PostgresStore:
             "faulty_node_id",
             "completed_at",
             "shadow_output_sha256",
+            "ticket",
             "tertiary_job_id",
             "tertiary_node_id",
             "tertiary_ticket",

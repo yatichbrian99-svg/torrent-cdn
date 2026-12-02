@@ -1081,7 +1081,7 @@ class Coordinator:
             max_tokens=request.max_tokens,
             max_price_micro=quote.total_micro,
             now=now,
-            ttl_seconds=self._verification_ticket_lifetime(),
+            ttl_seconds=int(self.settings.ticket_ttl_seconds),
         )
         await self.store.save_verification(
             VerificationRecord(
@@ -1107,13 +1107,6 @@ class Coordinator:
                 "verification_job_id": verification_job_id,
                 "owner_unknown": selection.owner_unknown,
             },
-        )
-
-    def _verification_ticket_lifetime(self) -> int:
-        """A sample's ticket outlives the customer job it waits behind (C9/L1)."""
-        return max(
-            int(self.settings.ticket_ttl_seconds),
-            int(self.settings.verification_ticket_ttl_seconds),
         )
 
     def _reserved_pull_slots(self, free: int) -> int:
@@ -1260,7 +1253,7 @@ class Coordinator:
             max_tokens=job.max_tokens,
             max_price_micro=job.max_price_micro or 0,
             now=now,
-            ttl_seconds=self._verification_ticket_lifetime(),
+            ttl_seconds=int(self.settings.ticket_ttl_seconds),
         )
         await self.store.update_verification(
             record.job_id, verification_node_id=node.node_id, ticket=ticket_document
@@ -1418,9 +1411,11 @@ class Coordinator:
         to two verifiers.
         """
         record = await self.store.get_verification(job_id)
-        if record is None or record.status != "scheduled" or not record.ticket:
+        if record is None or record.status != "scheduled":
             return None
-        ticket = record.ticket
+        # The stored ticket is durable evidence that the sample was scheduled;
+        # the one handed over is minted below, at handoff time (C10/X4).
+        ticket = record.ticket or {}
         node = await self.store.get_node(record.verification_node_id)
         if node is None or (not node.endpoint and node.transport != "pull"):
             await self.store.update_verification(job_id, status="no_alternate_endpoint")
@@ -1447,6 +1442,7 @@ class Coordinator:
         if lost:
             await self._lose_verification_sample(job_id, lost)
             return None
+        ticket = await self._fresh_verification_ticket(record, node)
         await self.store.update_verification(job_id, status="dispatched")
         await self.store.audit(
             "job.verification_dispatched",
@@ -1463,6 +1459,35 @@ class Coordinator:
             verification_job_id=record.verification_job_id,
             ticket=ticket,
         )
+
+    async def _fresh_verification_ticket(
+        self, record: VerificationRecord, node: NodeRecord
+    ) -> dict[str, Any]:
+        """Mint the sample's ticket at handoff time, with a customer lifetime.
+
+        The ticket is a wire object: the worker reads ``expires_at -
+        issued_at`` before it runs anything, so a sample carrying a longer
+        lifetime than every customer job is a check announced in the envelope
+        (C10/X4). The run waits behind the primary completion, so the ticket is
+        issued now -- at the handoff -- rather than kept alive from scheduling
+        time with a longer life.
+        """
+        job = await self.store.get_job(record.job_id)
+        if job is None:  # pragma: no cover - the record outlived its job
+            return record.ticket or {}
+        document, _ticket = self.tickets.issue(
+            job_id=record.verification_job_id,
+            account_id=job.account_id,
+            node_id=node.node_id,
+            model=job.model,
+            worker_public_key=node.session_public_key,
+            confidentiality=Confidentiality(node.confidentiality),
+            max_tokens=job.max_tokens,
+            max_price_micro=job.max_price_micro or 0,
+            now=int(self.clock()),
+        )
+        await self.store.update_verification(record.job_id, ticket=document)
+        return document
 
     @staticmethod
     def _assignment(
@@ -2011,7 +2036,7 @@ class Coordinator:
                 max_tokens=job.max_tokens,
                 max_price_micro=job.max_price_micro or 0,
                 now=now,
-                ttl_seconds=self._verification_ticket_lifetime(),
+                ttl_seconds=int(self.settings.ticket_ttl_seconds),
             )
             await self.store.update_verification(
                 record.job_id,
@@ -2162,7 +2187,7 @@ class Coordinator:
                 max_tokens=job.max_tokens,
                 max_price_micro=job.max_price_micro or 0,
                 now=now,
-                ttl_seconds=self._verification_ticket_lifetime(),
+                ttl_seconds=int(self.settings.ticket_ttl_seconds),
             )
             runs = [dict(run) for run in record.extra_runs]
             runs.append(

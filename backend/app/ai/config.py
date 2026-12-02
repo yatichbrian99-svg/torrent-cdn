@@ -355,10 +355,11 @@ class AISettings(BaseSettings):
     #: is platform-paid and counts against ``verification_daily_cap``.
     verification_max_executions: int = Field(default=5, ge=2, le=5)
     # ── Verification lane (C9/L1) ───────────────────────────────────────────
-    # A sampled run is dispatched only after the primary completion, so its
-    # signed ticket must outlive the customer's own job, not the 120 s a
-    # customer ticket needs. Issued once, used once, never reached by a client.
-    verification_ticket_ttl_seconds: int = Field(default=300, ge=30, le=900)
+    # A sampled run is dispatched only after the primary completion. Its ticket
+    # is therefore minted at handoff time, not at scheduling time, and with the
+    # same on-wire lifetime as a customer job's (``ticket_ttl_seconds``): a
+    # longer lifetime would tell a worker, from the envelope alone, that the
+    # job is a check (C10/X4).
     #: How long a chosen pull verifier's single park slot is held for the sample
     #: between scheduling and handoff. The lane is one handoff per parked worker
     #: (the same slot a customer job takes), so a sample that cannot hold a slot

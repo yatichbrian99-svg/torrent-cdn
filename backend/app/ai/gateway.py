@@ -820,11 +820,21 @@ class Gateway:
                 code="pull_store_unavailable",
             )
         idle = float(self.settings.pull_gateway_idle_timeout_seconds)
+        # A stream that never delivered a frame has not stalled: the worker has
+        # only just been handed the run, and its *start window* is the bound that
+        # applies. A 1 s idle fired before a burst of workers acked, the run was
+        # marked ``dispatch_failed``, and the worker's valid start was then
+        # refused as an unknown job (C10/X4: 2 of 50-canary bursts under load).
+        # Capped so a worker that is gone for good still fails the run promptly.
+        start_window = min(
+            max(idle, float(self.settings.pull_start_timeout_seconds)), 5.0
+        )
         poll = float(self.settings.pull_frame_poll_seconds)
         last_id = "0-0"
         buffer = b""
         sequence = 0
         last_progress = time.monotonic()
+        received = False
         try:
             while True:
                 entries = await frames_store.read(verification_job_id, last_id)
@@ -832,6 +842,7 @@ class Gateway:
                 if not entries:
                     await asyncio.sleep(poll)
                 if entries:
+                    received = True
                     last_progress = now
                     for entry_id, raw in entries:
                         last_id = entry_id
@@ -848,7 +859,7 @@ class Gateway:
                             elif frame.kind == FINAL_FRAME:
                                 yield json.loads(frame.body.decode("utf-8"))
                                 return
-                elif now - last_progress >= idle:
+                elif now - last_progress >= (idle if received else start_window):
                     raise UnavailableError(
                         "verification frame stream went idle",
                         code="worker_stream_incomplete",
