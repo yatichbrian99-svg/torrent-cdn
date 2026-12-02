@@ -14,8 +14,8 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | X3 — hostile coordinator vs pull loop | NOT DONE | — | — |
 | X4 — verification-path attacks | NOT DONE | — | — |
 | X5 — fuzz report | NOT DONE | — | — |
-| D1 — deterministic canary schedule | DONE | 39416ac-pending | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
-| D2 — reserved verification capacity | NOT DONE | — | — |
+| D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
+| D2 — reserved verification capacity | PARTIAL | (D2 commit) | report §4; `tests/test_ai_verification_capacity.py` (12 tests); missing: 50-client saturation coverage number |
 | F1 — soak S-a / S-b at final commit | NOT DONE | — | — |
 | F2 — slice standalone proof | NOT DONE | — | — |
 | F3 — ci_local.sh full run | NOT DONE | — | — |
@@ -45,4 +45,4 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-D2 (reserved verification capacity), then X1.
+X1 (hostile input + double-settle replay), then X2-X5, then the missing D2 saturation measurement, then F1-F4.

@@ -211,6 +211,14 @@ class AISettings(BaseSettings):
             "TCDN_AI_PULL_TRANSPORT", "TCDN_AI_PULL_TRANSPORT_ENABLED"
         ),
     )
+    #: C10/D2: share of parked pull slots that customer placement may not take,
+    #: so verification and canary runs always have somewhere to land. The floor
+    #: is ``max(1, ceil(free * fraction))``, capped at ``free - 1`` because
+    #: reserving the only free slot would starve customers -- the other half of
+    #: the same requirement -- and a verification run never takes the last slot
+    #: for the same reason. 0 disables the floor.
+    verification_reserved_slots_fraction: float = Field(default=0.1, ge=0.0, le=1.0)
+    #: Dedicated connection pool for blocking parks. A parked worker holds one
     #: Dedicated connection pool for blocking parks. A parked worker holds one
     #: connection for the whole long-poll, so this pool is separate from the
     #: client every ticket/nonce/rate-limit path uses. Default 12: the largest

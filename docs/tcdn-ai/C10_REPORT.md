@@ -17,7 +17,7 @@ every number below comes from a run with that configuration.
 | X4 verification-path attacks | NOT DONE | — |
 | X5 fuzz report | NOT DONE | — |
 | D1 deterministic canary schedule | DONE | §4 |
-| D2 reserved verification capacity | NOT DONE | — |
+| D2 reserved verification capacity | PARTIAL — code+tests DONE, 50-client coverage number missing | §4 |
 | F1 soak S-a / S-b | NOT DONE | — |
 | F2 slice standalone proof | NOT DONE | — |
 | F3 ci_local.sh | NOT DONE | — |
@@ -139,6 +139,30 @@ the bound under no load; the sweep order is deterministic and most-overdue
 first; the period is deterministic and bounded; a probe that cannot be handed
 off is retried next tick with its due time unchanged; a finished probe leaves a
 persisted `next_due` that a restart keeps.
+
+### D2 — reserved verification capacity (PARTIAL)
+
+Customer placement could take every parked slot, so samples were lost as
+`lost_sample` exactly when the fleet was busiest. New setting
+`verification_reserved_slots_fraction` (default 0.1): customer placement may not
+select the last `reserve` free parked pull nodes,
+`reserve = min(free - 1, max(1, ceil(free * fraction)))`, held deterministically
+as the last `reserve` node ids. Push workers are never held back (they consume
+no park). The cap at `free - 1` is the other half of the requirement: the floor
+can never leave a customer with nothing, and at one free slot `reserve = 0` so
+neither direction can deadlock. When a customer placement is shed while the
+floor was held, the overload path audits `pull.verification_floor_held` with the
+slot count, so the reason is named rather than inferred.
+
+Tests (`tests/test_ai_verification_capacity.py`, 12 tests): the floor's share,
+minimum and cap across 7 parametrised sizes; reserved nodes are not selectable
+by customers; a busy park is not counted and a push worker is never held; the
+floor never consumes all parking; no pull store means nothing is reserved; a
+reserved node is still selectable by the verification path.
+
+**Not done for D2:** the before/after coverage number under saturation at 50
+clients. That needs a saturation soak on the isolated containers; the code and
+tests above are DONE, the measurement is not, so the item is PARTIAL.
 
 A defect this work exposed and fixed: the first version capped the scan at
 `batch * 4` nodes, which let a block of 65 never-probed stale nodes in the

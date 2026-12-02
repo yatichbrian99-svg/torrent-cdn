@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import secrets
@@ -203,6 +204,10 @@ class Coordinator:
                 job_id, "pull_park_cancelled"
             )
         self._pull_watch_tasks: set[asyncio.Task[Any]] = set()
+        # How many parked slots the last customer placement left for
+        # verification (C10/D2). Read by the overload path so a shed placement
+        # says whether the floor or genuine saturation caused it.
+        self._verification_floor_held = 0
         # Canonical token counting (Phase B2, shadow only). The registry starts
         # empty unless verified documents were injected; an empty registry means
         # "no model can be counted", which the gateway records as a shadow error
@@ -751,7 +756,7 @@ class Coordinator:
                 enriched.append(candidate)
             return enriched
 
-        candidates = await _candidates()
+        candidates = await self._hold_verification_floor(await _candidates())
         requirements = Requirements(
             model=request.model,
             vram_gb=request.vram_gb or model.required_vram_gb,
@@ -777,6 +782,14 @@ class Coordinator:
                 selection = select_worker(candidates, requirements, now=now)
                 break
             except NoEligibleWorker:
+                if self._verification_floor_held:
+                    # Name the reason: this shed is deliberate capacity
+                    # reservation (D2), not a worker shortage.
+                    await self.store.audit(
+                        "pull.verification_floor_held",
+                        actor="coordinator",
+                        detail={"slots": self._verification_floor_held},
+                    )
                 if self.pull is None or wait_seconds <= 0:
                     raise
                 if time.monotonic() >= dispatch_deadline:
@@ -1102,6 +1115,55 @@ class Coordinator:
             int(self.settings.ticket_ttl_seconds),
             int(self.settings.verification_ticket_ttl_seconds),
         )
+
+    def _reserved_pull_slots(self, free: int) -> int:
+        """Parked pull slots customer placement must leave alone (C10/D2).
+
+        ``max(1, ceil(free * fraction))``, capped at ``free - 1``: reserving the
+        only free slot would starve customers, which is the failure the same
+        item forbids in the other direction. 0 when there is nothing to divide.
+        """
+        fraction = float(self.settings.verification_reserved_slots_fraction)
+        if free <= 1 or fraction <= 0:
+            return 0
+        return min(free - 1, max(1, math.ceil(free * fraction)))
+
+    async def _free_parked_pull(
+        self, candidates: list[WorkerCandidate]
+    ) -> list[WorkerCandidate]:
+        """Pull candidates parked with no reservation holding their slot."""
+        if self.pull is None:
+            return []
+        free: list[WorkerCandidate] = []
+        for candidate in candidates:
+            if candidate.transport != "pull" or not candidate.parked:
+                continue
+            if await self.pull.park_reservation(candidate.node_id) is None:
+                free.append(candidate)
+        return free
+
+    async def _hold_verification_floor(
+        self, candidates: list[WorkerCandidate]
+    ) -> list[WorkerCandidate]:
+        """Drop the parked slots reserved for verification and canaries (D2).
+
+        The reserved nodes are the last ``reserve`` free pull candidates by
+        node id, so the floor is stable across placements and every coordinator
+        derives the same answer. Push workers are untouched: they do not
+        consume a park slot.
+        """
+        free = await self._free_parked_pull(candidates)
+        reserve = self._reserved_pull_slots(len(free))
+        self._verification_floor_held = reserve
+        if reserve <= 0:
+            return candidates
+        held = {
+            candidate.node_id
+            for candidate in sorted(free, key=lambda candidate: candidate.node_id)[
+                -reserve:
+            ]
+        }
+        return [c for c in candidates if c.node_id not in held]
 
     async def _verification_candidates(
         self, candidates: list[WorkerCandidate]
