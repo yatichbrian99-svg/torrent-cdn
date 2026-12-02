@@ -57,6 +57,19 @@ history scan for the old bank (treat it as burned), tests moved to synthetic
 fixtures, soak seeding from the private file, re-measured indistinguishability,
 a test that fails if a production canary prompt appears under `backend/` or
 `docs/`, and a commit block on the private canary path.
+
+Starting points measured this session, so the next one does not re-derive them:
+`app/ai/canaries.py` holds 24 `CanaryProbeSpec` entries (48 lines each, all
+plaintext prompts) as `CANARY_PROBES`; the only consumers are
+`scripts/canary_register.py` (imports `CANARY_PROBES` and registers every probe
+for a model) and the canary scheduling path, which selects uniformly from the
+registry (`ai_canary_*` tables, `store.py` around the C8/V2b schema comment).
+`tests/test_ai_canary_live.py` and `tests/test_ai_canary_schedule.py` exercise
+the registry and the schedule; `tests/test_ai_verification_paths.py` §"canaries:
+is the probe a fingerprint?" measures indistinguishability against
+`TRAFFIC_CLASSES` and must be re-run against the new bank. The soak seeds
+canaries through the same script, so the private-file loader is the single
+change point.
 Then the complete HTTP-level X5 (per-route fuzz table with per-route case counts
 and every distinct non-4xx result), then F1-F4 (F1 carries D2's saturation
 coverage number), then the X4 dispatch-delay distribution measurement (200
@@ -74,6 +87,7 @@ samples per run class) still listed as "not measured".
 | X3 (fa61454) | 1065 passed, 12 skipped, 0 failed (365.95 s) |
 | X4 (a0fdbc3) | 1071 passed, 12 skipped, 0 failed (516.93 s) |
 | R9 (919d13a) | 1077 passed, 12 skipped, 0 failed (656.48 s) |
+| STEP 0 Addendum 1 (3302f27) | docs only |
 
 ## CI on c7bec2c (X3 pushed)
 
@@ -81,6 +95,11 @@ samples per run class) still listed as "not measured".
 `f950413`), ai-store, container-scan, frontend-checks, fullstack-audit, fuzz,
 gitleaks, sast, secret-scan, static-audit, storage-publicity, Semgrep OSS and
 `tests`: **pass**. ZAP: still running when this was written (~20 min job).
+
+## CI on 1fe0189 (R9 pushed)
+
+`gh pr checks 89`: 18 pass, 0 fail, 4 skipping (the live-only lanes), `tests`
+pass (2m55s), **ZAP pass (19m42s)** — no pending checks left.
 
 ## CI on f9bfab0 (X4 pushed)
 
