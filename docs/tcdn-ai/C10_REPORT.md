@@ -10,7 +10,7 @@ every number below comes from a run with that configuration.
 |------|--------|----------|
 | Z1 duplicate-execution counter | DONE | §2.1 |
 | Z2 receipt-route review and attacks | DONE | §2.2 |
-| Z3 ZAP + CI table | see §8 | §8 |
+| Z3 ZAP + CI table | DONE | §8 |
 | X1 header/body injection, double-settle replay | NOT DONE | — |
 | X2 money races, two uvicorn processes | NOT DONE | — |
 | X3 hostile coordinator vs pull loop | NOT DONE | — |
@@ -88,9 +88,19 @@ was imported but unused in `routes.py` (ruff F401) and `service.py` needed
 reformatting. Both were introduced by 6188e71 and are the reason that run was
 red.
 
-## 3. X — hostile input and money path
+## 3. Z3 — ZAP and the CI table
 
-Not started. Next item after Z3.
+ZAP (`DAST: ZAP scan`, run 46842292480 on 5251d2e, job 143325678431) passed
+with: HIGH 0, MEDIUM 0, LOW 3, INFO 8, and
+`HIGH accepted (40018, conditions met) 2 instance(s)` — alert 40018 is
+accepted only on the four paths reviewed in `docs/tcdn-ai/SQLI_40018.md`, and the
+workflow's rules file silences nothing else. The gate fails on HIGH, so 0 means
+pass.
+
+The CI table for 98c233f (this item's commit) has ruff check and ruff
+format+mypy green; dependency-audit is red on the new `ws` advisory, which is
+not caused by this item (see §10), and ZAP for that commit was still running
+when this was written.
 
 ## 4. D — detection
 
@@ -122,9 +132,9 @@ isolated Postgres 55432 / Redis 56379, flag on):
   the same four tests pass (`4 passed in 38.86s`).
 - after the Z2 fix: `1012 passed, 12 skipped, 0 failed in 272.90s`.
 
-## 8. CI table for the last pushed commit (5251d2e)
+## 8. CI table
 
-`gh pr checks 89`:
+`gh pr checks 89`, run on 5251d2e (the commit before the Z2 follow-up):
 
 | Check | Result |
 |-------|--------|
@@ -160,4 +170,4 @@ isolated Postgres 55432 / Redis 56379, flag on):
 | d86f452 | Z1 — count customer duplicates separately |
 | 6188e71 | Z2 — accept verification and canary receipts on the receipt route |
 | 03a8e63 | Z2 — receipt-failure diagnostics in the soak report |
-| (this commit) | Z2 — only the assigned node can acknowledge a canary run; lint |
+| 98c233f | Z2 — only the assigned node can acknowledge a canary run; lint |

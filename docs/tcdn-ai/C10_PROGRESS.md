@@ -7,8 +7,8 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 |------|--------|--------|----------|
 | STEP 0 — spec persisted | DONE | 5251d2e | this file + C10_SPEC.md |
 | Z1 — duplicate-execution counter | DONE | d86f452 | report §2.1; `tests/test_ai_soak_duplicate_counter.py` (4 tests) |
-| Z2 — receipt route review + attacks | DONE | 6188e71, 03a8e63, (this commit) | report §2.2; `tests/test_ai_verification_receipt_route.py` (13 tests) |
-| Z3 — ZAP + CI table | NOT DONE | — | — |
+| Z2 — receipt route review + attacks | DONE | 6188e71, 03a8e63, 98c233f | report §2.2; `tests/test_ai_verification_receipt_route.py` (13 tests) |
+| Z3 — ZAP + CI table | DONE | 5251d2e / 98c233f | report §3, §8 |
 | X1 — header/body injection, double-settle replay | NOT DONE | — | — |
 | X2 — money races, two uvicorn processes | NOT DONE | — | — |
 | X3 — hostile coordinator vs pull loop | NOT DONE | — | — |
@@ -45,4 +45,4 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-Z3, then X1.
+D1 (deterministic canary schedule), then D2.
