@@ -13,7 +13,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | X1 — header/body injection, double-settle replay | DONE | e74d78b | report §3c; `tests/test_ai_injection_boundary.py` (13 tests) |
 | X2 — money races, two uvicorn processes | DONE | 0c57a33 | report §3e; `tests/test_ai_money_races.py` (12 tests, 50 runs per race); 2 defects fixed (refund 2**63 → 500; string token coercion) |
 | X3 — hostile coordinator vs pull loop | DONE | fa61454 | report §3f; `tests/test_ai_hostile_coordinator.py` (11 tests); 2 availability defects fixed (instant-204 hot loop; refused pull-start killed the loop); policy-lane readiness flake fixed |
-| X4 — verification-path attacks | NOT DONE | — | — |
+| X4 — verification-path attacks | DONE | a0fdbc3 | report §3g; `tests/test_ai_verification_paths.py` (6 tests, 50 runs per attack); 2 fixes (verification ticket TTL tell; canary bank fingerprint) + 1 lane flake root-caused (canary no-frame idle) |
 | X5 — fuzz report | PARTIAL | no commit (artifact only) | report §3d: 7 parser targets, 6,899,587 cases, 0 findings; per-route HTTP table not produced |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
@@ -46,10 +46,15 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-**X4** — verification-path attacks: a worker learning a job is verification
-(envelope, timing, id shape, the 300 s verification ticket TTL as a tell),
-receipts for unassigned verification jobs, replay, forging another verifier,
-stealing another node's claim or reservation, griefing by holding reservations.
+**X2 row 9 — gateway-measurement authority** (the ruling issued with this
+session's scope): a receipt must never bill for output the gateway did not
+measure. For gateway-mode pull jobs, billable output = min(receipt,
+gateway-measured delivered tokens); zero delivered frames bills zero for
+output; a receipt that arrives before the measurement waits for it within a
+configurable bounded window and never settles above it. Reproduce first with a
+failing test (hostile pull worker, valid signed receipt, zero frames), then
+partial frames + a larger claim, then both orderings 50 runs each across two
+processes. SDK/direct mode unchanged.
 Then a complete X5 (per-route HTTP fuzz table with per-route case counts and
 every distinct non-4xx result), then F1-F4 (F1 carries D2's saturation
 coverage number).
@@ -64,6 +69,7 @@ coverage number).
 | X1 (e74d78b) | 1042 passed, 12 skipped, 0 failed (286.33 s) |
 | X2 (0c57a33) | 1054 passed, 12 skipped, 0 failed (417.32 s) |
 | X3 (fa61454) | 1065 passed, 12 skipped, 0 failed (365.95 s) |
+| X4 (a0fdbc3) | 1071 passed, 12 skipped, 0 failed (516.93 s) |
 
 ## CI on c7bec2c (X3 pushed)
 

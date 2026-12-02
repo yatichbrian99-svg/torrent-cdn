@@ -416,3 +416,23 @@ gateway response (`mode`, `prompt_visibility`, `confidentiality`).
   quota and path-traversal defences.
 - Confidential placement filter with no downgrade path, plus worker-side refusal.
 - Import-time production config gates that refuse to boot on insecure settings.
+
+## Known-answer canaries are recognisable by content
+
+A canary probe is a fixed prompt whose correct output is registered from two
+trusted engines, so its text has to be public to the operator registering it —
+and it is checked into `app/ai/canaries.py`. A worker holding that bank can
+hash every prompt it receives against it and answer the match from a lookup
+table.
+
+C10/X4 widened the bank from 4 one-line prompts of 47-59 characters (3 of
+which shared a single "one word only" instruction) to 24 probes spanning
+factoids, arithmetic, rewriting, extraction, formatting and ordering, 16-59
+characters long with nine distinct openings. That removes the *style*
+fingerprint (explicit-format-instruction share 4/24 vs 1/10 in representative
+traffic; most repeated 3-word shingle 5/24), not the exact-match one. The
+remaining mitigation is operational: rotate the bank per deployment and keep
+the registered set out of the node's reach. `scripts/canary_register.py`
+registers whatever the bank contains, so rotation is a deploy-time step, not a
+code change. Canaries are one signal among several; redundant execution and
+the conviction rule do not depend on them.

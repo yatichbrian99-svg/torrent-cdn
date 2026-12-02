@@ -371,6 +371,131 @@ $ pytest tests/test_ai_hostile_coordinator.py -q
 11 passed in 7.59s
 ```
 
+## 3g. X4 — attacks on the verification path
+
+Harness: `backend/tests/test_ai_verification_paths.py` (6 tests) on X2's
+two-process app (two `uvicorn app.main:app` over one Postgres + one Redis).
+Sampling is forced to 100% so every gateway placement produces a real
+verification record; the verifier is a second registered operator.
+
+### Can a worker tell that it is being verified?
+
+Pre-fix failing test and output:
+
+```
+$ pytest tests/test_ai_verification_paths.py::test_verification_tickets_carry_the_customer_lifetime
+E   AssertionError: the verification ticket's lifetime differs from a customer job's (300s vs 120s)
+E   assert 300 == 120
+FAILED tests/test_ai_verification_paths.py::test_verification_tickets_carry_the_customer_lifetime
+```
+
+The ticket is a wire object: `expires_at - issued_at` was 300 s for a
+verification run and 120 s for every customer job, so the envelope announced
+the check. After the fix, 50 runs across two processes:
+
+```
+X4 ticket lifetime seen by a worker (50 runs)
+customer=120s verification=120s                                              50
+
+X4 ticket field set, customer vs verification (50 runs)
+same=True customer=('account_id', 'confidentiality', 'expires_at', 'issued_at',
+'job_id', 'jti', 'max_price_micro', 'max_tokens', 'model', 'node_id', 'tier',
+'worker_public_key')                                                         50
+
+X4 ticket job id shape (50 runs)
+customer_hex32=True verification_hex32=True                                  50
+
+verification ticket tell (50 runs): open holds=0 (orphaned=0),
+double-settled jobs=0, jobs paid to >1 worker=0
+```
+
+Fix: the sample's ticket is no longer minted at scheduling time with a longer
+life. `Coordinator._fresh_verification_ticket` mints it **at handoff**, with
+the customer `ticket_ttl_seconds`; `verification_ticket_ttl_seconds` is gone.
+Freshness is server-side, so a sample that waits behind the primary is still
+usable when it is finally offered:
+
+```
+X4 ticket freshness: scheduled_at=... issued_at>=scheduled_at+1
+customer_lifetime=120s verification_lifetime=120s
+X4 second verification_assignment for the same run: None
+```
+
+### Receipts, forgeries, replays, claim theft
+
+```
+X4 verification receipt attacks (250 runs)
+unknown run: 404 not_found                                                   50
+forged verifier: 400 invalid_receipt                                         50
+assigned verifier: 200 completed (no_eligible_third_node)                    50
+replay: 200 completed                                                        50
+different output: 409 duplicate_receipt                                      50
+
+verification receipts (50 runs): open holds=0 (orphaned=0),
+double-settled jobs=0, jobs paid to >1 worker=0
+
+X4 claim theft on the pull transport (150 runs)
+steal start: 403 forbidden                                                   50
+steal upload: 403 forbidden                                                  50
+own start: 200 None                                                          50
+
+claim theft (50 runs): open holds=0 (orphaned=0), double-settled jobs=0,
+jobs paid to >1 worker=0
+```
+
+The replay pays once: `verification_compute` rows are asserted to be exactly
+one with the first payout's amount. A different claimed output for the same
+run is a `409 duplicate_receipt`, never a second payout. Both theft attempts
+are refused at 403 (same account, different node: the claim is the proof), and
+the legitimate start then succeeds at 200.
+
+### Reservation griefing
+
+A pull worker takes a handoff and goes silent. The next placement is handed to
+a **different** parked node (no queueing behind the griefed slot), and the
+silent job reaches a terminal state with its hold released:
+
+```
+X4 griefing jobs: [(job1, node_a), (job2, node_b)]   distinct nodes
+X4 griefing after the start window: status=failed hold=released
+X4 griefing reserve key after release: absent
+```
+
+### Canaries: is the probe a fingerprint?
+
+The old bank was four one-line prompts of 47-59 characters, three of them
+carrying an explicit "one word only" instruction, and all four published in
+this repository. Measured against representative traffic classes:
+
+```
+X4 canary bank shape (after widening)
+bank size=24 lengths=16-59 format_instruction=4/24 traffic_format_instruction=1/10
+most repeated bank shingles: [('what is the', 5), ('one word only', 2), ('write the word', 2)]
+distinct opening words: ['answer', 'change', 'compute', 'how', 'name', 'put',
+'what', 'which', 'write']
+```
+
+Mitigation: `app/ai/canaries.py` now holds 24 probes spanning factoids,
+arithmetic, rewriting, extraction, formatting and ordering, with a 16-59
+character spread and nine distinct openings. The style marker dropped from
+3/4 probes to 4/24 (traffic 1/10), and the most repeated 3-word shingle from
+2/4 (50%) to 5/24 (21%). Selection is already uniform over registered probes.
+Residual: a worker holding this public bank can still hash prompts against it;
+that is inherent to known-answer probes and recorded in LIMITATIONS.md, with
+rotating the bank per deployment as the operational answer.
+
+### Finding surfaced by the lane (not by an attack)
+
+The full lane failed `tests/test_ai_canary_live.py` twice on
+`canary_transport_failed`: the gateway's 1 s no-frame idle fired before a burst
+of workers had acked their handoffs, the run was marked `dispatch_failed`, and
+the worker's valid `pull-start` was then refused as an unknown job (404).
+Root cause: a stream that has not delivered its *first* frame has not stalled.
+It now gets the pull start window (capped at 5 s) before being declared idle;
+a stream that delivered frames and then stopped keeps the 1 s idle. Before and
+after: 1 failure in the lane run, then 3 consecutive `3 passed` runs of
+`test_ai_canary_live.py`; full lane green below.
+
 ## 4. D — detection
 
 ### D1 — deterministic canary schedule
@@ -456,6 +581,7 @@ Not started.
 | Z2 | `backend/app/ai/models.py`, `backend/app/ai/routes.py`, `backend/app/ai/service.py`, `backend/app/ai/worker.py`, `backend/tests/test_ai_verification_receipt_route.py`, `backend/scripts/pull_soak.py` |
 | X2 | `backend/tests/test_ai_money_races.py`, `backend/app/ai/models.py` |
 | X3 | `backend/app/ai/pull_worker.py`, `backend/tests/test_ai_hostile_coordinator.py`, `backend/tests/test_ai_pull_redis_policy.py` |
+| X4 | `backend/app/ai/service.py`, `backend/app/ai/store.py`, `backend/app/ai/config.py`, `backend/app/ai/gateway.py`, `backend/app/ai/canaries.py`, `backend/tests/test_ai_verification_paths.py` |
 
 ## 7. Tests
 
@@ -478,6 +604,12 @@ isolated Postgres 55432 / Redis 56379, flag on):
   Arithmetic: 1042 + 12 new X2 tests = 1054.
 - after X3 (`fa61454`): `1065 passed, 12 skipped, 10 warnings in 365.95s`, exit 0.
   Arithmetic: 1054 + 11 new X3 tests = 1065.
+- after X4 (`a0fdbc3`): `1071 passed, 12 skipped, 11 warnings in 516.93s
+  (0:08:36)`, exit 0. Arithmetic: 1065 + 6 new X4 tests = 1071. (Two earlier
+  runs of this lane are also on record: `2 failed, 1069 passed` — the canary
+  no-frame flake in §3g — and `1 failed, 1070 passed` — the griefing test's
+  fixed 4.5 s wait assuming the old idle latency; both fixed, not re-run until
+  green.)
 
 ## 8. CI table
 
@@ -500,7 +632,15 @@ isolated Postgres 55432 / Redis 56379, flag on):
 
 ## 9. Not verified, and why
 
-- X4 and the per-route half of X5: not started (X5's parser artifact is in §3d).
+- X2 row 9 (gateway-measurement authority) and the per-route half of X5: not
+  started this session (X5's parser artifact is in §3d).
+- X4's pull-handoff *timing* distribution for verification vs customer runs was
+  not measured end to end: the gateway dispatches the sample from a background
+  task whose start is not observable from the worker's side in the two-process
+  harness, and the wire fields that were measurable (ticket lifetime, field
+  set, id shape, envelope key set) are covered. What remains is a timing
+  channel through dispatch delay, which is recorded as not measured rather
+  than claimed clean.
 - X2's two-uvicorn harness raises the host's per-IP burst cap
   (`RATE_LIMIT_GLOBAL=1000000`) because one loopback client makes thousands of
   calls; the AI surface's own limiter is left at the lane's value.
@@ -512,7 +652,8 @@ isolated Postgres 55432 / Redis 56379, flag on):
 - No soak was run in this session at all, so the Z1 gate (`customer duplicate
 executions: 0`) is proven by the unit tests of the counter, not by fresh soak
   output. That fresh paste belongs to F1 at the final commit.
-- CI `tests` and ZAP for c56af6e were still running when this was written.
+- CI for `a0fdbc3` (X4): `tests` and ZAP were still running when this was
+  written; the table in §8 is updated only with what finished.
 
 ## 10. Decisions needed
 
@@ -543,3 +684,4 @@ change. Flagged for a decision, not changed.
 | 0c57a33 | X2 — two-process money races, refund overflow and strict receipt fields |
 | 0df39d8 | docs — X2 evidence |
 | fa61454 | X3 — bounded park retry, loop survives a refused handoff, policy-lane readiness |
+| a0fdbc3 | X4 — verification ticket minted at handoff, wider canary bank, canary start window |
