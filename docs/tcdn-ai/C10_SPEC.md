@@ -1,0 +1,47 @@
+RESUME: Phase C10, from a clean slate. You lost the spec; this message is the full spec. Do not ask which item to do next and do not stop to ask. Work in the order below until done or until you run low on context.
+
+STEP 0 (before any other work): write this entire message verbatim into docs/tcdn-ai/C10_SPEC.md and commit it ("Persist the C10 spec"). Maintain docs/tcdn-ai/C10_PROGRESS.md, a table of every item (Z1, Z2, Z3, X1-X5, D1, D2, F1-F4) with DONE / PARTIAL / NOT DONE, the commit hash, and where the pasted evidence is; commit it after every item. If you ever run low on context, update C10_PROGRESS.md, push, and end your turn by saying exactly which item is next. Read both files first in any new session.
+
+GROUND RULES: branch fix/tcdn-ai-phase-a, PR #89 stays DRAFT. No merge, no render.yaml/flag/deploy-config changes. NEVER print credential/.env/key content. Do NOT touch local stashes, deploy/mailflare/*, or the uncommitted docker-compose.yml edit. Soaks and long tests run from a separate worktree of a fixed commit on isolated Postgres/Redis containers and ports. Every number must be pasted tool output, else "not measured". One commit per item, failing test first, per-commit worktree verification, pre-push secret scan on, watch CI after each push. Payments, multi-model work, new features: out of scope.
+
+"FULL AI LANE" means: all tests/test_ai_*.py plus tests/test_sdk_store_outage_retry.py with TEST_POSTGRES_URL and TEST_REDIS_URL set to real isolated containers and the AI flag on, expected roughly 990 passed and about 12 skipped. A run showing hundreds of skips means the lanes were not attached: it does not count. Run the full lane after EVERY code change. A flaky test is a finding: run it 20 times and root-cause it, do not rerun-until-green.
+
+DEFINITION OF DONE: an item is DONE only if the test or attack for exactly that item exists in the repo and its pasted output is in the report. Other tests passing do not count. No relabelling. If blocked, say why and what is needed.
+
+## Z: stop-the-line, first
+Z1. The soaks reported "duplicate executions: 20" (earlier soaks showed []). Paste how pull_soak.py computes it. From the retained soak database (or a short reproduction soak) determine whether any CUSTOMER job was executed more than once: per job_id, the count of distinct pull claims, claim_ids, start-acks, frame uploads by distinct nodes, worker-signed receipts and settlement postings; and whether the 20 are verification/canary runs counted as duplicates through shared ids. Report job ids, nodes, timeline, root cause. If any customer job executed twice or paid two workers: critical, failing test first, fix, prove with a soak. If it is a counter bug: fix the counter so it separates customer duplicates (must be 0) from verification re-executions (expected) and assert both in the soak report.
+Z2. You committed 6188e71 (customer receipt route now accepts verification and canary receipts) and 03a8e63. Review your own change adversarially: paste the diff of the route, state exactly what a worker can now do that it could not before, and attack it (verification receipt for a customer job id, customer receipt submitted as verification, canary receipt replay, receipt from a node not assigned, cross-account job ids). If the route-merge creates any confusion path, revert to separate routes. Also root-cause every remaining distinct "receipt submission failed" cause from a soak, by status code and body, with failing tests for real defects.
+Z3. ZAP result and the CI table for the last pushed commit.
+
+## X: hostile-input and money-path work (original labels)
+X1. Header/body injection at below-capacity load with a free worker: CRLF/NUL/bidi in prompt, model and user fields; assert response headers, logs and Redis keys contain no injected content. Double-settle replay (receipt, settle, pull-fail) on a really completed job: balances and ledger unchanged.
+X2. Money races with real concurrency across TWO uvicorn processes on real PG+Redis: double-settle race, refund vs settlement, pull job presented as push, receipt for an expired job, receipt for another node's job, negative/zero/overflow token and amount fields, overclaim receipts, concurrent receipts from two replicas, verification receipt to the customer route and the reverse. After each batch run scripts/ledger_invariants.py and paste it.
+X3. Hostile coordinator vs the worker pull loop: huge payloads, bad tickets/signatures, expired tickets, endless 204/503, redirects to loopback/metadata addresses, slow bodies, invalid frame framing, the same job sent twice. Assert caps, timeouts, SSRF rules, no execution of unsigned/expired/duplicate tickets, bounded backoff.
+X4. Verification-path attacks: a worker learning a job is verification (envelope, timing, id shape, the 300 s verification ticket TTL as a tell), receipts for unassigned verification jobs, replay, forging another verifier, stealing another node's claim or reservation, griefing by holding reservations.
+X5. Fuzz every string/number the gateway, pull, canary, verification and admin routes accept (model, ids, headers, unicode, huge ints, nested JSON, duplicate keys, truncated bodies). Report case count per route and every distinct failure; any 500 is a finding; failing test first for each fix; severity per finding.
+
+## D: detection that does not depend on luck
+D1. Deterministic canary schedule: every node probed at least once per interval with jitter by schedule, persisted next_due per node, missed probes retried at the next park. Report the default interval and the derived worst-case detection latency bound. Tests: every node probed within the bound under no load; a cheater always probed.
+D2. Reserved verification capacity: configurable floor (default 10% of parked slots, minimum 1) that customer placement cannot take and only verification/canary can use, and the reverse so verification cannot starve customers. Tests, plus the coverage metric (completed/sampled with loss reasons) before and after under saturation at 50 clients.
+
+## F: proof at the final commit (last)
+F1. Fresh worktree at the FINAL commit, isolated containers: S-a (30 min, 15 clients, full chaos) and S-b (10 min, 50 clients), verification on at 8%, canaries on the default schedule. Pass: zero 500s, zero connection errors, parks recover after every chaos event with measured recovery time per event, open_holds 0, customer duplicate executions 0, ledger invariants ok, suspended honest nodes 0, honest penalties 0, failures only under stable codes with named causes. Explain the earlier 6386 no_eligible_worker and 693 handoff failures after the coordinator restart: how long until parks recovered?
+F2. Slice standalone proof: apply each of the five slices to origin/main in its own worktree, run the AI suite flag-off and flag-on on isolated containers. If not standalone, name the commits that must move and recommend re-cutting or one PR with the slices as review guides.
+F3. scripts/ci_local.sh runs every step locally on isolated containers/ports; paste the full result.
+F4. All gates pasted: full AI lane as defined above (zero failures), flag-off dark-boot lane, ruff check/format, mypy-ai.ini, dead_code_audit, check_lockfile, Docker build+import, route-tree/admin enumeration, canary tests, break_tests (add controls for the conviction rule, canary schedule, lane reservation, duplicate-execution guard), secret scan --all-refs, dark_boot_proof.sh.
+
+## Do NOT
+No multi-model work, payments/payouts, P2P weights, confidential tier, billing math changes, lease/requeue, seed acceptance, per-model suspension scope.
+
+## Report format
+1. Part 0 table (every item by original label)
+2. Z1-Z3 root causes with pasted evidence
+3. X1-X5 attack table (attack, result, severity, fix commit) with counts
+4. D1-D2 numbers
+5. F1-F4 outputs
+6. Files changed per item
+7. Tests before/after, pasted lines, arithmetic shown
+8. CI table
+9. Not verified, and why
+10. Decisions needed
+11. Commit list (one per item)
