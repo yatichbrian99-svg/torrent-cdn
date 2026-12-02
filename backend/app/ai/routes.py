@@ -60,7 +60,6 @@ from .models import (
     SignedEnvelope,
     TicketResponse,
     UsageResponse,
-    VerificationReceiptResponse,
 )
 from .ratelimit import TokenBucketLimiter
 from .service import AuthContext, Coordinator

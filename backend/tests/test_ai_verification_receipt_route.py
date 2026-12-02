@@ -23,10 +23,10 @@ import httpx
 import pytest
 
 from app.ai import crypto
-from app.ai.errors import NotFoundError
+from app.ai.errors import AIError, NotFoundError, ReceiptError
 from app.ai.models import SignedEnvelope
 from app.ai.receipts import RECEIPT_DOMAIN
-from app.ai.store import VerificationRecord
+from app.ai.store import JobRecord, Split, VerificationRecord
 from app.ai.worker import RECEIPT_FAILURE_BODY_CHARS, receipt_failure_detail
 from tests.test_ai_signed_inputs import ai_http  # noqa: F401
 
@@ -174,6 +174,36 @@ async def test_a_canary_receipt_is_accepted_and_a_replay_does_not_reprobe(
 
 
 @pytest.mark.asyncio
+async def test_a_canary_run_can_only_be_acknowledged_by_its_own_node(
+    ai_env, ai_worker_factory
+):
+    """The canary branch runs before any existence check on the job.
+
+    It must still tie the run to the node it was scheduled on: otherwise any
+    registered worker can mark another node's probe ``http_acknowledged``, and
+    the real node's delivery is then reported as a replay and never consumed.
+    """
+    victim = await ai_worker_factory()
+    attacker = await ai_worker_factory()
+    ai_env.store.nodes[victim.identity.node_id].models.append(MODEL)
+    await _confirmed_probe(ai_env, "canary-own-1", "a")
+    await _confirmed_probe(ai_env, "canary-own-2", "b")
+    assignment = await ai_env.coordinator.schedule_canary(
+        victim.identity.node_id, reason="test"
+    )
+    assert assignment is not None
+    run_id = assignment["job_id"]
+
+    with pytest.raises(ReceiptError) as excinfo:
+        await ai_env.coordinator.submit_receipt(
+            _signed_receipt(attacker, job_id=run_id, output_sha256="0" * 64)
+        )
+    assert excinfo.value.code == "receipt_node_mismatch"
+    run = await ai_env.store.get_canary_run(run_id)
+    assert run is not None and run.reason != "http_acknowledged"
+
+
+@pytest.mark.asyncio
 async def test_the_http_route_answers_200_with_the_comparison_state(
     ai_env, ai_worker_factory, ai_http
 ):
@@ -212,3 +242,140 @@ async def test_an_unknown_job_is_still_not_found(ai_env, ai_worker_factory):
         await ai_env.coordinator.submit_receipt(
             _signed_receipt(verifier, job_id=uuid.uuid4().hex, output_sha256="c" * 64)
         )
+
+
+# ── Z2: what the route-merge must not have opened ───────────────────────────
+#
+# The route now accepts two document shapes on one path. The dispatch below is
+# by *content*: a known customer job never becomes a verification or canary
+# record just because the payload carries receipt fields, and a shadow/canary
+# run only ever pays the node it was assigned to. These four tests are the
+# attacks that mixture makes thinkable.
+
+
+async def _customer_job(ai_env, node_id: str, *, account_id: str | None = None) -> str:
+    job_id = uuid.uuid4().hex
+    await ai_env.store.create_job(
+        JobRecord(
+            job_id=job_id,
+            account_id=account_id or ai_env.account_id,
+            node_id=node_id,
+            model=MODEL,
+            manifest_hash="a" * 64,
+            status="dispatched",
+            tier="standard",
+            confidentiality="none",
+            max_tokens=8,
+            max_price_micro=1_000,
+            prompt_tokens_estimate=2,
+            hold_micro=100,
+            ticket_hash="b" * 64,
+            price_effective_from=0,
+            split=Split(compute_pct=70, seeder_pct=10, platform_pct=20),
+            created_at=int(ai_env.coordinator.clock()),
+            dispatched_at=int(ai_env.coordinator.clock()),
+        )
+    )
+    return job_id
+
+
+async def _ledger_rows(ai_env, job_id: str) -> list:
+    return [e for e in ai_env.store.ledger.entries if e.job_id == job_id]
+
+
+@pytest.mark.asyncio
+async def test_a_verification_receipt_cannot_settle_a_customer_job(
+    ai_env, ai_worker_factory
+):
+    """A receipt that carries verification fields does not make the job a run."""
+    primary = await ai_worker_factory()
+    verifier = await ai_worker_factory()
+    job_id = await _customer_job(ai_env, primary.identity.node_id)
+    balance = await ai_env.store.balance_micro(ai_env.account_id)
+
+    with pytest.raises(ReceiptError) as excinfo:
+        await ai_env.coordinator.submit_receipt(
+            _signed_receipt(verifier, job_id=job_id, output_sha256="e" * 64)
+        )
+    assert excinfo.value.code == "receipt_node_mismatch"
+    job = await ai_env.store.get_job(job_id)
+    assert job is not None and job.status == "dispatched"
+    assert await _ledger_rows(ai_env, job_id) == []
+    assert await ai_env.store.balance_micro(ai_env.account_id) == balance
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_from_a_node_that_was_not_assigned_is_refused(
+    ai_env, ai_worker_factory
+):
+    """Same shape, no verification record anywhere: the assignment is the check."""
+    assigned = await ai_worker_factory()
+    other = await ai_worker_factory()
+    job_id = await _customer_job(ai_env, assigned.identity.node_id)
+
+    with pytest.raises(ReceiptError) as excinfo:
+        await ai_env.coordinator.submit_receipt(
+            _signed_receipt(other, job_id=job_id, output_sha256="7" * 64)
+        )
+    assert excinfo.value.code == "receipt_node_mismatch"
+    job = await ai_env.store.get_job(job_id)
+    assert job is not None and job.status == "dispatched"
+    assert await _ledger_rows(ai_env, job_id) == []
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_cannot_reach_another_accounts_job(ai_env, ai_worker_factory):
+    """A node assigned in one account cannot settle an id belonging to another."""
+    theirs = await ai_worker_factory()
+    ours = await ai_worker_factory()
+    other_account = "22222222-2222-4222-8222-222222222222"
+    await ai_env.store.credit(
+        other_account,
+        500_000,
+        source="gateway:test",
+        idempotency_key="other-account-credits",
+        kind="credit_purchase",
+    )
+    job_id = await _customer_job(
+        ai_env, theirs.identity.node_id, account_id=other_account
+    )
+    before = await ai_env.store.balance_micro(other_account)
+
+    with pytest.raises(ReceiptError) as excinfo:
+        await ai_env.coordinator.submit_receipt(
+            _signed_receipt(ours, job_id=job_id, output_sha256="9" * 64)
+        )
+    assert excinfo.value.code == "receipt_node_mismatch"
+    assert await ai_env.store.balance_micro(other_account) == before
+    job = await ai_env.store.get_job(job_id)
+    assert job is not None and job.status == "dispatched"
+
+
+@pytest.mark.asyncio
+async def test_only_the_assigned_verifier_can_report_a_verification_run(
+    ai_env, ai_worker_factory
+):
+    """A shadow id is not a capability: the record's node signs for it."""
+    primary = await ai_worker_factory()
+    verifier = await ai_worker_factory()
+    impostor = await ai_worker_factory()
+    customer_job = uuid.uuid4().hex
+    shadow_job = uuid.uuid4().hex
+    await ai_env.store.save_verification(
+        VerificationRecord(
+            job_id=customer_job,
+            account_id=ai_env.account_id,
+            primary_node_id=primary.identity.node_id,
+            verification_job_id=shadow_job,
+            verification_node_id=verifier.identity.node_id,
+            status="dispatched",
+        )
+    )
+
+    with pytest.raises(AIError):
+        await ai_env.coordinator.submit_receipt(
+            _signed_receipt(impostor, job_id=shadow_job, output_sha256="3" * 64)
+        )
+    record = await ai_env.store.get_verification(customer_job)
+    assert record is not None and record.shadow_output_sha256 is None
+    assert await _ledger_rows(ai_env, shadow_job) == []

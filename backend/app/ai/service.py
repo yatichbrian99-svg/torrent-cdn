@@ -3613,6 +3613,16 @@ class Coordinator:
             # is for a verification run that arrives over the same wire.
             canary_run = await self.store.get_canary_run(job_id)
             if canary_run is not None:
+                # A run id is not a capability. The signature check above only
+                # proves *a* registered node sent this; the run belongs to the
+                # node it was scheduled on, and a foreign acknowledgement would
+                # mark it consumed so the real node's delivery is reported as a
+                # replay and its answer never reaches the frame path.
+                if canary_run.node_id != node.node_id:
+                    raise ReceiptError(
+                        "canary receipt is from a node that was not assigned this run",
+                        code="receipt_node_mismatch",
+                    )
                 # Acknowledge the first delivery and mark the run so the same
                 # receipt arriving a second time (worker HTTP post + gateway
                 # frame read) is reported as a replay instead of being
@@ -3624,9 +3634,7 @@ class Coordinator:
                         "recorded": canary_run.status,
                         "node_id": canary_run.node_id,
                     }
-                await self.store.update_canary_run(
-                    job_id, reason="http_acknowledged"
-                )
+                await self.store.update_canary_run(job_id, reason="http_acknowledged")
                 return {"status": "accepted", "deferred": "frame_stream"}
             raise NotFoundError("unknown job")
         await self._note_undispatched_verification(job_id)

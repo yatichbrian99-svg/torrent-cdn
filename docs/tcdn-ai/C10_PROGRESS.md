@@ -1,0 +1,48 @@
+# C10 progress
+
+Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
+[C10_REPORT.md](C10_REPORT.md) unless the row says otherwise.
+
+| Item | Status | Commit | Evidence |
+|------|--------|--------|----------|
+| STEP 0 — spec persisted | DONE | 5251d2e | this file + C10_SPEC.md |
+| Z1 — duplicate-execution counter | DONE | d86f452 | report §2.1; `tests/test_ai_soak_duplicate_counter.py` (4 tests) |
+| Z2 — receipt route review + attacks | DONE | 6188e71, 03a8e63, (this commit) | report §2.2; `tests/test_ai_verification_receipt_route.py` (13 tests) |
+| Z3 — ZAP + CI table | NOT DONE | — | — |
+| X1 — header/body injection, double-settle replay | NOT DONE | — | — |
+| X2 — money races, two uvicorn processes | NOT DONE | — | — |
+| X3 — hostile coordinator vs pull loop | NOT DONE | — | — |
+| X4 — verification-path attacks | NOT DONE | — | — |
+| X5 — fuzz report | NOT DONE | — | — |
+| D1 — deterministic canary schedule | NOT DONE | — | — |
+| D2 — reserved verification capacity | NOT DONE | — | — |
+| F1 — soak S-a / S-b at final commit | NOT DONE | — | — |
+| F2 — slice standalone proof | NOT DONE | — | — |
+| F3 — ci_local.sh full run | NOT DONE | — | — |
+| F4 — all gates | NOT DONE | — | — |
+
+## Lane configuration (needed to reproduce any number here)
+
+Isolated containers, not the dev stack:
+
+```
+docker run -d --name c10-pg    -e POSTGRES_USER=c10 -e POSTGRES_PASSWORD=c10pw \
+       -e POSTGRES_DB=c10 -p 55432:5432 postgres:16-alpine
+docker run -d --name c10-redis -p 56379:6379 redis:7-alpine
+```
+
+```
+TEST_POSTGRES_URL=postgresql://c10:c10pw@127.0.0.1:55432/c10
+TEST_REDIS_URL=redis://127.0.0.1:56379/0
+TCDN_TEST_REDIS_CONTAINER=c10-redis   # tests/test_ai_pull_redis_outage.py stops/restarts this container
+TCDN_AI_ENVIRONMENT=development TCDN_AI_API_KEY_PEPPER=... JWT_SECRET=... ENABLE_TCDN_AI=true
+```
+
+`TCDN_TEST_REDIS_CONTAINER` is required: without it those four outage tests
+stop a container that is not serving the lane's Redis and fail with
+"Redis is still answering after docker stop". That failure is a lane-setup
+error, not a product defect (pasted in report §7).
+
+## Next item
+
+Z3, then X1.

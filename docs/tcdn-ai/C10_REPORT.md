@@ -1,0 +1,163 @@
+# C10 report — money-path integrity and adversarial work
+
+Spec: [C10_SPEC.md](C10_SPEC.md). Status table: [C10_PROGRESS.md](C10_PROGRESS.md).
+Lane setup (isolated containers, ports, required env) is in the progress file;
+every number below comes from a run with that configuration.
+
+## 1. Part 0 — every item by original label
+
+| Item | Status | Evidence |
+|------|--------|----------|
+| Z1 duplicate-execution counter | DONE | §2.1 |
+| Z2 receipt-route review and attacks | DONE | §2.2 |
+| Z3 ZAP + CI table | see §8 | §8 |
+| X1 header/body injection, double-settle replay | NOT DONE | — |
+| X2 money races, two uvicorn processes | NOT DONE | — |
+| X3 hostile coordinator vs pull loop | NOT DONE | — |
+| X4 verification-path attacks | NOT DONE | — |
+| X5 fuzz report | NOT DONE | — |
+| D1 deterministic canary schedule | NOT DONE | — |
+| D2 reserved verification capacity | NOT DONE | — |
+| F1 soak S-a / S-b | NOT DONE | — |
+| F2 slice standalone proof | NOT DONE | — |
+| F3 ci_local.sh | NOT DONE | — |
+| F4 all gates | NOT DONE | — |
+
+## 2. Z — stop-the-line
+
+### 2.1 Z1 — the "duplicate executions: 20" counter
+
+The soak's database report counts duplicated ledger rows. The original query
+grouped `ai_ledger_entries` by `(job_id, kind)` and reported any group with more
+than one row. A verification sample is *re-executed on purpose* and each extra
+verifier is paid `verification_compute` under the customer's job id with its own
+`verification:{run}:compute` idempotency key, so every redundant run looked like
+a duplicate execution. C9's 20 were verification re-executions, not customer
+double-pays.
+
+The counter now separates the two (`backend/scripts/pull_soak.py`,
+`duplicate_counts`): `customer_duplicate_executions` counts a customer
+settlement kind appearing twice for one job, `customer_split_paid_jobs` counts a
+`job_compute` paid to two different accounts, `duplicate_receipts` counts a
+receipt stored twice for one `(job, kind)`, and `verification_reexecutions`
+counts the expected re-runs. `duplicate_gate` fails the run unless the three
+customer numbers are all zero.
+
+Pinned by `tests/test_ai_soak_duplicate_counter.py` (4 tests, commit d86f452).
+
+### 2.2 Z2 — the receipt route now accepts verification and canary receipts
+
+Diff of the route (commit 6188e71):
+
+```
+-@router.post("/jobs/{job_id}/receipt", response_model=SettlementResponse)
++@router.post("/jobs/{job_id}/receipt", response_model=None)
+ async def submit_receipt(...) -> Any:
+     if envelope.payload.get("job_id") != job_id:
+         raise ValidationError(...)
+     return await coordinator.submit_receipt(envelope)
+```
+
+What a worker can now do that it could not before: post a receipt whose
+`job_id` has no `ai_jobs` row and have it accepted, if that id belongs to a
+verification shadow run (`store.get_verification_by_shadow`) or a canary run
+(`store.get_canary_run`). Everything else — unknown id — is still a 404.
+
+Attacks and results (`tests/test_ai_verification_receipt_route.py`, 13 tests):
+
+| Attack | Result | Severity | Fix |
+|--------|--------|----------|-----|
+| verification receipt for a customer job id | refused, `receipt_node_mismatch`, job stays `dispatched`, no ledger row, balance unchanged | — | pinned |
+| customer receipt signed by a node that was not assigned | refused, `receipt_node_mismatch` | — | pinned |
+| receipt that reaches another account's job | refused, that account's balance unchanged | — | pinned |
+| shadow run reported by a node that is not the record's verifier | refused (key id does not match the node key), hash unset, no payout | — | pinned |
+| canary receipt replayed | reported `status=replay`, no second run scheduled, no second probe | — | pinned |
+| **any registered node acknowledging another node's canary run** | **accepted before the fix** — the run was marked `http_acknowledged` by a foreign node, so the real node's delivery became a "replay" and its answer never reached the frame path | **medium (griefing / detection evasion)** | this commit: `canary_run.node_id` must equal the submitting node, else `receipt_node_mismatch` |
+
+The last one is the only defect the route merge itself introduced: the canary
+branch runs before any job lookup, and the signature check only proves that
+*some* registered node sent the document. The test was written first and failed
+(`DID NOT RAISE ReceiptError`), then the node check was added.
+
+The route merge is kept: reverting to separate routes would put the document
+shape on the wire, which C9/X4 forbids (a worker must not learn that its job is
+a verification run).
+
+Also fixed here, found by watching CI on 5251d2e: `VerificationReceiptResponse`
+was imported but unused in `routes.py` (ruff F401) and `service.py` needed
+reformatting. Both were introduced by 6188e71 and are the reason that run was
+red.
+
+## 3. X — hostile input and money path
+
+Not started. Next item after Z3.
+
+## 4. D — detection
+
+Not started.
+
+## 5. F — proofs at the final commit
+
+Not started.
+
+## 6. Files changed per item
+
+| Item | Files |
+|------|-------|
+| STEP 0 | `docs/tcdn-ai/C10_SPEC.md`, `docs/tcdn-ai/C10_PROGRESS.md` |
+| Z1 | `backend/scripts/pull_soak.py`, `backend/tests/test_ai_soak_duplicate_counter.py` |
+| Z2 | `backend/app/ai/models.py`, `backend/app/ai/routes.py`, `backend/app/ai/service.py`, `backend/app/ai/worker.py`, `backend/tests/test_ai_verification_receipt_route.py`, `backend/scripts/pull_soak.py` |
+
+## 7. Tests
+
+Full AI lane (all `tests/test_ai_*.py` plus `tests/test_sdk_store_outage_retry.py`,
+isolated Postgres 55432 / Redis 56379, flag on):
+
+- at 5251d2e before this item's fix: `4 failed, 1003 passed, 12 skipped`
+  — the four failures are `tests/test_ai_pull_redis_outage.py`, which stops the
+  container named by `TCDN_TEST_REDIS_CONTAINER` (default `tcdn-ai-dev-redis-1`).
+  Without that variable it stopped nothing and failed with
+  `AssertionError: Redis is still answering after docker stop`. That is a lane
+  configuration error, not a product defect; with `TCDN_TEST_REDIS_CONTAINER=c10-redis`
+  the same four tests pass (`4 passed in 38.86s`).
+- after the Z2 fix: `1012 passed, 12 skipped, 0 failed in 272.90s`.
+
+## 8. CI table for the last pushed commit (5251d2e)
+
+`gh pr checks 89`:
+
+| Check | Result |
+|-------|--------|
+| ruff check (backend) | fail — F401 unused `VerificationReceiptResponse` (fixed in the Z2 follow-up commit) |
+| ruff format + mypy (TCDN-AI only) | fail — one file would be reformatted (fixed) |
+| dependency-audit | fail — 1 NEW advisory vs baseline: npm transitive `ws`, HIGH, "memory exhaustion DoS via unbounded automatic pong responses" (not caused by C10; needs a decision, see §10) |
+| ZAP (unauthenticated + JWT + AI key, flag on) | pending at the time of reading |
+| gitleaks | pass |
+| fuzz | pass |
+| container-scan | pass |
+| frontend-checks | pass |
+| fullstack-audit | pass |
+| ai-store | pass |
+| secret-scan | pass |
+| sast / Semgrep OSS | pass |
+
+## 9. Not verified, and why
+
+- Everything under X, D and F: not started.
+- The QoS numbers from the earlier soaks are not re-measured here.
+
+## 10. Decisions needed
+
+- dependency-audit is red on a new HIGH in the npm transitive `ws`. The two
+  options are pinning/updating it (a dependency change, outside C10's scope) or
+  regenerating the baseline (accepting a HIGH). Neither was done silently.
+
+## 11. Commit list
+
+| Commit | Item |
+|--------|------|
+| 5251d2e | STEP 0 — persist the C10 spec |
+| d86f452 | Z1 — count customer duplicates separately |
+| 6188e71 | Z2 — accept verification and canary receipts on the receipt route |
+| 03a8e63 | Z2 — receipt-failure diagnostics in the soak report |
+| (this commit) | Z2 — only the assigned node can acknowledge a canary run; lint |
