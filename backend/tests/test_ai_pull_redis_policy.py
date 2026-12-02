@@ -302,6 +302,13 @@ class _Container:
         return self
 
     def _wait_ready(self, timeout: float = 30.0) -> None:
+        """Wait until Redis answers a command, not merely until the port is open.
+
+        A bound port is not a ready server: under load the first ``CONFIG GET``
+        right after the TCP accept came back without the setting, and this lane
+        failed with ``assert None == 'allkeys-lru'`` (C10/X3 flake, evidenced by
+        a full-lane run). PING is the readiness command here.
+        """
         import socket
 
         host, _, rest = self.url.partition("://")[2].partition(":")
@@ -309,11 +316,14 @@ class _Container:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                with socket.create_connection((host, port), timeout=1):
-                    return
+                with socket.create_connection((host, port), timeout=1) as conn:
+                    conn.sendall(b"PING\r\n")
+                    if b"PONG" in conn.recv(64):
+                        return
             except OSError:
-                time.sleep(0.2)
-        raise RuntimeError("redis container never accepted a connection")
+                pass
+            time.sleep(0.2)
+        raise RuntimeError("redis container never answered PING")
 
     def __exit__(self, *exc) -> None:
         if self.id:

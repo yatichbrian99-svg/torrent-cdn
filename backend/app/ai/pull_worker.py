@@ -26,6 +26,13 @@ from .worker import WorkerAgent
 
 logger = logging.getLogger(__name__)
 
+#: A 204 means "nothing for you this park". A well-behaved coordinator holds
+#: the park open for the requested wait, so an *instant* 204 means the far end
+#: is answering without doing the long poll at all. Retrying that immediately
+#: is an unbounded request loop against a hostile (or badly broken) coordinator
+#: (C10/X3), so consecutive parks are floored to this interval.
+PARK_FLOOR_SECONDS = 0.25
+
 
 class PullWorker:
     """Park → ack → execute → upload, with backoff and jitter."""
@@ -131,18 +138,42 @@ class PullWorker:
                 attempt = 0
                 if job is None:
                     continue
-                await self.handle(client, job)
+                try:
+                    await self.handle(client, job)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # A job the coordinator refuses to ack is not a reason to
+                    # stop being a worker: one hostile handoff (a duplicate job
+                    # id, a revoked claim) used to escape here and kill the loop
+                    # while the process stayed up (C10/X3). Count it, back off,
+                    # park again.
+                    self.failures += 1
+                    delay = self._backoff(attempt)
+                    attempt = min(attempt + 1, 16)
+                    logger.warning(
+                        "pull job handling failed (%s: %s); retry in %.1fs",
+                        type(exc).__name__,
+                        exc,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
                 if max_jobs is not None and self.jobs >= max_jobs:
                     return
 
     async def park(self, client: httpx.AsyncClient) -> dict[str, Any] | None:
         self.parks += 1
+        started = self._clock()
         response = await client.post(
             f"{self.coordinator_url}/api/ai/v1/nodes/{self.identity.node_id}/pull",
             json=self._park_envelope(25),
             headers={"Authorization": f"Bearer {self.api_key}"},
         )
         if response.status_code == 204:
+            elapsed = self._clock() - started
+            if elapsed < PARK_FLOOR_SECONDS:
+                await asyncio.sleep(PARK_FLOOR_SECONDS - elapsed)
             return None
         if response.status_code >= 400:
             # Keep the coordinator's stable error code in the exception: a bare
