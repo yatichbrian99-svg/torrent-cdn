@@ -12,7 +12,7 @@ every number below comes from a run with that configuration.
 | Z2 receipt-route review and attacks | DONE | §2.2 |
 | Z3 ZAP + CI table | DONE | §3, §8 |
 | X1 header/body injection, double-settle replay | DONE | §3c |
-| X2 money races, two uvicorn processes | NOT DONE | — |
+| X2 money races, two uvicorn processes | DONE | §3e |
 | X3 hostile coordinator vs pull loop | NOT DONE | — |
 | X4 verification-path attacks | NOT DONE | — |
 | X5 fuzz report | NOT DONE | — |
@@ -175,6 +175,159 @@ X5's per-route table is not produced, so X5 stays PARTIAL. This run was
 collected out of order (before X2) because the remaining session budget could
 not build X2's two-process harness; X2 is still the next item.
 
+## 3e. X2 — money races across two real uvicorn processes
+
+Harness: `backend/tests/test_ai_money_races.py`. Per test it creates a fresh
+database (`c10_x2_<hex>`, dropped afterwards) so `ledger_invariants.py` sees
+only that batch, boots **two** `uvicorn app.main:app` processes (`_boot` from
+`test_ai_pull_real_app`, `count=2`) over that one Postgres and the shared
+isolated Redis, and places real jobs through `POST /api/ai/v1/placements`.
+Every competing call is a separate HTTP connection fired with
+`asyncio.gather`; each race ran **50 times** (`TCDN_X2_REPEATS=50`). Receipts
+are signed over raw payloads with the node identity key, so hostile field
+values reach the coordinator instead of failing client-side validation.
+
+Invariants asserted after EVERY batch (printed by the test, then the script):
+open holds 0, no hold orphaned on a finished job, each job settled at most
+once, each job paid to at most one worker, and the full
+`scripts/ledger_invariants.py` on the batch database. **No ledger invariant
+broke in any of the 50-run batches.** Two input-handling defects were found and
+fixed (rows 1 and 2 below).
+
+### Attack table
+
+| # | Attack | Expected | Observed (50 runs unless noted) | Result | Severity | Fix |
+|---|---|---|---|---|---|---|
+| 1 | Admin refund `amount_micro = 2**63` | 422 naming the field | `500 Internal Server Error` | **defect** | high (500 on a money route; also any caller of `_validate_money`) | `0c57a33`: bound `_validate_money` to signed-64-bit |
+| 2 | Signed receipt token `"10"` (string), `True`, float | 400 `invalid_receipt` | pydantic coerced `"10"` → 10 and **settled, billing 10 input tokens** | **defect** | medium (billed value ≠ signed value on the wire) | `0c57a33`: `strict=True` on receipt token fields and refund amount |
+| 3 | Same receipt to replica A and B | one charge, one 200 | `200 settled \| 409 duplicate_receipt` 30, `409 \| 200` 20 | pass | — | — |
+| 4 | Two different receipts for one job, A and B | first wins, never mixed | `200 \| 409 duplicate_receipt` 28, `409 \| 200` 21, `200 \| 409 conflict` 1; 3 legs, total = one receipt's cost | pass | — | — |
+| 5 | Refund racing settlement | both applied; ledger balanced | `receipt 200 \| refund 200 refunded` 50; balance = credits + refunds − charge | pass | — | — |
+| 6 | Two settlements racing the expiry sweep | sweep wins (no charge) or receipt wins (charged once) | 25 × `both 400 job_failed, sweep=1`; 24 × one settlement; 1 × both settled; **0** expired-then-settled | pass | — | — |
+| 7 | Receipt from a node not assigned the job | refused | `400 invalid_receipt` 50 (key id does not match the assigned node's identity), 0 ledger rows | pass | — | — |
+| 8 | Receipt for an expired job | refused, hold released | `400 job_expired` 50; job `expired`, hold `released`, 0 legs | pass | — | — |
+| 9 | Pull job handed over, receipt posted before any frame | receipt is the proof of work in this design, so one charge at most | `200 settled (node_overclaim)` 50 + `gateway 503 worker_stream_incomplete` 50; one settlement, one payee, hold settled | pass by design, noted | low (the gateway's later `pull_no_frames` abandon cannot undo a charge already settled from a receipt) | — |
+| 10 | Receipt after the worker already pull-failed the job | refused | `pull-fail 200` 50, `receipt 400 job_failed` 50, 0 legs, hold released | pass | — | — |
+| 11 | Negative / zero / 2**31 / 2**63 / float / string / null tokens (14 cases) | only zero accepted | 12 × `400 invalid_receipt`; `input_tokens=0` and `output_tokens=0` settle at the reduced cost (48 / 120 µ); none else moves money | pass | — | — |
+| 12 | Hostile refund amounts (7 values) | only representable values | `2**63` → 422 (was 500), `-1/0/1.5/"10"/null` → 422, `2**31` → 200 refunded (one ledger row) | pass after fix | — | — |
+| 13 | Overclaiming receipt (1000 input vs 40 placed) | capped + flagged | `200 settled (… node_overclaim)` 50, billed 40 input / 8 output, total 168 µ every time | pass | — | — |
+| 14 | `output_tokens=512` above the ticket's 8 | refused | `400 receipt_token_overflow` | pass | — | — |
+| 15 | Verification receipt on the customer route (100 runs) | platform pays, customer pays nothing | `200 completed (no_eligible_third_node)` 50; one `verification_compute` leg, debit `platform:revenue`, amount = `payout_micro`; zero `job_*` legs for the shadow id | pass | — | — |
+| 16 | Shadow id signed by the primary node (forged verifier) | refused, no second payout | `400 invalid_receipt` 50; payout rows still 1 | pass | — | — |
+| 17 | Customer job id presented by the verifier (the reverse) | refused, not routed as verification | `400 invalid_receipt` 50; 0 ledger rows | pass | — | — |
+| 18 | Customer receipt carrying a verification transcript | settles as a customer receipt, once | `200 settled` 50; 3 legs, assigned node paid | pass | — | — |
+
+Note on rows 7, 16, 17: the refusal is the key-id check (the signing key is not
+the assigned node's identity key), so the stable code is the default
+`invalid_receipt` rather than `receipt_node_mismatch`. The attack is refused
+either way; the code is recorded here because it is what a client sees.
+
+Pasted distributions from the 50-run run (`-s`, collapsed where identical):
+
+```
+X2 double-settle race: same receipt to A and B (50 runs)
+200 settled | 409 duplicate_receipt                                 30
+409 duplicate_receipt | 200 settled                                 20
+
+X2 two different receipts for one job, A and B (50 runs)
+200 settled | 409 duplicate_receipt                                 28
+409 duplicate_receipt | 200 settled                                 21
+200 settled | 409 conflict                                           1
+
+X2 refund racing settlement (50 runs)
+receipt 200 settled | refund 200 refunded                          50
+
+X2 two settlements racing one sweep (50 runs)
+400 job_failed | 400 job_failed | sweep=1                           25
+200 settled | 409 duplicate_receipt | sweep=0                      18
+409 duplicate_receipt | 200 settled | sweep=0                       6
+200 settled | 200 settled | sweep=0                                1
+sweep/settlement interleavings worth review: 0 runs
+
+X2 receipt signed by a node the job was not assigned to (50 runs)
+400 invalid_receipt                                                 50
+
+X2 receipt for an expired job (50 runs)
+400 job_expired                                                     50
+
+X2 hostile token fields (14 runs)
+input_tokens=2147483648: 400 invalid_receipt                          1
+input_tokens=9223372036854775808: 400 invalid_receipt                 1
+input_tokens=-1: 400 invalid_receipt                                  1
+input_tokens=0: 200 settled                                           1
+input_tokens=1.5: 400 invalid_receipt                                 1
+input_tokens='10': 400 invalid_receipt                                1
+input_tokens=None: 400 invalid_receipt                                1
+(output_tokens: same seven outcomes)
+
+X2 hostile refund amounts (7 runs)
+amount_micro=9223372036854775808: 422 Invalid request                  1
+amount_micro=2147483648: 200 refunded                                 1
+amount_micro=-1: 422 Invalid request                                   1
+amount_micro=0: 422 Invalid request                                    1
+amount_micro=1.5: 422 Invalid request                                  1
+amount_micro='10': 422 Invalid request                                 1
+amount_micro=None: 422 Invalid request                                 1
+refund rows before=0 after=1
+
+X2 overclaiming receipt (50 runs)
+200 settled (billed from the worker receipt; flagged for review: node_overclaim)  50
+X2 output above the ticket's max_tokens: 400 receipt_token_overflow   1
+
+X2 pull job billed from a receipt, no frames delivered (100 runs)
+200 settled (billed from the worker receipt; flagged for review: node_overclaim)  50
+gateway: 503 503 worker_stream_incomplete                              50
+
+X2 receipt after the worker already failed the pull job (100 runs)
+pull-fail: 200                                                        50
+receipt: 400 job_failed                                               50
+
+X2 verification receipts on the customer route (200 runs)
+200 completed (no_eligible_third_node)                                50
+forged shadow receipt: 400 invalid_receipt                            50
+customer job signed by verifier: 400 invalid_receipt                  50
+customer receipt with transcript: 200 settled                         50
+```
+
+`ledger_invariants.py` pasted after every batch (one representative batch, and
+all batches ended with the same verdict: 0 open holds):
+
+```
+ledger_invariants.py after verification-routing (50 runs):
+database: 127.0.0.1:55432/c10_x2_c09f9f754e
+PASS ledger_balanced (351) — 351 postings, 100022650 micro moved
+PASS job_totals_match_ledger (100) — 100 settled jobs match their postings
+PASS splits_exact (100) — 100 settled jobs split exactly
+PASS no_negative_available (1) — 1 customer accounts have a non-negative balance
+PASS no_orphan_holds (0) — no open hold belongs to a finished job
+open holds: 0 (0 micro); ledger entries: 351 (100022650 micro)
+```
+
+Batch summaries printed by the harness itself (each is the five checks above,
+per batch):
+
+```
+double-settle race (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+different-receipt race (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+refund-vs-settlement (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+settlement-vs-sweep (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+cross-node receipt (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+expired-receipt (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+hostile token fields (14 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+hostile refund amounts (7 values): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+overclaim (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+pull-receipt-no-frames (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+receipt-after-pull-fail (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+verification-routing (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+
+12 passed in 114.44s (0:01:54)
+```
+
+Not covered by X2: canary receipts at money-path scale (canary runs are covered
+by Z2 and the canary suite), and the per-job posting sum for a job with zero
+tokens (there is no split of zero by design; the harness asserts no ledger rows
+for that job).
+
 ## 4. D — detection
 
 ### D1 — deterministic canary schedule
@@ -258,6 +411,7 @@ Not started.
 | D1 | `backend/app/ai/config.py`, `backend/app/ai/store.py`, `backend/app/ai/routes.py`, `backend/tests/test_ai_canary_schedule.py` |
 | D2 | `backend/app/ai/config.py`, `backend/app/ai/service.py`, `backend/tests/test_ai_verification_capacity.py` |
 | Z2 | `backend/app/ai/models.py`, `backend/app/ai/routes.py`, `backend/app/ai/service.py`, `backend/app/ai/worker.py`, `backend/tests/test_ai_verification_receipt_route.py`, `backend/scripts/pull_soak.py` |
+| X2 | `backend/tests/test_ai_money_races.py`, `backend/app/ai/models.py` |
 
 ## 7. Tests
 
@@ -272,6 +426,12 @@ isolated Postgres 55432 / Redis 56379, flag on):
   configuration error, not a product defect; with `TCDN_TEST_REDIS_CONTAINER=c10-redis`
   the same four tests pass (`4 passed in 38.86s`).
 - after the Z2 fix: `1012 passed, 12 skipped, 0 failed in 272.90s`.
+- after D1: `1017 passed, 12 skipped, 0 failed in 286.92s`.
+- after D2: `1029 passed, 12 skipped, 0 failed in 284.15s`.
+- after X1: `1042 passed, 12 skipped, 0 failed in 286.33s`.
+- after X2 (`0c57a33`, this item's 12 new tests included):
+  `1054 passed, 12 skipped, 10 warnings in 417.32s (0:06:57)`, exit 0.
+  Arithmetic: 1042 + 12 new X2 tests = 1054.
 
 ## 8. CI table
 
@@ -294,7 +454,10 @@ isolated Postgres 55432 / Redis 56379, flag on):
 
 ## 9. Not verified, and why
 
-- X1-X5: not started.
+- X3, X4 and the per-route half of X5: not started (X5's parser artifact is in §3d).
+- X2's two-uvicorn harness raises the host's per-IP burst cap
+  (`RATE_LIMIT_GLOBAL=1000000`) because one loopback client makes thousands of
+  calls; the AI surface's own limiter is left at the lane's value.
 - D2's saturation coverage number (completed/sampled with loss reasons at 50
   clients): not measured. It needs a saturation soak on the isolated
   containers; the code and its 12 tests are in place.
@@ -307,9 +470,14 @@ executions: 0`) is proven by the unit tests of the counter, not by fresh soak
 
 ## 10. Decisions needed
 
-- dependency-audit is red on a new HIGH in the npm transitive `ws`. The two
-  options are pinning/updating it (a dependency change, outside C10's scope) or
-  regenerating the baseline (accepting a HIGH). Neither was done silently.
+- ~~dependency-audit is red on a new HIGH in the npm transitive `ws`~~ —
+  resolved in `f950413` (lockfile-only bump to 8.23.1; audit 1 high → 0).
+- X2 row 9 is a design decision, not a defect: a pull worker that received a
+  job and never streamed a frame can still settle it with a signed receipt, and
+the gateway's later `pull_no_frames` abandon cannot undo that charge. The
+receipt is the only proof of work this design accepts (C4/F3 pins the same
+behaviour for the settlement path), so changing it would be a billing-model
+change. Flagged for a decision, not changed.
 
 ## 11. Commit list
 
@@ -323,3 +491,7 @@ executions: 0`) is proven by the unit tests of the counter, not by fresh soak
 | 39416ac | Z3 — ZAP result and CI table |
 | 222a5cc | D1 — deterministic, persisted canary schedule |
 | c56af6e | D2 — reserved verification capacity (partial: code + tests) |
+| f950413 | ws HIGH — lockfile-only bump to the patched release |
+| e74d78b | X1 — hostile-input boundary and settlement replay tests |
+| 88cdeb5 | docs — X5 fuzz artifact and the X2/X3/X4 gap |
+| 0c57a33 | X2 — two-process money races, refund overflow and strict receipt fields |

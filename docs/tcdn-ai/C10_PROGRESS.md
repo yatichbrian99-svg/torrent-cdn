@@ -11,7 +11,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | Z2 — receipt route review + attacks | DONE | 6188e71, 03a8e63, 98c233f | report §2.2; `tests/test_ai_verification_receipt_route.py` (13 tests) |
 | Z3 — ZAP + CI table | DONE | 5251d2e / 98c233f | report §3, §8 |
 | X1 — header/body injection, double-settle replay | DONE | e74d78b | report §3c; `tests/test_ai_injection_boundary.py` (13 tests) |
-| X2 — money races, two uvicorn processes | NOT DONE | — | — |
+| X2 — money races, two uvicorn processes | DONE | 0c57a33 | report §3e; `tests/test_ai_money_races.py` (12 tests, 50 runs per race); 2 defects fixed (refund 2**63 → 500; string token coercion) |
 | X3 — hostile coordinator vs pull loop | NOT DONE | — | — |
 | X4 — verification-path attacks | NOT DONE | — | — |
 | X5 — fuzz report | PARTIAL | no commit (artifact only) | report §3d: 7 parser targets, 6,899,587 cases, 0 findings; per-route HTTP table not produced |
@@ -46,13 +46,13 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-**X2** — money races with real concurrency across TWO uvicorn processes on
-real PG+Redis: double-settle race, refund vs settlement, pull job presented as
-push, receipt for an expired job, receipt for another node's job,
-negative/zero/overflow token and amount fields, overclaim receipts, concurrent
-receipts from two replicas, verification receipt to the customer route and the
-reverse; run `scripts/ledger_invariants.py` after each batch. Then X3, X4, X5,
-F1-F4 (F1 also carries D2's saturation coverage number).
+**X3** — hostile coordinator vs the worker pull loop: huge payloads, bad
+tickets/signatures, expired tickets, endless 204/503, redirects to loopback and
+metadata addresses, slow bodies, invalid frame framing, the same job sent
+twice; assert caps, timeouts, SSRF rules, no execution of unsigned/expired/
+duplicate tickets, bounded backoff (`backend/scripts/pull_adversary.py` is the
+purpose-built driver). Then X4, a complete X5 (per-route HTTP fuzz table), and
+F1-F4 (F1 carries D2's saturation coverage number).
 
 ## Lane results so far
 
@@ -62,6 +62,7 @@ F1-F4 (F1 also carries D2's saturation coverage number).
 | D1 (222a5cc) | 1017 passed, 12 skipped, 0 failed (286.92 s) |
 | D2 (c56af6e) | 1029 passed, 12 skipped, 0 failed (284.15 s) |
 | X1 (e74d78b) | 1042 passed, 12 skipped, 0 failed (286.33 s) |
+| X2 (0c57a33) | 1054 passed, 12 skipped, 0 failed (417.32 s) |
 
 ## CI on c56af6e
 
