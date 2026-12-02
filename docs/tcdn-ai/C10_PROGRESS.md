@@ -12,7 +12,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | Z3 — ZAP + CI table | DONE | 5251d2e / 98c233f | report §3, §8 |
 | X1 — header/body injection, double-settle replay | DONE | e74d78b | report §3c; `tests/test_ai_injection_boundary.py` (13 tests) |
 | X2 — money races, two uvicorn processes | DONE | 0c57a33 | report §3e; `tests/test_ai_money_races.py` (12 tests, 50 runs per race); 2 defects fixed (refund 2**63 → 500; string token coercion) |
-| X3 — hostile coordinator vs pull loop | NOT DONE | — | — |
+| X3 — hostile coordinator vs pull loop | DONE | fa61454 | report §3f; `tests/test_ai_hostile_coordinator.py` (11 tests); 2 availability defects fixed (instant-204 hot loop; refused pull-start killed the loop); policy-lane readiness flake fixed |
 | X4 — verification-path attacks | NOT DONE | — | — |
 | X5 — fuzz report | PARTIAL | no commit (artifact only) | report §3d: 7 parser targets, 6,899,587 cases, 0 findings; per-route HTTP table not produced |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
@@ -46,13 +46,13 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-**X3** — hostile coordinator vs the worker pull loop: huge payloads, bad
-tickets/signatures, expired tickets, endless 204/503, redirects to loopback and
-metadata addresses, slow bodies, invalid frame framing, the same job sent
-twice; assert caps, timeouts, SSRF rules, no execution of unsigned/expired/
-duplicate tickets, bounded backoff (`backend/scripts/pull_adversary.py` is the
-purpose-built driver). Then X4, a complete X5 (per-route HTTP fuzz table), and
-F1-F4 (F1 carries D2's saturation coverage number).
+**X4** — verification-path attacks: a worker learning a job is verification
+(envelope, timing, id shape, the 300 s verification ticket TTL as a tell),
+receipts for unassigned verification jobs, replay, forging another verifier,
+stealing another node's claim or reservation, griefing by holding reservations.
+Then a complete X5 (per-route HTTP fuzz table with per-route case counts and
+every distinct non-4xx result), then F1-F4 (F1 carries D2's saturation
+coverage number).
 
 ## Lane results so far
 
@@ -63,6 +63,7 @@ F1-F4 (F1 carries D2's saturation coverage number).
 | D2 (c56af6e) | 1029 passed, 12 skipped, 0 failed (284.15 s) |
 | X1 (e74d78b) | 1042 passed, 12 skipped, 0 failed (286.33 s) |
 | X2 (0c57a33) | 1054 passed, 12 skipped, 0 failed (417.32 s) |
+| X3 (fa61454) | 1065 passed, 12 skipped, 0 failed (365.95 s) |
 
 ## CI on c56af6e
 

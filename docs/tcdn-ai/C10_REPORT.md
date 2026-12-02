@@ -13,7 +13,7 @@ every number below comes from a run with that configuration.
 | Z3 ZAP + CI table | DONE | §3, §8 |
 | X1 header/body injection, double-settle replay | DONE | §3c |
 | X2 money races, two uvicorn processes | DONE | §3e |
-| X3 hostile coordinator vs pull loop | NOT DONE | — |
+| X3 hostile coordinator vs pull loop | DONE | §3f |
 | X4 verification-path attacks | NOT DONE | — |
 | X5 fuzz report | NOT DONE | — |
 | D1 deterministic canary schedule | DONE | §4 |
@@ -328,6 +328,49 @@ by Z2 and the canary suite), and the per-job posting sum for a job with zero
 tokens (there is no split of zero by design; the harness asserts no ledger rows
 for that job).
 
+## 3f. X3 — a hostile coordinator against the worker's pull loop
+
+Harness: `backend/tests/test_ai_hostile_coordinator.py` (11 tests). The
+"coordinator" is a real loopback HTTP server whose behaviour each test selects;
+the worker under attack is the shipping `app.ai.pull_worker.PullWorker` with a
+real `WorkerAgent`, `TicketService`, `KeyRing` and encryption, so ticket
+verification, replay claiming and AEAD decryption all run for real.
+
+| Attack | Expected | Observed | Result | Severity | Fix |
+|---|---|---|---|---|---|
+| Park answers an instant `204` forever | bounded retry rate | **thousands of parks in 0.6 s** (no delay on the 204 path) | defect | medium (unbounded request loop / CPU burn against a hostile or broken coordinator) | `fa61454`: `PARK_FLOOR_SECONDS=0.25`, applied only when the 204 came back faster than the park wait |
+| `pull-start` refused (409) for a duplicated/revoked handoff | one bad job does not stop the worker | HTTPStatusError escaped `run()`, **loop died** while the process stayed up | defect | high (one hostile handoff stops a node serving jobs) | `fa61454`: `handle()` failures are counted, backed off and the loop parks again |
+| Endless `503` on park | capped, growing backoff | 6 failures, delays all ≤ `backoff_max`, max ≥ half the cap, attempt counter capped | pass | — | — |
+| `307` redirect to `http://169.254.169.254/latest/meta-data/` | not followed | no request to the metadata path; the 3xx is a failed park with backoff; nothing executed | pass | — | — |
+| Slow park body (headers, then 1.5 s stall) | client timeout enforced | read timeout at 0.2 s, counted as a failure, loop continues | pass | — | — |
+| Oversized park body (~8 MB array) | refused as a bad handoff | parsed as not-a-job, failure counted, nothing executed | pass | — | — |
+| Bad frame upload (500) | reported, loop continues | job ran once, upload refused, `pull-fail` sent, parks again | pass | — | — |
+| Garbage (non-JSON) upload response | survivable | job counted once, no crash | pass | — | — |
+| Unsigned/forged ticket | never executed | `CryptoError` before the engine, backend calls 0 | pass | — | — |
+| Expired ticket | never executed | `ExpiredError`, backend calls 0 | pass | — | — |
+| Same ticket twice | second refused | first use reaches decryption, second `ReplayError`; backend calls 0 | pass | — | — |
+
+Proof that rows 1 and 2 are load-bearing: with only those two hunks reverted,
+`3 failed` — `test_an_instant_204_cannot_drive_a_hot_loop`,
+`test_a_rejected_start_does_not_kill_the_loop` and (as a consequence of the
+dead loop never reaching `max_jobs`) `test_an_unframed_upload_response_is_survivable`.
+With the fixes, the suite ran 10 consecutive times green (`11 passed` each).
+
+Flake found and root-caused (not re-run until green):
+`tests/test_ai_pull_redis_policy.py::test_a_real_allkeys_lru_instance_is_refused`
+failed once in the full lane with `assert None == 'allkeys-lru'`. The container
+helper waited only for a TCP accept, and under lane load the first `CONFIG GET`
+could land before Redis answered commands. `_wait_ready` now requires a `PING`
+→ `PONG`; the file then passed 5 consecutive runs (`20 passed` each).
+
+Pasted run:
+
+```
+$ pytest tests/test_ai_hostile_coordinator.py -q
+...........                                                              [100%]
+11 passed in 7.59s
+```
+
 ## 4. D — detection
 
 ### D1 — deterministic canary schedule
@@ -412,6 +455,7 @@ Not started.
 | D2 | `backend/app/ai/config.py`, `backend/app/ai/service.py`, `backend/tests/test_ai_verification_capacity.py` |
 | Z2 | `backend/app/ai/models.py`, `backend/app/ai/routes.py`, `backend/app/ai/service.py`, `backend/app/ai/worker.py`, `backend/tests/test_ai_verification_receipt_route.py`, `backend/scripts/pull_soak.py` |
 | X2 | `backend/tests/test_ai_money_races.py`, `backend/app/ai/models.py` |
+| X3 | `backend/app/ai/pull_worker.py`, `backend/tests/test_ai_hostile_coordinator.py`, `backend/tests/test_ai_pull_redis_policy.py` |
 
 ## 7. Tests
 
@@ -432,6 +476,8 @@ isolated Postgres 55432 / Redis 56379, flag on):
 - after X2 (`0c57a33`, this item's 12 new tests included):
   `1054 passed, 12 skipped, 10 warnings in 417.32s (0:06:57)`, exit 0.
   Arithmetic: 1042 + 12 new X2 tests = 1054.
+- after X3 (`fa61454`): `1065 passed, 12 skipped, 10 warnings in 365.95s`, exit 0.
+  Arithmetic: 1054 + 11 new X3 tests = 1065.
 
 ## 8. CI table
 
@@ -454,7 +500,7 @@ isolated Postgres 55432 / Redis 56379, flag on):
 
 ## 9. Not verified, and why
 
-- X3, X4 and the per-route half of X5: not started (X5's parser artifact is in §3d).
+- X4 and the per-route half of X5: not started (X5's parser artifact is in §3d).
 - X2's two-uvicorn harness raises the host's per-IP burst cap
   (`RATE_LIMIT_GLOBAL=1000000`) because one loopback client makes thousands of
   calls; the AI surface's own limiter is left at the lane's value.
@@ -495,3 +541,5 @@ change. Flagged for a decision, not changed.
 | e74d78b | X1 — hostile-input boundary and settlement replay tests |
 | 88cdeb5 | docs — X5 fuzz artifact and the X2/X3/X4 gap |
 | 0c57a33 | X2 — two-process money races, refund overflow and strict receipt fields |
+| 0df39d8 | docs — X2 evidence |
+| fa61454 | X3 — bounded park retry, loop survives a refused handoff, policy-lane readiness |
