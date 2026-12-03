@@ -416,6 +416,33 @@ CREATE TABLE IF NOT EXISTS ai_canary_runs (
 CREATE INDEX IF NOT EXISTS idx_ai_canary_runs_node
     ON ai_canary_runs(node_id, created_at DESC);
 
+-- C10/C-PRIV: rotation. A retired probe stays in the registry (historical runs
+-- still resolve) but is never selected again; ``use_count`` makes reuse visible.
+ALTER TABLE ai_canary_probes ADD COLUMN IF NOT EXISTS retired BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ai_canary_probes ADD COLUMN IF NOT EXISTS use_count INTEGER NOT NULL DEFAULT 0;
+-- One row per (probe, node, use). Selection reads the recent window to enforce
+-- a per-node cooldown, so the same probe is not asked twice in a row.
+CREATE TABLE IF NOT EXISTS ai_canary_probe_uses (
+    id BIGSERIAL PRIMARY KEY,
+    model_id VARCHAR(128) NOT NULL,
+    probe_id VARCHAR(32) NOT NULL,
+    node_id VARCHAR(64) NOT NULL,
+    used_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+-- The table may exist from an earlier C-PRIV build without its key.
+ALTER TABLE ai_canary_probe_uses ADD COLUMN IF NOT EXISTS id BIGSERIAL;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'ai_canary_probe_uses'::regclass AND contype = 'p'
+    ) THEN
+        ALTER TABLE ai_canary_probe_uses ADD PRIMARY KEY (id);
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_ai_canary_probe_uses_node
+    ON ai_canary_probe_uses(model_id, node_id, used_at DESC);
+
 -- C8/V2c: one row per confirmed failure (a strike). A strike's weight decays
 -- with age, so the suspension decision reads timestamps instead of a counter;
 -- the daily reputation cap is the sum of ``reputation_delta`` for today.
@@ -626,6 +653,10 @@ class CanaryProbeRecord:
     max_tokens: int = 16
     hashes: dict[str, list[str]] = field(default_factory=dict)
     created_at: int = 0
+    #: C10/C-PRIV rotation: a retired probe stays in the registry for history
+    #: but is never selected again. ``use_count`` is how often it was issued.
+    retired: bool = False
+    use_count: int = 0
 
     @property
     def sources(self) -> int:
@@ -782,7 +813,12 @@ class Store(Protocol):
     async def add_canary_observation(
         self, model_id: str, probe_id: str, output_sha256: str, source: str
     ) -> int: ...
-
+    async def canary_probe_uses_since(
+        self, model_id: str, node_id: str, since: int
+    ) -> set[str]: ...
+    async def set_canary_probe_retired(
+        self, model_id: str, probe_id: str, retired: bool
+    ) -> None: ...
     async def save_canary_run(self, run: CanaryRunRecord) -> None: ...
 
     async def get_canary_run(self, job_id: str) -> CanaryRunRecord | None: ...
@@ -1019,6 +1055,8 @@ class MemoryStore:
         self.verifications: dict[str, VerificationRecord] = {}
         self.canary_probes: dict[tuple[str, str], CanaryProbeRecord] = {}
         self.canary_runs: dict[str, CanaryRunRecord] = {}
+        #: (model_id, probe_id, node_id, used_at) for cooldown selection.
+        self.canary_probe_uses: list[tuple[str, str, str, int]] = []
         self.verification_penalties: list[VerificationPenaltyRecord] = []
         self.transfers: list[dict] = []
         self.payouts: list[dict] = []
@@ -1256,8 +1294,31 @@ class MemoryStore:
             sources.append(source)
         return len(sources)
 
+    async def canary_probe_uses_since(
+        self, model_id: str, node_id: str, since: int
+    ) -> set[str]:
+        return {
+            probe_id
+            for (use_model, probe_id, use_node, used_at) in self.canary_probe_uses
+            if use_model == model_id and use_node == node_id and used_at >= since
+        }
+
+    async def set_canary_probe_retired(
+        self, model_id: str, probe_id: str, retired: bool
+    ) -> None:
+        probe = self.canary_probes.get((model_id, probe_id))
+        if probe is None:
+            raise NotFoundError("unknown canary probe")
+        probe.retired = retired
+
     async def save_canary_run(self, run: CanaryRunRecord) -> None:
         self.canary_runs[run.job_id] = run
+        probe = self.canary_probes.get((run.model_id, run.probe_id))
+        if probe is not None:
+            probe.use_count += 1
+            self.canary_probe_uses.append(
+                (run.model_id, run.probe_id, run.node_id, run.created_at)
+            )
 
     async def get_canary_run(self, job_id: str) -> CanaryRunRecord | None:
         return self.canary_runs.get(job_id)
@@ -1835,6 +1896,8 @@ def _row_to_canary_probe(row: Any) -> CanaryProbeRecord:
         created_at=(
             int(row["created_at"].timestamp()) if row["created_at"] is not None else 0
         ),
+        retired=bool(row["retired"]),
+        use_count=int(row["use_count"]),
     )
 
 
@@ -2538,7 +2601,9 @@ class PostgresStore:
                 INSERT INTO ai_canary_probes
                     (model_id, probe_id, messages, max_tokens, hashes, created_at)
                 VALUES ($1, $2, $3::jsonb, $4, $5::jsonb, to_timestamp($6))
-                ON CONFLICT (model_id, probe_id) DO NOTHING
+                ON CONFLICT (model_id, probe_id) DO UPDATE
+                    SET messages = EXCLUDED.messages,
+                        max_tokens = EXCLUDED.max_tokens
                 """,
                 probe.model_id,
                 probe.probe_id,
@@ -2605,17 +2670,64 @@ class PostgresStore:
             sources = json.loads(sources)
         return len(sources or [])
 
+    async def canary_probe_uses_since(
+        self, model_id: str, node_id: str, since: int
+    ) -> set[str]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT DISTINCT probe_id FROM ai_canary_probe_uses
+                    WHERE model_id = $1 AND node_id = $2
+                      AND used_at >= to_timestamp($3)""",
+                model_id,
+                node_id,
+                since,
+            )
+        return {row["probe_id"] for row in rows}
+
+    async def set_canary_probe_retired(
+        self, model_id: str, probe_id: str, retired: bool
+    ) -> None:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """UPDATE ai_canary_probes SET retired = $3
+                    WHERE model_id = $1 AND probe_id = $2
+                    RETURNING probe_id""",
+                model_id,
+                probe_id,
+                retired,
+            )
+        if row is None:
+            raise NotFoundError("unknown canary probe")
+
     async def save_canary_run(self, run: CanaryRunRecord) -> None:
+        """Save one issued run and account for its probe use in the same trip.
+
+        The use counter and cooldown row belong to the issue, not to the
+        receipt: doing them in one statement keeps the hot dispatch path's
+        round-trip count unchanged (a receipt is never delayed by bookkeeping).
+        """
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO ai_canary_runs (
-                    job_id, node_id, model_id, probe_id, attempt, parent_job_id,
-                    status, ticket, output_sha256, reason, created_at, completed_at
-                ) VALUES (
-                    $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,to_timestamp($11),
-                    to_timestamp($12)
+                WITH inserted AS (
+                    INSERT INTO ai_canary_runs (
+                        job_id, node_id, model_id, probe_id, attempt,
+                        parent_job_id, status, ticket, output_sha256, reason,
+                        created_at, completed_at
+                    ) VALUES (
+                        $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,to_timestamp($11),
+                        to_timestamp($12)
+                    )
+                    RETURNING job_id
+                ), used AS (
+                    INSERT INTO ai_canary_probe_uses
+                        (model_id, probe_id, node_id, used_at)
+                    SELECT $3, $4, $2, to_timestamp($11)
+                ), counted AS (
+                    UPDATE ai_canary_probes SET use_count = use_count + 1
+                     WHERE model_id = $3 AND probe_id = $4
                 )
+                SELECT job_id FROM inserted
                 """,
                 run.job_id,
                 run.node_id,

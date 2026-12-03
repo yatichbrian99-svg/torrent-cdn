@@ -1009,8 +1009,14 @@ def _worker_plan(args: argparse.Namespace, keys: list[str]) -> list[dict[str, An
     return plan
 
 
-async def _seed_canaries(seed: Any, model: str) -> str:
+async def _seed_canaries(seed: Any, model: str, bank_file: str | None = None) -> str:
     """Register two confirmed known-answer probes for the stub model.
+
+    C10/C-PRIV: the probes travel through the *private bank file* and the same
+    loader a deployment uses, so the soak exercises the real path and its
+    artifacts never carry a production prompt. The file is written outside the
+    repository (``--canary-bank-file``, else the configured private path's
+    directory) because a bank inside the tree is a bank a cheater can read.
 
     The stub backend is deterministic, so the accepted hash can be computed
     here exactly as an honest worker digests its stream: the echo text without
@@ -1022,24 +1028,43 @@ async def _seed_canaries(seed: Any, model: str) -> str:
     failure -- the L4 soak otherwise measured 11 cheater mismatches and 11
     ``canary.no_alternate_probe`` rows, i.e. no strikes.
     """
-    prompts = ("blue", "green")
+    from app.ai.canaries import SYNTHETIC_CANARY_PROBES
+    from app.ai.canary_bank import (
+        BANK_PATH_ENV,
+        DEFAULT_BANK_PATH,
+        ensure_outside_repository,
+        install_from_path,
+        parse_bank,
+    )
+
+    destination = Path(
+        bank_file
+        or os.environ.get(BANK_PATH_ENV)
+        or (DEFAULT_BANK_PATH.parent / "soak_canary_bank.json")
+    )
+    destination = ensure_outside_repository(destination)
+    document: dict[str, Any] = {"model_id": model, "probes": []}
     expected = ""
-    for index, word in enumerate(prompts, start=1):
-        prompt = f"Reply with exactly: {word}"
+    for spec in SYNTHETIC_CANARY_PROBES:
+        prompt = spec.messages[0]["content"]
         expected = hashlib.sha256(f"echo[{model}]: {prompt}".encode()).hexdigest()
-        probe_id = f"soak-{index}"
-        await seed.coordinator.register_canary_probe(
-            model_id=model,
-            probe_id=probe_id,
-            messages=[{"role": "user", "content": prompt}],
+        document["probes"].append(
+            {
+                "probe_id": spec.probe_id,
+                "messages": [dict(message) for message in spec.messages],
+                "max_tokens": spec.max_tokens,
+                "accepted": {expected: ["engine-a", "engine-b"]},
+            }
         )
-        for source in ("engine-a", "engine-b"):
-            await seed.coordinator.record_canary_observation(
-                model_id=model,
-                probe_id=probe_id,
-                output_sha256=expected,
-                source=source,
-            )
+    bank = parse_bank(document)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(document, indent=2), encoding="utf-8")
+    os.chmod(destination, 0o600)
+    await install_from_path(seed.coordinator, destination)
+    print(
+        f"canary bank: {len(bank.probes)} probes loaded from a private file "
+        f"(path not printed)"
+    )
     return expected
 
 
@@ -1495,7 +1520,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         overrides=overrides,
     )
     if args.canaries:
-        await _seed_canaries(seed, env.model)
+        await _seed_canaries(seed, env.model, args.canary_bank_file)
     logs = ProcLogs()
     for index, process in enumerate(env.procs):
         logs.watch(process, f"coordinator_{index}")
@@ -1749,9 +1774,7 @@ def _summary(report: dict[str, Any]) -> str:
         lines.append(f"park error x{count}: {reason}")
     lines.append(f"clients cancelled at drain timeout: {report['drain_timeout_hit']}")
     lines.append(f"app log lines: {report['app_logs']}")
-    lines.append(
-        f"receipt submission failures: {report.get('receipt_failures', {})}"
-    )
+    lines.append(f"receipt submission failures: {report.get('receipt_failures', {})}")
     for event in report["chaos"]:
         lines.append(f"chaos {event}")
     return "\n".join(lines)
@@ -1812,6 +1835,11 @@ def main(argv: list[str] | None = None) -> int:
         help="per-solo-cheater probabilities, cycled (e.g. 1.0,0.2)",
     )
     parser.add_argument("--colluding-pairs", type=int, default=0)
+    parser.add_argument(
+        "--canary-bank-file",
+        default=None,
+        help="private canary bank file (outside the repo) for soak seeding",
+    )
     parser.add_argument("--drop-database", action="store_true")
     parser.add_argument("--out", default=None)
     parser.add_argument("--json", action="store_true")

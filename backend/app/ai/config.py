@@ -437,6 +437,12 @@ class AISettings(BaseSettings):
     canary_jitter_fraction: float = Field(default=0.1, ge=0.0, le=0.5)
     canary_reprobe_attempts: int = Field(default=2, ge=2, le=3)
     canary_max_tokens: int = Field(default=16, ge=1, le=256)
+    #: C10/C-PRIV: the same node is not asked the same probe within this window.
+    #: 24 h keeps the default 600 s schedule from cycling one small bank brick
+    #: by brick; if the bank is smaller than the schedule's needs, selection
+    #: reuses the oldest probe and audits ``canary.cooldown_relaxed`` rather than
+    #: skipping the probe (D1's detection bound must not weaken).
+    canary_probe_cooldown_seconds: int = Field(default=86_400, ge=0, le=2_592_000)
     #: Extra runs in flight per canary dispatch; 0 disables the background loop
     #: (the registration canary and the admin route still work).
     canary_dispatch_batch: int = Field(default=4, ge=0, le=32)

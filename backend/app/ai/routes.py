@@ -35,6 +35,7 @@ from tcdn_ai_sdk.protocol import (
 from ..database import get_db_pool, get_redis
 from ..routes.admin import require_admin_jwt
 from ..security import get_client_ip
+from .canary_bank import install_from_path
 from .clock import now_unix
 from .config import AISettings, get_ai_settings
 from .errors import (
@@ -669,6 +670,55 @@ async def verification_coverage(
             "A single-operator fleet cannot be verified: samples become "
             "no_alternate_node rather than pairing two nodes of one owner."
         ),
+    }
+
+
+@admin_router.post("/canaries/load")
+async def load_canary_bank(
+    admin_uid: Annotated[object, Depends(require_admin_jwt)],
+    coordinator: Annotated[Coordinator, Depends(get_coordinator)],
+) -> dict:
+    """Load the private canary bank from its configured path (C10/C-PRIV).
+
+    The path is server configuration (``TCDN_AI_CANARY_BANK_FILE``), never a
+    request parameter: no admin body can name a file to read. The response is
+    counts only -- no prompt, no accepted hash -- so this route can never be
+    used to read the bank back out of the registry.
+    """
+    result = await install_from_path(coordinator)
+    await coordinator.store.audit(
+        "admin.canary_bank_loaded",
+        actor=str(admin_uid),
+        subject=result["model_id"],
+        detail={
+            "loaded": result["loaded"],
+            "confirmed": result["confirmed"],
+            "retired": result["retired"],
+        },
+    )
+    return result
+
+
+@admin_router.get("/canaries")
+async def canary_bank_status(
+    model_id: str,
+    admin_uid: Annotated[object, Depends(require_admin_jwt)],
+    coordinator: Annotated[Coordinator, Depends(get_coordinator)],
+) -> dict:
+    """Registry counts for one model: live, confirmed, retired, uses.
+
+    Admin-only, and deliberately counts only: the prompts and accepted hashes
+    are the bank, and no route returns them.
+    """
+    del admin_uid  # authentication is the point of this dependency
+    probes = await coordinator.list_canary_probes(model_id)
+    return {
+        "model_id": model_id,
+        "probes": len(probes),
+        "live": sum(1 for probe in probes if not probe.retired),
+        "confirmed": sum(1 for probe in probes if probe.confirmed),
+        "retired": sum(1 for probe in probes if probe.retired),
+        "uses": sum(probe.use_count for probe in probes),
     }
 
 

@@ -69,6 +69,12 @@ PATTERNS=(
 # documentation, not a secret.
 CRED_NAME_RE='(\.credentials$|(^|/)credentials\.(json|ya?ml|txt)$|\.env$|\.env\.(local|production|prod|staging|docker)$|\.pem$|(^|/)id_rsa$|\.p12$)'
 CRED_NAME_SKIP_RE='\.(example|sample|template)$'
+
+# C10/C-PRIV: the private canary bank lives OUTSIDE the repository. Any file at
+# that path (or any file named canary_bank.json) is refused on sight: the bank
+# is the ground truth a cheater must never read, so the content does not need to
+# look secret for the commit to be wrong.
+PRIVATE_CANARY_PATH_RE='(^|/)\.tcdn-canary/|(^|/)canary_bank\.json$'
 CRED_PATTERNS=(
   "Basic-auth credential pair||^[^[:space:]:=]{2,64}:[^[:space:]:=]{6,}$"
   "Assigned password / secret / key|i|(password|passwd|secret|api[_-]?key|token)[[:space:]]*[:=][[:space:]]*['\"]?[A-Za-z0-9_./+-]{12,}"
@@ -113,6 +119,11 @@ trap 'rm -f "$TMPFILE"' EXIT
 scan_file() {
   local full="$1" label="$2" relpath="${3:-}"
   [ -f "$full" ] || return 0
+  if [ -n "$relpath" ] && printf '%s' "$relpath" | grep -qE "$PRIVATE_CANARY_PATH_RE"; then
+    echo "  [FAIL] Private canary bank path → ${label}: the bank must live outside the repository"
+    FOUND=$((FOUND + 1))
+    return 0
+  fi
   SCANNED=$((SCANNED + 1))
   local -a RULES=("${PATTERNS[@]}")
   if [ -n "$relpath" ] && printf '%s' "$relpath" | grep -qE "$CRED_NAME_RE" \

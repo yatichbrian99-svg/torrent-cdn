@@ -71,6 +71,10 @@ ADMIN_CALLS: list[tuple[str, str, dict | None]] = [
         "/api/ai/v1/admin/kill-switch",
         {"paused": True, "reason": "credential probe"},
     ),
+    # C10/C-PRIV: load the private canary bank / read registry counts. The
+    # load path is server config, so no body or query names a file.
+    ("POST", "/api/ai/v1/admin/canaries/load", None),
+    ("GET", "/api/ai/v1/admin/canaries", None),
     ("GET", "/api/ai/v1/admin/payments-live", None),
     (
         "POST",

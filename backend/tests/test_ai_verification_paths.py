@@ -559,9 +559,13 @@ async def test_canary_prompts_are_not_a_fingerprint():
     classes and fails if a single 3-word shingle or opening word covers too much
     of it.
     """
-    from app.ai.canaries import CANARY_PROBES
+    from app.ai.canary_bank import measurement_prompts
 
-    bank = [_features(probe.messages[0]["content"]) for probe in CANARY_PROBES]
+    # C10/C-PRIV: the committed bank is gone. Measure the configured private
+    # bank when one is installed, otherwise the bank the parametric generator
+    # produces (same kinds, same template set) -- never a committed sample.
+    prompts = measurement_prompts()
+    bank = [_features(text) for text in prompts]
     traffic = [_features(text) for texts in TRAFFIC_CLASSES.values() for text in texts]
     shingle_counts: Counter = Counter()
     for item in bank:
@@ -569,11 +573,11 @@ async def test_canary_prompts_are_not_a_fingerprint():
     openings: Counter = Counter(item["first_word"] for item in bank)
     lengths = [int(item["length"]) for item in bank]
 
-    print("\nX4 canary bank shape")
+    print("\nX4 canary bank shape (private/parametric, not committed)")
     print(f"{'probe':<22} {'len':>4} {'words':>5} {'question':>8} {'format':>6}")
-    for probe, item in zip(CANARY_PROBES, bank, strict=True):
+    for index, item in enumerate(bank, start=1):
         print(
-            f"{probe.probe_id:<22} {item['length']:>4} {item['words']:>5} "
+            f"{f'probe-{index}':<22} {item['length']:>4} {item['words']:>5} "
             f"{item['question']!s:>8} {item['format_instruction']!s:>6}"
         )
     print(

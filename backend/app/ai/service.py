@@ -2323,16 +2323,51 @@ class Coordinator:
         models = [model_id] if model_id else list(node.models)
         random.shuffle(models)
         for candidate in models:
-            probes = await self.store.list_canary_probes(candidate)
-            if not probes:
+            chosen, relaxed = await self._select_canary_probe(
+                candidate, node.node_id, confirmed_only=False
+            )
+            if chosen is None:
                 continue
-            confirmed = [probe for probe in probes if probe.confirmed]
-            pool = confirmed or probes
-            chosen = random.choice(pool)
+            if relaxed:
+                await self.store.audit(
+                    "canary.cooldown_relaxed",
+                    subject=node.node_id,
+                    detail={"probe_id": chosen.probe_id, "model": candidate},
+                )
             return await self._issue_canary_run(
                 node, chosen, attempt=1, parent_job_id=None, reason=reason
             )
         return None
+
+    async def _select_canary_probe(
+        self, model_id: str, node_id: str, *, confirmed_only: bool
+    ) -> tuple[CanaryProbeRecord | None, bool]:
+        """Pick a live probe, preferring one not used on this node recently.
+
+        C10/C-PRIV rotation: retired probes are never selected. Within the
+        cooldown window one node is not asked the same probe twice, so a cheater
+        cannot cache one answer (or fingerprint one prompt) and ride it. If the
+        bank is too small to honour the cooldown, the least dishonest option is
+        still to probe: a candidate is reused and the relaxation is audited,
+        because silently skipping the probe would weaken D1's detection bound.
+        """
+        probes = await self.store.list_canary_probes(model_id)
+        pool = [
+            probe
+            for probe in probes
+            if not probe.retired and (probe.confirmed or not confirmed_only)
+        ]
+        if not pool:
+            return None, False
+        cooldown = int(self.settings.canary_probe_cooldown_seconds)
+        if cooldown > 0:
+            since = int(self.clock()) - cooldown
+            recent = await self.store.canary_probe_uses_since(model_id, node_id, since)
+            fresh = [probe for probe in pool if probe.probe_id not in recent]
+            if fresh:
+                return random.choice(fresh), False
+            return random.choice(pool), True
+        return random.choice(pool), False
 
     async def schedule_conviction_canary(
         self, node_id: str, *, model_id: str | None, job_id: str
@@ -2351,16 +2386,14 @@ class Coordinator:
         node = await self.store.get_node(node_id)
         if node is None or node.suspended:
             return False
-        probes = [
-            probe
-            for probe in await self.store.list_canary_probes(model_id)
-            if probe.confirmed
-        ]
-        if not probes:
+        chosen, _relaxed = await self._select_canary_probe(
+            model_id, node.node_id, confirmed_only=True
+        )
+        if chosen is None:
             return False
         run = await self._issue_canary_run(
             node,
-            random.choice(probes),
+            chosen,
             attempt=1,
             parent_job_id=job_id,
             reason="conviction",
