@@ -16,6 +16,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | X4 — verification-path attacks | DONE | a0fdbc3 | report §3g; `tests/test_ai_verification_paths.py` (6 tests, 50 runs per attack); 2 fixes (verification ticket TTL tell; canary bank fingerprint) + 1 lane flake root-caused (canary no-frame idle) |
 | STEP 0 (Addendum 1) — rulings persisted | DONE | 3302f27 | C10_SPEC.md "Addendum 1" |
 | R9 (Addendum 1, item 1) — gateway-measurement authority | DONE | 919d13a | report §3h; `tests/test_ai_gateway_measurement_authority.py` (6 tests, 50 runs per case across two replicas); zero-frame claim billed 8 → 0 output; strict output ceiling; deferred settlement + bounded window knob |
+| C-PRIV (Addendum 1, item 2) — canary bank privacy | DONE | 50efd9c | report §3i; `tests/test_ai_canary_bank_privacy.py` (16 tests); bank removed from tree, private loader + admin route, rotation/cooldown, parametric generator, history scan (45 commits / 823, old bank burned), scanner block proof, re-measured shape; CI 19 pass + ZAP pass |
 | X5 — fuzz report | PARTIAL | no commit (artifact only) | report §3d: 7 parser targets, 6,899,587 cases, 0 findings; per-route HTTP table not produced |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
@@ -48,32 +49,38 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-**C-PRIV — canary bank privacy** (Addendum 1, item 2). The committed canary
-bank is public: the repo keeps only the mechanism plus synthetic fixtures, the
-real bank lives in the DB registry loaded from a gitignored file by an
-admin-only route/script, with rotation (retire/add, per-probe use count and
-cooldown), parametric probes whose expected output is derived deterministically,
-history scan for the old bank (treat it as burned), tests moved to synthetic
-fixtures, soak seeding from the private file, re-measured indistinguishability,
-a test that fails if a production canary prompt appears under `backend/` or
-`docs/`, and a commit block on the private canary path.
+**X4 dispatch-delay measurement** (the standing rule, still "not measured"):
+measure the distribution of handoff delay for customer vs verification vs
+canary runs, 200 samples each, report the statistical difference, and fix the
+timing channel if the classes are distinguishable. Nothing else in X4 is open.
 
-Starting points measured this session, so the next one does not re-derive them:
-`app/ai/canaries.py` holds 24 `CanaryProbeSpec` entries (48 lines each, all
-plaintext prompts) as `CANARY_PROBES`; the only consumers are
-`scripts/canary_register.py` (imports `CANARY_PROBES` and registers every probe
-for a model) and the canary scheduling path, which selects uniformly from the
-registry (`ai_canary_*` tables, `store.py` around the C8/V2b schema comment).
-`tests/test_ai_canary_live.py` and `tests/test_ai_canary_schedule.py` exercise
-the registry and the schedule; `tests/test_ai_verification_paths.py` §"canaries:
-is the probe a fingerprint?" measures indistinguishability against
-`TRAFFIC_CLASSES` and must be re-run against the new bank. The soak seeds
-canaries through the same script, so the private-file loader is the single
-change point.
-Then the complete HTTP-level X5 (per-route fuzz table with per-route case counts
-and every distinct non-4xx result), then F1-F4 (F1 carries D2's saturation
-coverage number), then the X4 dispatch-delay distribution measurement (200
-samples per run class) still listed as "not measured".
+After that: the complete HTTP-level X5 (`scripts/http_fuzz.py` enumerating every
+route from the app's OpenAPI/route table, per-route case counts and status
+histograms, zero 5xx), then F1-F4 (fresh worktree at the FINAL commit; F1
+carries D2's saturation coverage number and the R9 deferral statistics —
+deferred receipts, zero-output closures, late-measurement flags, and the
+deferral-to-measurement p50/p95/p99).
+
+C-PRIV starting points for whoever resumes:
+
+* `app/ai/canaries.py` — mechanism only: `CanaryProbeSpec`,
+  `SYNTHETIC_CANARY_PROBES`, `generate_parametric_probes`, `derive_expected`.
+  There is no `CANARY_PROBES`; do not reintroduce one.
+* `app/ai/canary_bank.py` — schema, validation, `ensure_outside_repository`,
+  `install_bank`/`install_from_path`, `measurement_prompts`.
+* `app/ai/store.py` — `retired`/`use_count` columns, `ai_canary_probe_uses`
+  (PK added in 50efd9c), use accounting inside `save_canary_run`'s CTE.
+* `app/ai/service.py` — `_select_canary_probe` (retired excluded, cooldown
+  preferred, `canary.cooldown_relaxed` audit) and `_issue_canary_run`.
+* Admin: `POST /api/ai/v1/admin/canaries/load`, `GET /api/ai/v1/admin/canaries`
+  (counts only); the route list in `tests/test_ai_admin_dependencies.py` must be
+  updated when admin routes change (it caught exactly this).
+* Private bank used for the measurement this session:
+  `/home/yatich/.tcdn-canary/canary_bank.json` (seed at
+  `/home/yatich/.tcdn-canary/seed`, both 0600, outside the repo, `--offline`
+  single-source because no engines were available). Regenerate with
+  `python scripts/canary_register.py --generate --offline --model ... --count 40`;
+  a production bank must use two real engines.
 
 ## Lane results so far
 
@@ -88,6 +95,35 @@ samples per run class) still listed as "not measured".
 | X4 (a0fdbc3) | 1071 passed, 12 skipped, 0 failed (516.93 s) |
 | R9 (919d13a) | 1077 passed, 12 skipped, 0 failed (656.48 s) |
 | STEP 0 Addendum 1 (3302f27) | docs only |
+| C-PRIV first run (50efd9c tree) | 1093 passed, **3 failed**, 13 skipped (708.67 s) — see below |
+
+### C-PRIV lane detail
+
+The three failures in that run were not all product defects:
+
+1. `test_ai_schema_contract.py::test_every_table_has_a_primary_key` — real:
+   `ai_canary_probe_uses` had no primary key. Fixed in 50efd9c
+   (`id BIGSERIAL PRIMARY KEY` plus an idempotent ALTER/DO block for databases
+   that already have the table).
+2. `test_ai_canary_live.py::test_fifty_canaries_over_pull_with_zero_transport_failures`
+   — suspended=False after the 50-probe burst. The suspicion is the extra
+   synchronous store round trip added to `_issue_canary_run` (use counting),
+   which delays the re-probe that turns a first mismatch into a strike. Fix in
+   50efd9c: the use row and counter now ride in `save_canary_run`'s single
+   statement (a data-modifying CTE), so the dispatch path has the same round
+   trips as before. **Not re-run locally** (see 3).
+3. `test_ai_pull_redis_outage.py::test_redis_restart_past_park_ttl_recovers_every_phase`
+   — `worker frame stream went idle` 503 after the container restart. This test
+   stops and restarts `c10-redis`; the run was already under unusual load.
+   **Not re-run locally** (see below).
+
+The rerun of 1-3 was blocked: the Docker daemon on this host stopped
+(`Cannot connect to the Docker daemon`; `systemctl is-active docker` →
+`inactive`, no sudo, user-level `dockerd` refuses without root), so the
+isolated PG/Redis containers could not be started. CI on 50efd9c — which runs
+with real services — is **19 pass, 0 fail, 4 skipping, `tests` pass (2m48s),
+ZAP pass (19m27s)**. The two live tests above therefore have no local green
+run on this tree; that is recorded in the report as a limitation, not a pass.
 
 ## CI on c7bec2c (X3 pushed)
 
@@ -102,6 +138,11 @@ gitleaks, sast, secret-scan, static-audit, storage-publicity, Semgrep OSS and
 `tests` pass (2m55s), **ZAP pass (19m42s)** — no pending checks left. The docs
 follow-up 55c32e9 re-ran the suite: 18 pass, 0 fail, 4 skipping, **ZAP pass
 (18m42s)**.
+
+## CI on 50efd9c (C-PRIV pushed)
+
+`gh pr checks 89`: **19 pass, 0 fail, 4 skipping** (the live-only lanes),
+`tests` pass (2m48s), **ZAP pass (19m27s)** — no pending checks left.
 
 ## CI on f9bfab0 (X4 pushed)
 

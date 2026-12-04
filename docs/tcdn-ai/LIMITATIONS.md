@@ -435,22 +435,33 @@ gateway response (`mode`, `prompt_visibility`, `confidentiality`).
 - Confidential placement filter with no downgrade path, plus worker-side refusal.
 - Import-time production config gates that refuse to boot on insecure settings.
 
-## Known-answer canaries are recognisable by content
+## The committed canary bank is burned; the live bank is only as private as its file
 
-A canary probe is a fixed prompt whose correct output is registered from two
-trusted engines, so its text has to be public to the operator registering it —
-and it is checked into `app/ai/canaries.py`. A worker holding that bank can
-hash every prompt it receives against it and answer the match from a lookup
-table.
+C10/C-PRIV removed the bank from the repository: `app/ai/canaries.py` now holds
+the mechanism, two synthetic test fixtures and a deterministic parametric
+generator, and the real bank lives in a JSON file outside the tree
+(`TCDN_AI_CANARY_BANK_FILE`) loaded into the database registry by an admin-only
+script or route. Three residuals remain:
 
-C10/X4 widened the bank from 4 one-line prompts of 47-59 characters (3 of
-which shared a single "one word only" instruction) to 24 probes spanning
-factoids, arithmetic, rewriting, extraction, formatting and ordering, 16-59
-characters long with nine distinct openings. That removes the *style*
-fingerprint (explicit-format-instruction share 4/24 vs 1/10 in representative
-traffic; most repeated 3-word shingle 5/24), not the exact-match one. The
-remaining mitigation is operational: rotate the bank per deployment and keep
-the registered set out of the node's reach. `scripts/canary_register.py`
-registers whatever the bank contains, so rotation is a deploy-time step, not a
-code change. Canaries are one signal among several; redundant execution and
-the conviction rule do not depend on them.
+1. **The old bank is burned.** It was committed in `6b8ad32` and remained in
+   every tree through `84461ec` (45 remote-reachable commits across 823 remote
+   commits; see C10_REPORT §3i). The repository is public, so those 24 prompts
+   must be assumed known to workers. They are deleted, never registered again,
+   and a fresh seed generates the replacement bank.
+2. **The private bank is still plaintext on the operator's host.** Anyone who
+   can read the file (or the seed) can answer the probes. It is gitignored, the
+   secret scanner refuses the path, the loader refuses a path inside the repo,
+   and the file is created 0600 — but it is not encrypted at rest. A leak burns
+   the bank again: generate a new seed and reload.
+3. **Parametric probes have a recognisable *shape*.** The measured bank (40
+   probes from one seed) spans 53-87 characters with 18 distinct openings and a
+   most-repeated 3-word shingle of 8/40 (20%); 33/40 carry an explicit format
+   instruction, because a transformation prompt must say what to transform. A
+   worker can therefore sometimes tell it is being probed by shape. It cannot
+   answer without the token, which changes with the seed, and rotation is now a
+   registry operation rather than a code change.
+
+Registration requires two independent trusted engine sources per accepted hash;
+probes loaded from a file with one source never penalise. Canaries remain one
+signal among several: redundant execution and the conviction rule do not depend
+on them.

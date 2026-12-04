@@ -16,6 +16,7 @@ every number below comes from a run with that configuration.
 | X3 hostile coordinator vs pull loop | DONE | §3f |
 | X4 verification-path attacks | DONE | §3g |
 | R9 gateway-measurement authority (Addendum 1) | DONE | §3h |
+| C-PRIV canary bank privacy (Addendum 1) | DONE | §3i |
 | X5 fuzz report | PARTIAL — library-level only; per-route HTTP table outstanding | §3d |
 | D1 deterministic canary schedule | DONE | §4 |
 | D2 reserved verification capacity | PARTIAL — code+tests DONE, 50-client coverage number missing | §4 |
@@ -652,6 +653,188 @@ claim settled at `1 in / 8 out = 51 micro` (`1*3 + 8*6`); after it settles at
 no ledger leg. Every batch above is its own fresh database, so each pasted
 `ledger_invariants.py` covers only that batch.
 
+## 3i. C-PRIV — the canary bank is private, rotating and burned
+
+Addendum 1, item 2. The bank was committed: 24 prompts in
+`app/ai/canaries.py`. In a public repository that is the ground truth a worker
+needs to answer every probe correctly while cheating on customer traffic.
+
+### What the tree now contains
+
+`app/ai/canaries.py` holds the mechanism only: `CanaryProbeSpec`,
+two clearly synthetic fixtures (`synthetic-blue`, `synthetic-green`) used by
+tests and the stub soak, and `generate_parametric_probes`, a deterministic
+generator for seven kinds (reverse, uppercase, letter count, Nth letter, first
+letter, alphabetical sort, hyphenation) whose expected output is derived
+locally by `derive_expected`. The real bank is a JSON file outside the
+repository, addressed by `TCDN_AI_CANARY_BANK_FILE` (default
+`<repo-parent>/.tcdn-canary/canary_bank.json`). `.gitignore` ignores
+`.tcdn-canary/` and `canary_bank.json`; the loader refuses any path inside the
+repository (`canary_bank_inside_repo`) before reading it.
+
+Loading paths (both report counts only, never a prompt or an accepted hash):
+`python scripts/canary_register.py --load` and
+`POST /api/ai/v1/admin/canaries/load` (admin JWT; the path is server config, a
+request body cannot name a file). `GET /api/ai/v1/admin/canaries?model_id=...`
+returns live/confirmed/retired/uses counts. No non-admin route exposes the
+registry at all.
+
+Rotation is in the registry: `ai_canary_probes.retired` and `use_count`, plus
+`ai_canary_probe_uses(model_id, probe_id, node_id, used_at)`. Loading a bank
+retires probes the file no longer contains and un-retires probes that return;
+selection never picks a retired probe and prefers one not used on that node
+inside `canary_probe_cooldown_seconds` (default 86 400 s). If the bank is too
+small for the window, selection reuses the oldest probe and audits
+`canary.cooldown_relaxed` rather than skipping the probe, because D1's detection
+bound outranks the cooldown.
+
+The soak seeds through the same loader: `pull_soak.py --canary-bank-file` writes
+its two synthetic probes to a private file (0600, outside the tree) and loads
+it, so soak artifacts carry no prompt.
+
+### Exposure: the old bank is burned
+
+History scan over every remote-tracking ref
+(`git for-each-ref refs/remotes`, 51 refs, `git rev-list --remotes` = 823
+commits), searching every commit tree for the bank's probe ids:
+
+```
+--- any path, any remote ref ---
+6b8ad32 2026-11-30 Require three owners for a verdict, add canaries and a strike ladder
+--- commits whose tree contains the bank ---
+COUNT=45
+```
+
+The 45 exposed commits (full hashes):
+
+```
+03a8e63d51494c8cb0984a0c7f60bea1a58c9f6f 0c0104d6c79cd53f4bdf0d0f966ce35b3d8596af
+0c57a33ea9ef02ee5554ce22d417d281bfbde13d 0df39d8ba0e36afb579e0b80dc5176c45d92cf2b
+1fe0189c3c99cfafd15a607660a1f68a1bc467f1 215f09dff2c5cc638745d76bf3b64a3c2e1ad66e
+222a5cc0f89c77c2ea0c0908ae04aa78af647249 3302f278b6125d26586ee1d17b4b2a5c1ff769c7
+39416acad522763fdb298201d4df16491c3e4678 3dab3dd63fce76c719a7ecabea16305adda06ee0
+4ad48e717c5e8ec1d98f568e7d74ba73e239e4e4 5251d2e5291be5520cd7c3043e5f5bf3b681ed48
+53f744d08270cfc943f85c9bec8193a75aeca58a 55c32e9a48755dd9236e7f3f2e018d63fa5843c2
+55cbe71eb5b8968551f872559276422779569f36 5a7f9e09511ea5665b5185a62129e18762868572
+6188e71192da183f33b656b028ab1a8ee2d0bda6 6b8ad32695526e4b2b738ae869f8a7c231a3dc75
+72d646dfc2af85221f70d794ff4f03b23d409e82 7480a08109c50747cdb88b1f12c157c507eca333
+7b07613ca22687a7de7dd5a30d8bc5cda6c27add 84461ec265bda1d77de96826e3106ba277f4bf8a
+87d7605faf880b59d47ee83ce18cd3557683c3c9 882627ea59c530e206605bcbfeb94583422474df
+88cdeb59be8feea7d511ee493d66403d859ca5f8 919d13a18110c4bb9c8b93a4e7ebe25be6a3f2fc
+98c233f9def649d04b6b5e62299d65a6e045335e a12e580d95a9c1b9744018f3a1a39a5e5f0916a8
+a77ac52d673caa16b04ecdcecf48c05c1cf4d621 abbb1351480e786e839b1e47f6b793bad18d6d26
+b3937a8db758ce3aac2c886b1df87df3fb7a4ce9 b4c35f8c30e488ceeaec03bf67e7966b60c3db59
+b7283b6d9cc40964790407778a7a1a11fdf0ca74 c37046c30b55ea2b36a7d2406fa9dfe370cd5b06
+c56af6eb8f9bcdf82f6cdf3f619621f13d919171 c7bec2cee55ee93d6e142b812dfb5ee9e02c1a48
+d86f4523360190138da8277a93e06aa73198144f e74d78b3d7ddcbba078fbd66c1ee777a1a4433b9
+e7b816be4b61bd868bf819a578718556bbeeb71d ef1ff35136ae7cb973e02918883045f40dbe255b
+f0a21a670c57088c972cc9cb3a1a4cd7de99c265 f44ecd4933bd4a4885cc5d1c0e629d52fcfd4133
+f95041318d9ebc4137ea2dedd5122a946630a4da f9bfab0df1b1d364fb474d35bada83506716b76f
+fa614542cfc4149d1d859513387fa00a978c82af
+```
+
+One remote ref's tip still contains the bank (the C10 branch itself, tip
+`84461ec`): `refs/remotes/origin/fix/tcdn-ai-phase-a`. Because the repository
+is public and `6b8ad32` onwards is pushed, **the old bank is burned**: every
+prompt in it must be assumed known to workers, so none of those 24 probes may
+ever be registered again. This change deletes them from the tree; the private
+loader starts from a fresh seed.
+
+### The scanner blocks the private path
+
+`backend/scripts/secret_scan.sh` now refuses any path matching
+`(^|/)\.tcdn-canary/|(^|/)canary_bank.json$` on sight, independent of content.
+Proof against a clone with a commit that adds the file (the pre-push scanner's
+`--revs` mode):
+
+```
+6ce0d80 proof: add a file at the private canary path
+--- pre-push range scan ---
+  [FAIL] Private canary bank path → backend/.tcdn-canary/canary_bank.json (blob 0b5330b6): the bank must live outside the repository
+
+  1 potential secret(s) across 1 scanned blob(s)/file(s).
+     Remove or rotate them before merging — treat any leaked token as compromised.
+exit=1
+```
+
+### Indistinguishability, re-measured on the new bank
+
+A 40-probe bank generated from a fresh 32-byte secret seed (seed and bank
+written 0600 outside the repository; neither is printed here):
+
+```
+X4 canary bank shape (private/parametric, not committed)
+bank size=40 lengths=53-87 format_instruction=33/40 traffic_format_instruction=1/10
+most repeated bank shingles: [('of the word', 8), ('reply with the', 6), ('one letter only', 6)]
+distinct opening words: ['arrange', 'convert', 'count', 'give', 'how', 'identify',
+'insert', 'name', 'put', 'reverse', 'separate', 'sort', 'spell', 'tell', 'type',
+'what', 'which', 'write']
+```
+
+Length spread is 34 characters (was 43 over 24 probes but at 16-59; now a
+tighter 53-87), there are 18 distinct openings (threshold 8), and the most
+repeated shingle covers 8/40 = 20% (threshold 25%; the old committed bank's
+worst was 5/24 = 21%). The format-instruction share is high because these are
+transformation probes by construction; the mitigation is that the *content*
+differs per seed and the bank rotates, so matching the style still does not
+give the expected token transformation. Residual recorded in LIMITATIONS.md.
+
+### Tests and lane
+
+`tests/test_ai_canary_bank_privacy.py` (16 tests): mechanism-only tree, private
+file registration with count-only output, inside-repo refusal, two-distinct-
+source confirmation, malformed-bank refusal, admin route load/status with no
+prompt or hash in any response, a body path ignored, unauthenticated refusal,
+retirement and non-reselection, per-node cooldown, cooldown relaxation audit,
+parametric determinism, and the scanner block. With a registered production
+bank configured, the leak test scans every file under `backend/` and `docs/`
+for every prompt:
+
+```
+17 passed in 6.83s   (16 privacy tests + the re-measured shape test;
+                      the leak test is not skipped when the bank is configured)
+```
+
+Full AI lane on the C-PRIV tree (isolated PG+Redis, `TCDN_TEST_REDIS_CONTAINER`
+set):
+
+```
+3 failed, 1093 passed, 13 skipped, 14 warnings in 708.67s (0:11:48)
+FAILED tests/test_ai_canary_live.py::test_fifty_canaries_over_pull_with_zero_transport_failures
+FAILED tests/test_ai_pull_redis_outage.py::test_redis_restart_past_park_ttl_recovers_every_phase
+FAILED tests/test_ai_schema_contract.py::test_every_table_has_a_primary_key
+```
+
+`test_every_table_has_a_primary_key` was a real defect in this change:
+`ai_canary_probe_uses` was created without a key. It now has
+`id BIGSERIAL PRIMARY KEY`, plus an idempotent `ALTER`/`DO` block so a database
+that already has the table gains the key too.
+
+The other two were not reproducible afterwards: the Docker daemon on this host
+stopped (`systemctl is-active docker` → `inactive`, no sudo, user-level
+`dockerd` refuses without root), so the isolated containers could not be
+started for a rerun. Both are live/timing tests. For the canary burst, the
+mechanism by which this change could plausibly have hurt it — one extra
+synchronous store round trip per canary issue, delaying the re-probe that turns
+a first mismatch into a strike — was removed: the use counter and cooldown row
+now ride inside `save_canary_run`'s single data-modifying CTE. CI on `50efd9c`,
+which runs with real services, is **19 pass, 0 fail, 4 skipping, `tests` pass
+(2m48s), ZAP pass (19m27s)**. The two live tests have no local green run on
+this tree and are listed under §9 rather than claimed as passing.
+
+### Files
+
+`app/ai/canaries.py` (bank removed, generator added),
+`app/ai/canary_bank.py` (new loader/validator/installer),
+`app/ai/store.py` (retired/use_count, `ai_canary_probe_uses`),
+`app/ai/service.py` (retiring/cooldown selection, use counting),
+`app/ai/config.py` (`canary_probe_cooldown_seconds`),
+`app/ai/routes.py` (admin load/status), `scripts/canary_register.py`
+(generate/load private bank), `scripts/pull_soak.py` (private-file seeding),
+`backend/scripts/secret_scan.sh` (path block), `.gitignore`,
+`tests/test_ai_canary_bank_privacy.py` (new), `tests/test_ai_verification_paths.py`
+(measures the private/parametric bank).
+
 ## 4. D — detection
 
 ### D1 — deterministic canary schedule
@@ -788,6 +971,14 @@ isolated Postgres 55432 / Redis 56379, flag on):
 
 ## 9. Not verified, and why
 
+- C-PRIV's two live tests
+  (`test_ai_canary_live.py::test_fifty_canaries_over_pull_with_zero_transport_failures`
+  and `test_ai_pull_redis_outage.py::test_redis_restart_past_park_ttl_recovers_every_phase`)
+  have no local green run on `50efd9c`: the Docker daemon on this host stopped
+  mid-session and cannot be restarted without root, so the isolated PG/Redis
+  lane is unavailable. CI (real services) is green on the commit, but does not
+  run the live-only lanes (they show as skipping). These must be re-run on a
+  host with containers before F1.
 - X2 row 9 (gateway-measurement authority) and the per-route half of X5: not
   started this session (X5's parser artifact is in §3d).
 - X4's pull-handoff *timing* distribution for verification vs customer runs was

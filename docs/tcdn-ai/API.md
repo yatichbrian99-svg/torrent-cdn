@@ -236,6 +236,25 @@ All require the existing admin JWT.
   be — the coordinator never holds its plaintext — and is recorded as
   `not_dispatched_sdk_mode`. Neither the re-execution nor an admin settlement of
   one is billed to the customer.
+- `POST /admin/canaries/load` — loads the private canary bank from the
+  server-configured path (`TCDN_AI_CANARY_BANK_FILE`, default
+  `<repo-parent>/.tcdn-canary/canary_bank.json`), retiring probes the file no
+  longer contains. The request body cannot name a path. Returns counts only:
+  `{"model_id", "loaded", "confirmed", "retired", "total_registered",
+  "source": "private_file"}` — never a prompt or an accepted output hash.
+  A path inside the repository is refused (`422 canary_bank_inside_repo`); a
+  missing file is `422 canary_bank_missing`.
+- `GET /admin/canaries?model_id=…` — `{"model_id", "probes", "live",
+  "confirmed", "retired", "uses"}`. Counts only. The bank itself is never
+  returned by any route; the registry is populated from the private file.
+
+The canary bank is not in the repository. `app/ai/canaries.py` ships the
+mechanism plus synthetic test fixtures; production probes are generated from a
+secret seed (`scripts/canary_register.py --generate`) or written by an
+operator, then loaded as above. Rotation is a registry operation: absent probes
+are retired, and `canary_probe_cooldown_seconds` (default 86 400) keeps one
+node from being asked the same probe twice in a row (relaxed, and audited as
+`canary.cooldown_relaxed`, if the bank is too small).
 
 ## OpenAI-compatible surface (`gateway mode`)
 
