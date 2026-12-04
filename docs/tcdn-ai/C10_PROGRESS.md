@@ -17,6 +17,8 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | STEP 0 (Addendum 1) — rulings persisted | DONE | 3302f27 | C10_SPEC.md "Addendum 1" |
 | R9 (Addendum 1, item 1) — gateway-measurement authority | DONE | 919d13a | report §3h; `tests/test_ai_gateway_measurement_authority.py` (6 tests, 50 runs per case across two replicas); zero-frame claim billed 8 → 0 output; strict output ceiling; deferred settlement + bounded window knob |
 | C-PRIV (Addendum 1, item 2) — canary bank privacy | DONE | 50efd9c | report §3i; `tests/test_ai_canary_bank_privacy.py` (16 tests); bank removed from tree, private loader + admin route, rotation/cooldown, parametric generator, history scan (45 commits / 823, old bank burned), scanner block proof, re-measured shape; CI 19 pass + ZAP pass |
+| X4 — dispatch-delay timing channel | DONE | d963b74 | report §3j; `tests/test_ai_dispatch_delay.py` (2 count invariants + 200-sample KS per class) |
+| Lane finding — suspend threshold unreachable | DONE | d963b74 | report §4; `tests/test_ai_adversary_c8.py::TestTheSuspendThresholdIsReachable` (failed on 2.99998, passes after) |
 | X5 — fuzz report | PARTIAL | no commit (artifact only) | report §3d: 7 parser targets, 6,899,587 cases, 0 findings; per-route HTTP table not produced |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
@@ -49,10 +51,16 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-**X4 dispatch-delay measurement** (the standing rule, still "not measured"):
-measure the distribution of handoff delay for customer vs verification vs
-canary runs, 200 samples each, report the statistical difference, and fix the
-timing channel if the classes are distinguishable. Nothing else in X4 is open.
+**X5 (HTTP-level, mandatory)**: `scripts/http_fuzz.py` over every route from the
+app's OpenAPI/route table, per-route case counts and status histograms, every
+5xx/hang/traceback as a finding, failing test first, rerun to zero 5xx. After
+that F1-F4 (fresh worktree at the final commit; F1 carries D2's saturation
+coverage number and the R9 deferral statistics).
+
+X4's dispatch-delay measurement is now closed (report §3j): the start-ack and
+upload proof cost 2/3/4 store round trips by class, now 2/2/2 through one
+indexed resolver, and 200 samples per class on a real app process give KS
+p-values of 0.06-0.96 for every pair of ack and first-frame latencies.
 
 After that: the complete HTTP-level X5 (`scripts/http_fuzz.py` enumerating every
 route from the app's OpenAPI/route table, per-route case counts and status
@@ -96,6 +104,9 @@ C-PRIV starting points for whoever resumes:
 | R9 (919d13a) | 1077 passed, 12 skipped, 0 failed (656.48 s) |
 | STEP 0 Addendum 1 (3302f27) | docs only |
 | C-PRIV first run (50efd9c tree) | 1093 passed, **3 failed**, 13 skipped (708.67 s) — see below |
+| C-PRIV rerun (879b74b tree) | 1095 passed, **1 failed**, 13 skipped (766.78 s) — the X4 claim-theft test, see below |
+| X4 first attempt (gather) | 1097 passed, **2 failed**, 13 skipped (912.68 s) — claim-theft 5/20 flake + dispatch-delay |
+| X4 final (d963b74) | 1099 passed, **1 failed**, 13 skipped (921.56 s) — `test_a_canary_convicts_a_worker_whose_output_changed` (deferred re-probe, see below) |
 
 ### C-PRIV lane detail
 
@@ -124,6 +135,37 @@ isolated PG/Redis containers could not be started. CI on 50efd9c — which runs
 with real services — is **19 pass, 0 fail, 4 skipping, `tests` pass (2m48s),
 ZAP pass (19m27s)**. The two live tests above therefore have no local green
 run on this tree; that is recorded in the report as a limitation, not a pass.
+
+### C-PRIV leftovers (this session, containers restored)
+
+Docker was restarted (`systemctl unmask docker.socket docker.service` then
+`systemctl start docker`), `c10-pg`/`c10-redis` brought up (`accepting
+connections`, `PONG`).
+
+* Full AI lane on the C-PRIV tree: **1095 passed, 1 failed, 13 skipped
+  (766.78 s)**. Both previously-unverified live tests **passed** in that run:
+  `test_fifty_canaries_over_pull_with_zero_transport_failures` and
+  `test_redis_restart_past_park_ttl_recovers_every_phase`.
+* Privacy suite with the private bank configured
+  (`TCDN_AI_CANARY_BANK_FILE=/home/yatich/.tcdn-canary/canary_bank.json`):
+  **16 passed in 8.15s**. Bank path is outside the repo (`readlink -f` says
+  `OUTSIDE`), mode `0600`, owner `yatich`; contents never read or printed.
+* The one failure was `test_another_node_cannot_take_the_handoff`, caused by the
+  first version of the X4 fix (three concurrent lookups per claim); root-caused
+  from `ai_audit_log` (`pull.early_fail`, reason `pull_no_frames`, 0.29-0.89 s
+  after handoff, against that test's 0.2 s gateway idle window), 5/20 isolated
+  failures, 0/8 at `879b74b`, 20/20 after the single-query resolver.
+* 20 isolated runs each, on the final code:
+  `test_redis_restart_past_park_ttl_recovers_every_phase` **19 passed, 1 failed**
+  (503 `worker_stream_incomplete` after the container restart);
+  `test_fifty_canaries_over_pull_with_zero_transport_failures` **11 passed,
+  9 failed**. The 9 are one finding, not nine: a canary is only *confirmed*
+  after a re-probe with a different probe, and a re-probe is deferred to the
+  periodic loop when the worker is between parks (`canary.deferred`,
+  reason `not_parked` — 38 of them in one 50-canary burst), so the node reaches
+  1-2 confirmed failures instead of the 3 the test asserts. Open work for F1:
+  either the tests wait for the deferral (bounded) or the confirmation path
+  re-probes on the next park rather than on the next interval.
 
 ## CI on c7bec2c (X3 pushed)
 

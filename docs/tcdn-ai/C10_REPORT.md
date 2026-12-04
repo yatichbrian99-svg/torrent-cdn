@@ -835,7 +835,177 @@ this tree and are listed under §9 rather than claimed as passing.
 `tests/test_ai_canary_bank_privacy.py` (new), `tests/test_ai_verification_paths.py`
 (measures the private/parametric bank).
 
+## 3j. X4 — the dispatch-delay timing channel
+
+The last open X4 line was "not measured": measure the handoff delay for
+customer, verification and canary runs, 200 samples each, and close the channel
+if the classes can be told apart.
+
+### What a worker could time
+
+A pull run reaches a worker over three requests: the park, the start-ack
+(`POST /jobs/{id}/pull-start`) and the frame upload (`POST /jobs/{id}/pull-frames`).
+The start-ack and the upload proof both had to find out *what kind of run* this
+id was, and did it one lookup at a time:
+
+```python
+job = await self.store.get_job(job_id)                    # a customer job?
+if job is None and not await self._is_verification_claim(job_id, node):
+    ...                                                   # a verification?
+    record = await self.store.get_verification_by_shadow(job_id)
+    if record is None:
+        canary = await self.store.get_canary_run(job_id)  # a canary?
+```
+
+A customer job therefore answered in one lookup, a verification in two and a
+canary in three. Counted on the real store with a counting wrapper, before any
+fix (`tests/test_ai_dispatch_delay.py`):
+
+```
+start-ack store round trips by class: {'customer': 2, 'verification': 3, 'canary': 4}
+frame-proof store round trips by class: {'customer': 2, 'verification': 3, 'canary': 4}
+```
+
+(`get_node` is the other call in each count: the same in all three classes.)
+The difference is visible on the wire. In-process, 20 handoffs per class, the
+ack cost was ordered exactly as the lookup count:
+
+```
+customer        ack_ms           20    4.52     6.99     7.73
+verification    ack_ms           20    5.35     6.87     7.57
+canary          ack_ms           20    7.29     10.03    10.35
+```
+
+with two-sample Kolmogorov-Smirnov p-values of **0.0002 to 0.0026** for every
+pair except customer-vs-verification (p=0.0591 at 20 samples; 0.0026 at the
+first-frame call). A worker that timestamps its own ack requests and averages
+them recovers this exactly: a canary was 60 % slower to acknowledge than a
+customer job.
+
+### Fix: one indexed lookup for every class
+
+`Store.resolve_claim_target` (new, both stores) answers "which record is this,
+and who was it handed to" in **one** round trip, with a single `UNION ALL` over
+three indexed columns (`ai_jobs.job_id` PK, `ai_verifications.verification_job_id`
+UNIQUE / `tertiary_job_id` / `extra_runs`, `ai_canary_runs.job_id` PK). The
+start-ack and the upload proof call it once and make their decision on the
+returned `ClaimTarget`, so the path is the same for all three classes.
+
+```
+start-ack store round trips by class: {'customer': 2, 'verification': 2, 'canary': 2}
+frame-proof store round trips by class: {'customer': 2, 'verification': 2, 'canary': 2}
+```
+
+A canary costs two round trips *fewer* than before, and no class can be
+separated by counting or timing. `authorize_pull_upload` no longer re-reads the
+job row for its return value (nothing reads it; the route only authorizes), for
+the same reason.
+
+### The regression the fix's first version caused
+
+The first version fetched all three records concurrently
+(`asyncio.gather`). Counts became equal, but every claim now cost two extra
+round trips, and `tests/test_ai_verification_paths.py::test_another_node_cannot_take_the_handoff`
+started failing **5 of 20** isolated runs (`1 failed in 15.04s`, etc.). The
+`ai_audit_log` for the failing job ids named the cause, not a guess:
+
+```
+{'status': 'failed', 'dispute_reason': None, 'dispatched_at': ...}
+claim_alive 0  elapsed_since_handoff 0.512
+audit [ ... {'event': 'pull.early_fail', 'actor': 'coordinator',
+            'detail': '{"reason": "pull_no_frames", "node_id": ...}'} ]
+```
+
+That test runs the gateway with `pull_gateway_idle_timeout_seconds=0.2`, so a
+job whose worker has not started within 200 ms is failed by the gateway. The
+extra lookups pushed the test's ack past that window. At the pre-change commit
+`879b74b` the same test passed **8/8**; with the single-query resolver it passes
+**20/20**:
+
+```
+after run 1: 1 passed in 31.50s   ...   after run 20: 1 passed in 28.08s
+```
+
+### The measurement, at the final code
+
+200 handoffs per class, class order shuffled per cycle, ack and upload served
+by a real `uvicorn` process (a worker and the coordinator are different
+processes in production; sharing one event loop charged a canary the CPU of its
+own dispatch bookkeeping, 0.4-0.5 ms, which no worker can see). Handoff =
+park wake (the worker's `BLMOVE` returning) to the ack being answered.
+
+```
+class           metric            n     p50      p95      max
+customer        handoff_ms       200   27.35    37.37    102.19
+customer        ack_ms           200   26.93    36.85    101.79
+customer        first_frame_ms   200   25.77    34.22    91.87
+verification    handoff_ms       200   27.49    34.96    67.16
+verification    ack_ms           200   27.12    34.42    66.53
+verification    first_frame_ms   200   25.88    37.57    138.01
+canary          handoff_ms       200   27.89    44.17    97.51
+canary          ack_ms           200   27.27    43.81    96.65
+canary          first_frame_ms   200   25.51    33.37    49.26
+
+pair                     metric            D       p
+customer vs verification handoff_ms       0.0500  0.9596
+customer vs verification ack_ms           0.0500  0.9596
+customer vs verification first_frame_ms   0.0650  0.7787
+customer vs canary       handoff_ms       0.1100  0.1668
+customer vs canary       ack_ms           0.1050  0.2078
+customer vs canary       first_frame_ms   0.0600  0.8537
+verification vs canary   handoff_ms       0.1300  0.0623
+verification vs canary   ack_ms           0.1200  0.1040
+verification vs canary   first_frame_ms   0.0600  0.8537
+```
+
+Every pair is above the 0.01 threshold on every metric. The deterministic
+lookup-count test is the sharp one: at 27 ms of real HTTP the distribution test
+would not resolve a 1 ms shift, while the counter resolves a single extra query.
+
+### Files
+
+`app/ai/store.py` (`ClaimTarget`, `resolve_claim_target` on both stores),
+`app/ai/service.py` (`_claim_is_live`, start-ack and upload proof use the
+resolver), `tests/test_ai_dispatch_delay.py` (new: two count invariants and the
+200-sample distribution).
+
 ## 4. D — detection
+
+### Finding (found by the lane): three confirmed failures never suspended
+
+The X4 lane failed `test_ai_canary_live.py` on a node that had three
+`canary.confirmed_failure` and three `node.verification_failed` rows for it and
+still `suspended = False` (audit: the last `canary.dispatched` is followed by
+nothing; the node's row in `ai_nodes` was never updated).
+
+The suspension gate summed **decayed** strike weights and compared them to
+exactly the threshold:
+
+```python
+weight = 0.5 ** ((now - penalty.created_at) / decay)
+for row in history: weight += 0.5 ** ((now - row.created_at) / decay)
+if weight >= settings.verification_strike_suspend_threshold:   # 3.0
+```
+
+With the default `verification_strike_decay_seconds = 86400`, one second of age
+costs a strike `1 - 0.5**(1/86400) ~= 1.2e-5`. Three confirmed failures one
+second apart therefore weigh `2.99998`: below 3.0. The threshold was reachable
+only when every strike landed in the same wall-clock second, which is why the
+test passed in one run and failed in the next: three penalties one second apart
+were enough to leave a cheating node serving traffic.
+
+Failing test first (`tests/test_ai_adversary_c8.py::TestTheSuspendThresholdIsReachable`):
+
+```
+decayed weights: [1.0, 1.9999919774953683, 2.999975932550466]
+E   AssertionError: three confirmed failures (weights [1.0, 1.99999, 2.99998]) did not suspend
+```
+
+The gate is now the **count** of confirmed failures inside the clean-history
+window (7 days), which is what the threshold is named after; the decayed weight
+is still computed and audited (`strike_weight`) as the measure of staleness, it
+just no longer decides. After the fix the same test passes and the audit records
+`node.verification_suspended` with `strike_count: 3`.
 
 ### D1 — deterministic canary schedule
 
@@ -971,23 +1141,25 @@ isolated Postgres 55432 / Redis 56379, flag on):
 
 ## 9. Not verified, and why
 
-- C-PRIV's two live tests
-  (`test_ai_canary_live.py::test_fifty_canaries_over_pull_with_zero_transport_failures`
-  and `test_ai_pull_redis_outage.py::test_redis_restart_past_park_ttl_recovers_every_phase`)
-  have no local green run on `50efd9c`: the Docker daemon on this host stopped
-  mid-session and cannot be restarted without root, so the isolated PG/Redis
-  lane is unavailable. CI (real services) is green on the commit, but does not
-  run the live-only lanes (they show as skipping). These must be re-run on a
-  host with containers before F1.
+- ~~C-PRIV's two live tests have no local green run~~ — containers were
+  restored and both pass in the full lane (1095 passed, 766.78 s). Twenty
+  isolated runs each on the final code: the Redis-restart test **19/20** (one
+  503 `worker_stream_incomplete` after the restart), the 50-canary burst
+  **11/20**. The nine failures are one open finding: a canary is confirmed only
+  by a re-probe, and a re-probe is deferred when the worker is between parks
+  (`canary.deferred`, `not_parked`), so the node reaches 1-2 confirmed failures
+  where the test expects 3. The one lane failure at `d963b74`
+  (`test_a_canary_convicts_a_worker_whose_output_changed`) is the same: the run
+  stayed `failed`, never `confirmed`, and the test then raised
+  `UnboundLocalError` on its own `run` variable instead of reporting that. Both
+  belong to F1's detection work; neither is counted as a pass here.
 - X2 row 9 (gateway-measurement authority) and the per-route half of X5: not
   started this session (X5's parser artifact is in §3d).
-- X4's pull-handoff *timing* distribution for verification vs customer runs was
-  not measured end to end: the gateway dispatches the sample from a background
-  task whose start is not observable from the worker's side in the two-process
-  harness, and the wire fields that were measurable (ticket lifetime, field
-  set, id shape, envelope key set) are covered. What remains is a timing
-  channel through dispatch delay, which is recorded as not measured rather
-  than claimed clean.
+- ~~X4's pull-handoff timing distribution was not measured~~ — measured and
+  closed in §3j: the start-ack and upload proof did 2/3/4 store round trips by
+  class, now 2/2/2 through one indexed resolver; 200 handoffs per class on a
+  real app process give KS p-values of 0.06 to 0.96 for every pair (all above
+  the 0.01 threshold).
 - X2's two-uvicorn harness raises the host's per-IP burst cap
   (`RATE_LIMIT_GLOBAL=1000000`) because one loopback client makes thousands of
   calls; the AI surface's own limiter is left at the lane's value.
