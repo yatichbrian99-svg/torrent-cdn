@@ -14,6 +14,7 @@ Properties enforced on every verification (all fail closed):
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 from typing import Any, Protocol
 
@@ -27,6 +28,8 @@ from .models import Confidentiality, PlacementTicket
 from .redis_cache import RedisReplayCache
 
 TICKET_DOMAIN = "tcdn-ai/ticket/v1"
+
+logger = logging.getLogger(__name__)
 
 
 class ReplayCache(Protocol):
@@ -120,6 +123,14 @@ class TicketService:
                     on_failure=on_failure,
                 )
             except Exception:
+                # Falling back here means replay protection is per process: two
+                # coordinators can each accept the same ticket. That is why it
+                # is logged at ERROR and reported in the coordinator's store
+                # posture rather than swallowed (audit V-12).
+                logger.exception(
+                    "tcdn-ai ticket replay cache could not use Redis; "
+                    "falling back to the per-process cache"
+                )
                 replay = MemoryReplayCache(clock=clock)
 
         # Redis-backed: verification claims the jti atomically in Redis so two
@@ -145,8 +156,16 @@ class TicketService:
         max_tokens: int,
         max_price_micro: int,
         now: int | None = None,
+        ttl_seconds: int | None = None,
     ) -> tuple[dict[str, Any], PlacementTicket]:
+        """Sign one placement ticket.
+
+        ``ttl_seconds`` overrides the service default for a caller whose run is
+        handed over later than a customer job's (a verification sample waits for
+        the primary completion, C9/L1). Omitted, it is the service TTL.
+        """
         issued_at = int(now if now is not None else self._clock())
+        lifetime = self.ttl_seconds if ttl_seconds is None else int(ttl_seconds)
         payload = PlacementTicket(
             job_id=job_id,
             account_id=account_id,
@@ -161,7 +180,7 @@ class TicketService:
             else "standard",
             jti=crypto.new_session_nonce(),
             issued_at=issued_at,
-            expires_at=issued_at + self.ttl_seconds,
+            expires_at=issued_at + lifetime,
         ).model_dump(mode="json")
         document = self.keyring.sign(TICKET_DOMAIN, payload)
         return document, PlacementTicket(**payload)

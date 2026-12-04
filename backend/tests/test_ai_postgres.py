@@ -23,7 +23,7 @@ import pytest_asyncio
 
 from app.ai.errors import InsufficientCredits
 from app.ai.ledger import account_credits
-from app.ai.store import AI_TABLES_DDL, PostgresStore
+from app.ai.store import AI_TABLES_DDL, NodeRecord, PostgresStore
 
 DSN = os.environ.get("TEST_POSTGRES_URL")
 pytestmark = pytest.mark.skipif(
@@ -50,6 +50,41 @@ async def store():
     settings = type("S", (), {"environment": "development"})()
     yield PostgresStore(pool, settings)
     await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_node_transport_round_trips_and_defaults_to_push(store):
+    """C2/P1: the column survives a real write/read and a re-registration."""
+    node_id = "node_transport_" + uuid.uuid4().hex[:12]
+    await store.register_node(
+        NodeRecord(
+            node_id=node_id,
+            owner_id=None,
+            identity_public_key="pub",
+            identity_key_id="key",
+            session_public_key="session",
+            transport="pull",
+        )
+    )
+    try:
+        node = await store.get_node(node_id)
+        assert node is not None and node.transport == "pull"
+
+        # A re-registration updates the same row, including transport.
+        await store.register_node(
+            NodeRecord(
+                node_id=node_id,
+                owner_id=None,
+                identity_public_key="pub",
+                identity_key_id="key",
+                session_public_key="session",
+            )
+        )
+        node = await store.get_node(node_id)
+        assert node is not None and node.transport == "push"
+    finally:
+        async with store.pool.acquire() as conn:
+            await conn.execute("DELETE FROM ai_nodes WHERE node_id = $1", node_id)
 
 
 async def _cleanup(store: PostgresStore, account_id: str, source: str) -> None:
@@ -590,4 +625,146 @@ async def test_settled_job_timestamps_are_epoch_seconds(store):
     finally:
         async with store.pool.acquire() as conn:
             await conn.execute("DELETE FROM ai_jobs WHERE job_id = $1", job_id)
+            await conn.execute("DELETE FROM users WHERE id = $1", uuid.UUID(account))
+
+
+@pytest.mark.asyncio
+async def test_shadow_tokenizer_rows_round_trip_and_aggregate(store):
+    """T5 on the real store: the columns accept the measurement and report it.
+
+    The in-memory store proves the wiring; this proves the SQL. It also pins
+    that ``record_shadow_*`` touches nothing else on the job row.
+    """
+    from app.ai.ledger import Split
+    from app.ai.store import JobRecord
+
+    account = str(uuid.uuid4())
+    job_id = uuid.uuid4().hex
+    async with store.pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users (id, email, password_hash) VALUES ($1,$2,'x')",
+            uuid.UUID(account),
+            f"{account}@shadow.test",
+        )
+        await conn.execute(
+            "INSERT INTO ai_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING",
+            uuid.UUID(account),
+        )
+    job = JobRecord(
+        job_id=job_id,
+        account_id=account,
+        node_id="node_shadow",
+        model="shadow-test-model",
+        manifest_hash="a" * 64,
+        status="placed",
+        tier="standard",
+        confidentiality="none",
+        max_tokens=16,
+        max_price_micro=1,
+        prompt_tokens_estimate=5,
+        hold_micro=1,
+        ticket_hash="b" * 64,
+        price_effective_from=0,
+        split=Split(),
+    )
+    try:
+        await store.create_job(job)
+        await store.record_shadow_prompt(
+            job_id,
+            tokenizer_id="synthetic-wordlevel",
+            profile_hash="p" * 64,
+            prompt_tokens=7,
+            delta_prompt=2,
+        )
+        await store.record_shadow_output(job_id, output_tokens=9, delta_output=-1)
+
+        async with store.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM ai_jobs WHERE job_id = $1", job_id)
+        assert (row["tokenizer_id"], row["profile_hash"]) == (
+            "synthetic-wordlevel",
+            "p" * 64,
+        )
+        assert (
+            row["shadow_prompt_tokens"],
+            row["shadow_output_tokens"],
+            row["shadow_delta_prompt"],
+            row["shadow_delta_output"],
+        ) == (7, 9, 2, -1)
+        # Billing columns untouched.
+        assert (row["prompt_tokens_estimate"], row["hold_micro"], row["status"]) == (
+            5,
+            1,
+            "placed",
+        )
+
+        report = await store.shadow_tokenizer_report()
+        assert {
+            "tokenizer_id": "synthetic-wordlevel",
+            "profile_hash": "p" * 64,
+            "jobs": 1,
+            "prompt_exact": 0,
+            "output_exact": 0,
+        } in report["by_profile"]
+        assert report["output"]["distribution"].get("-1", 0) >= 1
+    finally:
+        async with store.pool.acquire() as conn:
+            await conn.execute("DELETE FROM ai_jobs WHERE job_id = $1", job_id)
+            await conn.execute(
+                "DELETE FROM ai_accounts WHERE account_id = $1", uuid.UUID(account)
+            )
+            await conn.execute("DELETE FROM users WHERE id = $1", uuid.UUID(account))
+
+
+@pytest.mark.asyncio
+async def test_mark_dispatched_is_single_use_on_postgres(store):
+    """K2 on the real store: one atomic statement, one winner, one timestamp."""
+    import time
+
+    from app.ai.ledger import Split
+    from app.ai.store import JobRecord
+
+    account = str(uuid.uuid4())
+    job_id = uuid.uuid4().hex
+    async with store.pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users (id, email, password_hash) VALUES ($1,$2,'x')",
+            uuid.UUID(account),
+            f"{account}@dispatch.test",
+        )
+        await conn.execute(
+            "INSERT INTO ai_accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING",
+            uuid.UUID(account),
+        )
+    job = JobRecord(
+        job_id=job_id,
+        account_id=account,
+        node_id="node_dispatch",
+        model="dispatch-test-model",
+        manifest_hash="a" * 64,
+        status="placed",
+        tier="standard",
+        confidentiality="none",
+        max_tokens=16,
+        max_price_micro=1,
+        prompt_tokens_estimate=5,
+        hold_micro=1,
+        ticket_hash="b" * 64,
+        price_effective_from=0,
+        split=Split(),
+    )
+    try:
+        await store.create_job(job)
+        stamp = int(time.time())
+        assert await store.mark_dispatched(job_id, stamp) is True
+        # A second dispatch is refused, and the first timestamp is untouched.
+        assert await store.mark_dispatched(job_id, stamp + 60) is False
+        row = await store.get_job(job_id)
+        assert row.dispatched_at == stamp
+        assert row.status == "placed"
+    finally:
+        async with store.pool.acquire() as conn:
+            await conn.execute("DELETE FROM ai_jobs WHERE job_id = $1", job_id)
+            await conn.execute(
+                "DELETE FROM ai_accounts WHERE account_id = $1", uuid.UUID(account)
+            )
             await conn.execute("DELETE FROM users WHERE id = $1", uuid.UUID(account))

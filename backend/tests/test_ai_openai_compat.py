@@ -276,6 +276,28 @@ class TestOfficialClient:
                 )
 
     @pytest.mark.asyncio
+    async def test_a_model_name_outside_the_allowlist_is_a_400_not_a_500(
+        self, ai_env, ai_worker_factory
+    ):
+        """C7/Part 3: a malformed model name must not reach pydantic unhandled.
+
+        ``PlacementRequest`` validates the name with ``MODEL_NAME_RE`` and raises
+        ``pydantic.ValidationError``, which is not an ``AIError``; building the
+        placement inside the gateway therefore answered 500 for a name no client
+        should be able to send.
+        """
+        agent = await ai_worker_factory()
+        async with gateway_api(ai_env, agent), openai_client(ai_env) as client:
+            with pytest.raises(BadRequestError) as caught:
+                await client.chat.completions.create(
+                    model="model}{FLUSHALL};DROP TABLE ai_jobs;--",
+                    messages=[{"role": "user", "content": "hi"}],
+                )
+        body = caught.value.body
+        assert body["code"] == "invalid_model"
+        assert body["param"] == "model"
+
+    @pytest.mark.asyncio
     async def test_tools_are_rejected_not_silently_ignored(
         self, ai_env, ai_worker_factory
     ):

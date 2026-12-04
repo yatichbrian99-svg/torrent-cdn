@@ -18,6 +18,7 @@ used to vouch for a key it does not hold.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -38,6 +39,8 @@ from .redis_cache import RedisNonceStore
 __all__ = [
     "NonceStore"
 ]  # backwards-compat re-export for tests that import NonceStore from attestation
+
+logger = logging.getLogger(__name__)
 
 VERDICT_DOMAIN = "tcdn-ai/attestation-verdict/v1"
 
@@ -172,17 +175,23 @@ class AttestationService:
         self,
         on_failure: Callable[[dict[str, Any]], None] | None = None,
         redis_client: Any = None,
-    ) -> None:
+    ) -> bool:
         """Swap the nonce store for a Redis-backed one when Redis is available.
 
-        ``redis_client`` may be ``None`` or an object lacking the expected
-        methods; in either case this is a no-op and the in-process nonce store
-        stays in use. ``on_failure`` is the alert seam: the Redis store reports
-        every failed consume/issue through it (the coordinator turns those into
-        an ``ai.redis_unavailable`` audit row).
+        Returns whether the shared store is now in use. A ``None`` client is the
+        caller's decision (no Redis configured) and returns ``False`` without
+        logging; a client that *cannot* be wrapped is a failure and is logged at
+        ERROR, because the consequence — nonces that only this process knows
+        about — is invisible until a second instance rejects a valid nonce. The
+        coordinator records both outcomes in its store posture; the admin route
+        ``GET /api/ai/v1/admin/stores`` publishes them (audit V-12, ruling C4).
+
+        ``on_failure`` is the runtime alert seam: the Redis store reports every
+        failed consume/issue through it (the coordinator turns those into an
+        ``ai.redis_unavailable`` audit row).
         """
         if redis_client is None:
-            return
+            return False
         try:
             self.nonces = RedisNonceStore(
                 redis_client,
@@ -195,7 +204,12 @@ class AttestationService:
                 redis_client, ttl_seconds=self.settings.attestation_nonce_ttl_seconds
             )
         except Exception:
-            pass  # redis_client absent/broken → keep the in-process NonceStore
+            logger.exception(
+                "tcdn-ai attestation nonce store could not use Redis; "
+                "falling back to the per-process store"
+            )
+            return False
+        return True
 
     def issue_nonce(self, node_id: str) -> str:
         return self.nonces.issue(node_id)

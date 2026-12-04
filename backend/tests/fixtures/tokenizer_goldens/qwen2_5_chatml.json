@@ -1,0 +1,178 @@
+{
+  "chat_template_id": "qwen2.5-chatml",
+  "chat_template_sha256": "55b2f4a26ac9ee719330a61a0c39d9e538b0e9322212f048326318cff4f8674a",
+  "reference": "jinja2 3.1.6 + tokenizers 0.23.3, Qwen2.5 tokenizer.json sha256 c0382117ea329cdf (throwaway venv; not committed)",
+  "cases": [
+    {
+      "name": "no_system_message",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello"
+        }
+      ],
+      "rendered": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": 30,
+      "expect_error": null
+    },
+    {
+      "name": "system_message",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are terse."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        }
+      ],
+      "rendered": "<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": 18,
+      "expect_error": null
+    },
+    {
+      "name": "multi_turn",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful assistant."
+        },
+        {
+          "role": "user",
+          "content": "What is a magnet link?"
+        },
+        {
+          "role": "assistant",
+          "content": "A magnet link is a URI."
+        },
+        {
+          "role": "user",
+          "content": "Thanks! Show one."
+        }
+      ],
+      "rendered": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is a magnet link?<|im_end|>\n<|im_start|>assistant\nA magnet link is a URI.<|im_end|>\n<|im_start|>user\nThanks! Show one.<|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": 47,
+      "expect_error": null
+    },
+    {
+      "name": "empty_content",
+      "messages": [
+        {
+          "role": "user",
+          "content": ""
+        }
+      ],
+      "rendered": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": 29,
+      "expect_error": null
+    },
+    {
+      "name": "unicode",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Répondez en français ✅"
+        },
+        {
+          "role": "user",
+          "content": "日本語のテキスト 🙂🚀"
+        }
+      ],
+      "rendered": "<|im_start|>system\nRépondez en français ✅<|im_end|>\n<|im_start|>user\n日本語のテキスト 🙂🚀<|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": 28,
+      "expect_error": null
+    },
+    {
+      "name": "whitespace_heavy",
+      "messages": [
+        {
+          "role": "user",
+          "content": "line one\n\n\tline two   \n  "
+        }
+      ],
+      "rendered": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nline one\n\n\tline two   \n  <|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": 36,
+      "expect_error": null
+    },
+    {
+      "name": "code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "def f(x):\n    return x + 1\n"
+        }
+      ],
+      "rendered": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\ndef f(x):\n    return x + 1\n<|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": 40,
+      "expect_error": null
+    },
+    {
+      "name": "user_only_multi",
+      "messages": [
+        {
+          "role": "user",
+          "content": "one"
+        },
+        {
+          "role": "user",
+          "content": "two"
+        }
+      ],
+      "rendered": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\none<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": 36,
+      "expect_error": null
+    },
+    {
+      "name": "assistant_first",
+      "messages": [
+        {
+          "role": "assistant",
+          "content": "premature"
+        }
+      ],
+      "reference_rendered_if_rendered": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>assistant\npremature<|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": null,
+      "expect_error": "invalid_role_order"
+    },
+    {
+      "name": "late_system",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        },
+        {
+          "role": "system",
+          "content": "late"
+        }
+      ],
+      "reference_rendered_if_rendered": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>system\nlate<|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": null,
+      "expect_error": "invalid_role_order"
+    },
+    {
+      "name": "tool_role",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        },
+        {
+          "role": "tool",
+          "content": "{}"
+        }
+      ],
+      "reference_rendered_if_rendered": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>user\n<tool_response>\n{}\n</tool_response><|im_end|>\n<|im_start|>assistant\n",
+      "reference_count": null,
+      "expect_error": "unsupported_message_part"
+    },
+    {
+      "name": "empty_messages",
+      "messages": [],
+      "reference_rendered_if_rendered": null,
+      "reference_count": null,
+      "expect_error": "invalid_role_order"
+    }
+  ]
+}

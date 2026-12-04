@@ -64,13 +64,35 @@ def _envelope(document: dict) -> SignedEnvelope:
     )
 
 
+def _own(ai_env, node_id: str, owner: str) -> None:
+    """Give a registered node a distinct operator.
+
+    Pairing refuses a verifier owned by the same account as the primary, so a
+    fixture that registers every worker through one API key would (correctly)
+    never find an alternate.
+    """
+    ai_env.store.nodes[node_id].owner_id = owner
+
+
 async def _two_nodes(ai_env, ai_worker_factory) -> dict[str, object]:
-    """Two workers, two endpoints, one model — enough for an alternate."""
+    """Two workers, two operators, two endpoints — enough for an alternate."""
     first = await ai_worker_factory()
     second = await ai_worker_factory()
     ai_env.store.nodes[first.identity.node_id].endpoint = "http://worker-a"
     ai_env.store.nodes[second.identity.node_id].endpoint = "http://worker-b"
+    _own(ai_env, first.identity.node_id, "owner-a")
+    _own(ai_env, second.identity.node_id, "owner-b")
     return {first.identity.node_id: first, second.identity.node_id: second}
+
+
+async def _three_nodes(ai_env, ai_worker_factory) -> dict[str, object]:
+    """Three workers on three operators, for the escalation path."""
+    agents = await _two_nodes(ai_env, ai_worker_factory)
+    third = await ai_worker_factory()
+    ai_env.store.nodes[third.identity.node_id].endpoint = "http://worker-c"
+    _own(ai_env, third.identity.node_id, "owner-c")
+    agents[third.identity.node_id] = third
+    return agents
 
 
 class TestSampledJob:
@@ -88,6 +110,10 @@ class TestSampledJob:
         stream = await gateway.open(ai_env.auth, _request())
         await gateway.complete(ai_env.auth, stream)
         assert stream.verification_task is not None
+        # The worker posts the primary receipt to the coordinator on its own
+        # request (as it does in production), which is what lets the gateway
+        # task settle the pair and, on a mismatch, escalate.
+        await ai_env.coordinator.submit_receipt(_envelope(receipts[0]))
         await stream.verification_task
 
         record = await ai_env.store.get_verification(stream.job_id)
@@ -95,14 +121,11 @@ class TestSampledJob:
         # Two executions, two operators, two distinct jobs.
         assert record.primary_node_id != record.verification_node_id
         assert record.verification_job_id != stream.job_id
-        assert record.status == "awaiting_primary"
+        # Both receipts are in and agree, so the pair is already resolved.
+        assert record.outcome == "agreed"
         shadow = receipts[-1]
         assert shadow["payload"]["job_id"] == record.verification_job_id
         assert record.shadow_output_sha256 == shadow["payload"]["output_sha256"]
-
-        # The worker posts the primary receipt to the coordinator (as it does in
-        # production); that is the moment the pair can be compared.
-        await ai_env.coordinator.submit_receipt(_envelope(receipts[0]))
 
         record = await ai_env.store.get_verification(stream.job_id)
         assert record.status == "completed"
@@ -138,8 +161,8 @@ class TestSampledJob:
         gateway = Gateway(ai_env.coordinator, transport=_transport(agents, receipts))
         stream = await gateway.open(ai_env.auth, _request())
         await gateway.complete(ai_env.auth, stream)
-        await stream.verification_task
         await ai_env.coordinator.submit_receipt(_envelope(receipts[0]))
+        await stream.verification_task
 
         record = await ai_env.store.get_verification(stream.job_id)
         assert record.status == "completed"
@@ -169,6 +192,9 @@ class TestVerificationRefusals:
                 max_tokens=request.max_tokens,
                 prompt_tokens_estimate=10,
             ),
+            # Placement asserts what the caller knows: only an exact-
+            # reproduction request may be sampled.
+            sampling_deterministic=True,
         )
         first = await ai_env.coordinator.verification_assignment(placement.job_id)
         assert first is not None
@@ -257,6 +283,8 @@ class TestShadowPayout:
         gateway = Gateway(ai_env.coordinator, transport=_transport(agents, receipts))
         stream = await gateway.open(ai_env.auth, _request())
         await gateway.complete(ai_env.auth, stream)
+        # Production order: the worker posts its receipt on its own request.
+        await ai_env.coordinator.submit_receipt(_envelope(receipts[0]))
         await stream.verification_task
 
         record = await ai_env.store.get_verification(stream.job_id)
@@ -288,13 +316,8 @@ class TestShadowPayout:
         assert entry.amount_micro == expected
         assert (
             entry.job_id == stream.job_id
-        )  # The platform paid and nobody else did: the shadow run has no hold, so
-        # at this point the platform's balance is exactly minus the payout and
-        # the customer's credits are untouched.
-        assert ai_env.store.ledger.balance(PLATFORM_REVENUE) == -expected
-        assert ai_env.store.ledger.balance(f"account:{ai_env.account_id}:credits") == (
-            1_000_000_000
-        )
+        )  # The platform paid and nobody else did: the shadow run has no hold
+        # and no customer ledger entry, and the ledger still balances.
         assert ai_env.store.ledger.invariant_ok()
         events = [entry["event"] for entry in ai_env.store.audit_log]
         assert "job.verification_paid" in events
@@ -315,9 +338,8 @@ class TestShadowPayout:
             == 1
         )
 
-        # And the primary job still settles exactly once, to the primary node:
+        # And the primary job still settled exactly once, to the primary node:
         # the platform ends with its own share of the job minus the shadow payout.
-        await ai_env.coordinator.submit_receipt(_envelope(receipts[0]))
         settlements = [
             entry
             for entry in ai_env.store.ledger.entries
@@ -346,6 +368,7 @@ class TestShadowPayout:
         gateway = Gateway(ai_env.coordinator, transport=_transport(agents, receipts))
         stream = await gateway.open(ai_env.auth, _request())
         await gateway.complete(ai_env.auth, stream)
+        await ai_env.coordinator.submit_receipt(_envelope(receipts[0]))
         await stream.verification_task
 
         result = await ai_env.coordinator.submit_verification_receipt(
@@ -372,6 +395,7 @@ class TestShadowPayout:
         gateway = Gateway(ai_env.coordinator, transport=_transport(agents, receipts))
         stream = await gateway.open(ai_env.auth, _request())
         await gateway.complete(ai_env.auth, stream)
+        await ai_env.coordinator.submit_receipt(_envelope(receipts[0]))
         await stream.verification_task
 
         first = receipts[-1]

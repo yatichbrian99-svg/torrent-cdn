@@ -74,11 +74,14 @@ MUTATIONS = [
         "find": "Depends(require_admin_jwt)",
         "replace": 'Depends(lambda: "mutant")',
         "test": "tests/test_ai_api.py::TestAccountIsolation::test_api_key_cannot_reach_admin",
-        # Every admin route in app/ai/routes.py: the refunds queue and decision,
-        # API-key creation, the kill switch, and the verification queue and
-        # decision. The count is pinned so a new admin endpoint that forgets the
-        # dependency shows up as a harness error instead of an untested route.
-        "occurrences": 5,
+        # Every admin route in app/ai/routes.py. The count is pinned so a new
+        # admin endpoint that forgets the dependency shows up as a harness
+        # error instead of an untested route. It moved from 5 to 10 when the
+        # operator surface grew (workers, status, kill switch, refunds, API-key
+        # creation, verification queue/decision, and their read routes); the
+        # mutation still proves the guard is what refuses a client token. Ten to
+        # eleven when the coverage report endpoint was added (C6b/Part 3).
+        "occurrences": 11,
     },
     {
         "control": "a CDN API key cannot spend admin money authority (F-6)",
@@ -182,9 +185,13 @@ MUTATIONS = [
             "            )\n"
         ),
         "replace": "            review_reason = review_reason\n",
+        # The control moved when the two billing authorities (gateway
+        # measurement, then the hold) were unified: the test that pins the
+        # hold-cap reason now lives with the rest of the settlement authority
+        # tests and asserts both facts at once.
         "test": (
-            "tests/test_ai_service.py::TestHoldHeadroomAndDisputes"
-            "::test_over_hold_receipt_is_capped_and_flagged"
+            "tests/test_ai_node_billing.py::TestGatewayBillingAuthority"
+            "::test_the_two_authorities_stack_measurement_then_hold"
         ),
     },
     {

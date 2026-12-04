@@ -22,7 +22,7 @@ is intentionally scoped to the `TCDN_AI_` prefix only — the surrounding app/Re
 | Env key | Internal name | Type | Required (prod) | Notes / action |
 |---|---|---|---|---|
 | `TCDN_AI_ENVIRONMENT` | `AISettings.environment` | string enum (`development` / `staging` / `production`) | No (defaults to `development`) | **Confirm intent:** the documented hardening goal is for production to *require* this be `production`. Today it defaults to development, which is the config trap listed in `STATE.md` §6 #3 and `HANDOFF_AUDIT.md` C-3. Treat as confirmed-stale until the flag work lands. |
-| `TCDN_AI_ENABLED` | `AISettings.enabled` | string → bool | No (not wired) | **Confirm / resolve ambiguity:** present in `.env.example` but, per the audit, not read anywhere that gates routing or DDL. Do not rely on it. If it is meant to stay, wire it or remove it. |
+| `TCDN_AI_ENABLED` | — (removed) | — | — | **Resolved: removed.** The field (`AISettings.enabled`) was never read by anything; it was deleted from `config.py` on 2026-11-26. Setting the variable now has no effect and pydantic ignores it (`extra="ignore"`). The only feature gate is `ENABLE_TCDN_AI`. |
 | `TCDN_AI_COMPUTE_SHARE_PCT` | payout split `compute` | int (%) | Yes (with the other two) | Part of the 70/10/20 split. Must sum to 100 with seeder + platform. |
 | `TCDN_AI_SEEDER_SHARE_PCT` | payout split `seeder` | int (%) | Yes (with the other two) | Part of the 70/10/20 split. |
 | `TCDN_AI_PLATFORM_SHARE_PCT` | payout split `platform` | int (%) | Yes (with the other two) | Absorbs the remainder after compute + seeder. |
@@ -75,13 +75,15 @@ The three items below were open when this intake was written. The config was the
 wired to resolve the two that affect `.env.example` and startup behaviour; the
 third stays open because it is a missing date, not a gating issue.
 
-1. **`TCDN_AI_ENABLED` vs `ENABLE_TCDN_AI`** — **resolved by wiring.**
-   `.env.example` no longer documents `TCDN_AI_ENABLED` as the feature gate. The
-   real gate is `ENABLE_TCDN_AI`, which now defaults to `false` in
+1. **`TCDN_AI_ENABLED` vs `ENABLE_TCDN_AI`** — **resolved by wiring, then by
+   removal.** `.env.example` no longer documents `TCDN_AI_ENABLED` as the feature
+   gate. The real gate is `ENABLE_TCDN_AI`, which now defaults to `false` in
    `.env.example`. The host app (`main.py`) uses `ENABLE_TCDN_AI` to decide
    whether to mount `/api/ai/v1`, run `AI_TABLES_DDL`, and start the AI expiry
-   sweep. `AISettings.enabled` (`TCDN_AI_ENABLED`) is retained only so existing
-   `.env` files do not break, and is marked deprecated in `config.py`.
+   sweep. The deprecated `AISettings.enabled` field was retained only so old
+   `.env` files would not break; it was removed on 2026-11-26 because nothing
+   read it, and an unread switch that looks like a kill switch is worse than no
+   switch. Use `ENABLE_TCDN_AI=false` to turn the surface off.
 
 2. **Production default for `TCDN_AI_ENVIRONMENT`** — **resolved by wiring.**
    When `APP_ENV=production` and `ENABLE_TCDN_AI` is on, the host app now checks

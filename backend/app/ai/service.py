@@ -17,11 +17,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
+import math
 import os
+import random
+import secrets
+import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -62,17 +67,21 @@ from .models import (
     NodeRegistrationResponse,
     NodeType,
     PlacementRequest,
+    PullRequestPayload,
+    PullStartPayload,
     ReceiptPayload,
     SettlementResponse,
     SignedEnvelope,
     TicketResponse,
     UsageRecord,
     UsageResponse,
+    VerificationReceiptResponse,
     WorkerRegistrationPayload,
     parse_signed_payload,
 )
 from .payments import PaymentEvent, PaymentProvider, get_payment_provider
 from .pricing import MICRO_PER_MTOK, ModelPrice, PriceTable, ceil_div, micro_to_credits
+from .pull_frames import PullFrameStream
 from .receipts import (
     RECEIPT_DOMAIN,
     JobContext,
@@ -88,7 +97,18 @@ from .signup_policy import (
     is_disposable_domain,
 )
 from .signup_policy import device_hash as device_bucket
-from .store import JobRecord, NodeRecord, Store, VerificationRecord
+from .store import (
+    CanaryProbeRecord,
+    CanaryRunRecord,
+    ClaimTarget,
+    JobRecord,
+    NodeRecord,
+    Store,
+    VerificationPenaltyRecord,
+    VerificationRecord,
+)
+from .tokenizer_count import TokenCounter
+from .tokenizer_profiles import ProfileRegistry
 from .verification import VerificationOutcome, VerificationSampler, resolve_executions
 
 logger = logging.getLogger(__name__)
@@ -100,6 +120,8 @@ HEARTBEAT_DOMAIN = "tcdn-ai/heartbeat/v1"
 # Worker heartbeat interval is 30s; three missed beats means the node is gone.
 HEARTBEAT_TIMEOUT_SECONDS = 120
 ATTESTATION_EVIDENCE_DOMAIN = "tcdn-ai/attestation-evidence/v1"
+PULL_DOMAIN = "tcdn-ai/pull/v1"
+PULL_START_DOMAIN = "tcdn-ai/pull-start/v1"
 
 JOB_TTL_SECONDS = 900
 
@@ -122,6 +144,37 @@ class AuthContext:
     key_prefix: str
 
 
+@dataclass(frozen=True)
+class StorePosture:
+    """Where the coordinator's ephemeral state actually lives (audit V-12).
+
+    Every field is ``redis`` (shared, safe across instances) or a per-process
+    variant. ``shared`` is true only when all four are ``redis``; the status
+    endpoint publishes this so "are the replay caches shared?" is answerable
+    without a shell, and an operator can see a degradation instead of inferring
+    it from duplicated quota.
+    """
+
+    nonce_store: str
+    replay_cache: str
+    rate_limiter: str
+    verification_counter: str
+    shared: bool
+    in_process_allowed: bool
+    detail: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "nonce_store": self.nonce_store,
+            "replay_cache": self.replay_cache,
+            "rate_limiter": self.rate_limiter,
+            "verification_counter": self.verification_counter,
+            "shared": self.shared,
+            "in_process_allowed": self.in_process_allowed,
+            "detail": self.detail,
+        }
+
+
 class Coordinator:
     def __init__(
         self,
@@ -132,21 +185,62 @@ class Coordinator:
         attestation: AttestationService | None = None,
         payment_provider: PaymentProvider | None = None,
         redis_client: Any = None,
+        pull_store: Any = None,
         clock=now_unix,
     ) -> None:
         self.store = store
         self.keyring = keyring
         self.settings = settings
         self.clock = clock
+        # Pull transport (C3). None when the flag is off; placement then never
+        # considers a pull node (`pull_not_parked`), and the routes are not
+        # mounted. Injected so tests and the two-replica lane can share one
+        # real Redis without constructing the HTTP app's pool twice.
+        self.pull = pull_store
+        if pull_store is not None:
+            # A park cancelled after the server moved a job to the inflight
+            # list must fail that job early (G1), not leave its hold to the
+            # 900 s sweep.
+            pull_store.on_lost_handoff = lambda job_id: self.fail_pull_job(
+                job_id, "pull_park_cancelled"
+            )
+        self._pull_watch_tasks: set[asyncio.Task[Any]] = set()
+        # Deferred settlements waiting out the R9 measurement window (C10/R9).
+        # Held so the loop does not garbage-collect a pending task; a process
+        # that exits with one pending leaves the job to the TTL sweep.
+        self._background_settles: set[asyncio.Task[None]] = set()
+        # How many parked slots the last customer placement left for
+        # verification (C10/D2). Read by the overload path so a shed placement
+        # says whether the floor or genuine saturation caused it.
+        self._verification_floor_held = 0
+        # Canonical token counting (Phase B2, shadow only). The registry starts
+        # empty unless verified documents were injected; an empty registry means
+        # "no model can be counted", which the gateway records as a shadow error
+        # rather than guessing.
+        self.tokenizer_profiles = ProfileRegistry()
+        self._load_tokenizer_profiles()
+        self.tokenizers = TokenCounter.from_settings(settings)
+        # Fail closed before any state is built. ``_validate`` already refuses to
+        # boot a production deployment with neither Redis nor the opt-in; this
+        # covers callers that construct a Coordinator with production settings
+        # directly (scripts, tests, a future entry point).
+        if redis_client is None and not settings.in_process_stores_allowed:
+            raise RuntimeError(
+                "TCDN-AI requires Redis in production: in-process nonce, replay "
+                "and rate-limit state is unsafe across coordinator instances. "
+                "Set REDIS_URL, or TCDN_AI_ALLOW_IN_PROCESS_STORES=true to "
+                "accept per-process state."
+            )
         self.attestation = attestation or AttestationService(
             keyring=keyring, settings=settings, clock=clock
         )
+        shared_nonces = False
         if redis_client is not None:
-            self.attestation.configure_redis(
+            shared_nonces = self.attestation.configure_redis(
                 on_failure=self._note_redis_failure, redis_client=redis_client
             )
         # Imported here to avoid a module cycle: tickets only needs the keyring.
-        from .ratelimit import NoOpRateLimiter, RedisRateLimiter
+        from .ratelimit import MemoryRateLimiter, NoOpRateLimiter, RedisRateLimiter
         from .tickets import TicketService
 
         try:
@@ -165,15 +259,21 @@ class Coordinator:
                 skew_seconds=settings.ticket_skew_seconds,
                 clock=clock,
             )
-        self._rate_limiter: RateLimiter = (
-            RedisRateLimiter(
+        if redis_client is not None:
+            self._rate_limiter: RateLimiter = RedisRateLimiter(
                 redis_client,
                 max_per_window=settings.rate_limit_per_minute,
                 window_seconds=60,
             )
-            if redis_client is not None
-            else NoOpRateLimiter()
-        )
+        elif settings.is_production:
+            # The opt-in was given, so limits may be per process — but they must
+            # still exist. NoOp would mean a production deployment with no rate
+            # limiting at all, which is not what "accept in-process state" means.
+            self._rate_limiter = MemoryRateLimiter(
+                max_per_window=settings.rate_limit_per_minute, window_seconds=60
+            )
+        else:
+            self._rate_limiter = NoOpRateLimiter()
         self.verification = VerificationSampler(
             settings.verification_sample_pct,
             secret=settings.verification_sampling_secret(),
@@ -181,6 +281,24 @@ class Coordinator:
         # Kept for the shared daily-cap counter (and for anything else that needs
         # cross-instance state); None in dev/test without Redis.
         self._redis = redis_client
+        # Frames are sealed binary, so the stream needs a client that does not
+        # decode responses (the coordinator's normal client does). It gets its
+        # OWN pool: borrowing the park pool meant a process with every park slot
+        # taken could not read a frame, which surfaced as MaxConnectionsError
+        # 500s mid-stream (C6b/A3).
+        frames_redis = (
+            getattr(pull_store, "frames", None)
+            or getattr(pull_store, "redis", None)
+            or redis_client
+        )
+        self.pull_frames = (
+            PullFrameStream(frames_redis, settings)
+            if frames_redis is not None
+            else None
+        )
+        self.store_posture = self._record_store_posture(
+            redis_client, shared_nonces=shared_nonces
+        )
         # Daily dispatch cap so a sample rate cannot turn into an unbounded
         # second-inference bill. Shared through Redis when present, so two
         # coordinator instances cannot each spend the whole cap (checklist 5.4);
@@ -197,6 +315,185 @@ class Coordinator:
         self.payment_provider = payment_provider or get_payment_provider(
             settings,
             secret_key=os.environ.get("TCDN_AI_PAYSTACK_SECRET_KEY", ""),
+        )
+
+    def _load_tokenizer_profiles(self) -> None:
+        """Register injected profile documents, refusing each bad one on its own.
+
+        One malformed entry must not take the deployment's other profiles with
+        it, and it must never be accepted approximately: an ERROR naming the
+        code and the model is the whole response, and counting for that model
+        stays unavailable.
+        """
+        raw = self.settings.tokenizer_profiles_json.strip()
+        if not raw:
+            return
+        try:
+            documents = json.loads(raw)
+        except json.JSONDecodeError:
+            logger.error(
+                "TCDN_AI_TOKENIZER_PROFILES_JSON is not valid JSON; no tokenizer "
+                "profiles are registered"
+            )
+            return
+        if isinstance(documents, dict):
+            documents = [documents]
+        if not isinstance(documents, list):
+            logger.error(
+                "TCDN_AI_TOKENIZER_PROFILES_JSON must be an object or an array; no "
+                "tokenizer profiles are registered"
+            )
+            return
+        for document in documents:
+            if not isinstance(document, dict):
+                logger.error("refused a tokenizer profile (tokenizer_profile_mismatch)")
+                continue
+            try:
+                self.tokenizer_profiles.register_document(
+                    document, manifest_hash=str(document.get("manifest_hash", ""))
+                )
+            except Exception as exc:
+                logger.error(
+                    "refused a tokenizer profile for %s (%s)",
+                    document.get("model_id", "unknown"),
+                    getattr(exc, "code", type(exc).__name__),
+                )
+
+    async def note_shadow_error(self, code: str, *, model: str) -> None:
+        """Record a counting failure without letting it reach the request.
+
+        Audit only, and never with prompt text: the code and the model are
+        enough to tell an operator that the shadow count is not being produced.
+        """
+        try:
+            await self.store.audit(
+                "tokenizer.shadow_error",
+                actor="coordinator",
+                subject=model,
+                detail={"code": code},
+            )
+        except Exception:  # pragma: no cover - the store itself is down
+            logger.exception("tokenizer shadow error could not be recorded")
+
+    async def note_shadow_skipped(self, code: str, *, model: str, bound: str) -> None:
+        """Record a shadow count that was skipped, and which bound replaced it.
+
+        K3b: a saturated or hung tokenizer no longer sheds the request in
+        shadow mode, so "no shadow row" needs a visible reason. ``bound`` says
+        whether the UTF-8 lower bound proved the prompt fits the context
+        window, or whether the request continued on the existing
+        max_prompt_chars/body limits because the count was unavailable.
+        """
+        try:
+            await self.store.audit(
+                "tokenizer.shadow_skipped",
+                actor="coordinator",
+                subject=model,
+                detail={"code": code, "bound": bound},
+            )
+        except Exception:  # pragma: no cover - the store itself is down
+            logger.exception("tokenizer shadow skip could not be recorded")
+
+    async def shadow_tokenizer_report(self) -> dict[str, Any]:
+        """Aggregates for the admin surface, with the go/no-go bar attached."""
+        report = await self.store.shadow_tokenizer_report()
+        report.update(
+            {
+                "shadow_enabled": self.settings.tokenizer_shadow_enabled,
+                "unknown_tokenizer_policy": self.settings.gateway_unknown_tokenizer,
+                "profiles_registered": len(self.tokenizer_profiles.profiles()),
+                # The decided bar, stated where the numbers are read: prompts
+                # exact, outputs within +1 token, none beyond 1 % of tokens.
+                "go_bar": {
+                    "min_requests": 2000,
+                    "output_tolerance_tokens": 1,
+                    "prompt_tolerance_tokens": 0,
+                    "max_rate_beyond_one_percent": 0.0,
+                },
+            }
+        )
+        return report
+
+    def _record_store_posture(
+        self, redis_client: Any, *, shared_nonces: bool
+    ) -> StorePosture:
+        """Describe and log where ephemeral state lives (audit V-12).
+
+        Construction-time fallbacks used to be silent: a missing Redis gave a
+        no-op rate limiter, a per-process replay cache and a per-process nonce
+        store, and the only way to find out was duplicated quota or a rejected
+        nonce from another instance. Everything here is now either shared or
+        logged and published.
+        """
+        from .ratelimit import MemoryRateLimiter, RedisRateLimiter
+        from .redis_cache import RedisReplayCache
+        from .tickets import MemoryReplayCache
+
+        nonce = "redis" if shared_nonces else "in-process"
+        replay_obj = getattr(self.tickets, "replay", None)
+        if isinstance(replay_obj, RedisReplayCache):
+            replay = "redis"
+        else:
+            replay = (
+                "in-process" if isinstance(replay_obj, MemoryReplayCache) else "custom"
+            )
+        if isinstance(self._rate_limiter, RedisRateLimiter):
+            limiter = "redis"
+        elif isinstance(self._rate_limiter, MemoryRateLimiter):
+            limiter = "in-process"
+        else:
+            limiter = "in-process (no-op)"
+        counter = "redis" if redis_client is not None else "in-process"
+
+        states = (nonce, replay, limiter, counter)
+        shared = all(state == "redis" for state in states)
+        detail = None
+        if redis_client is None:
+            detail = (
+                "no Redis client: ticket replay, attestation nonces, rate limits "
+                "and the daily verification counter are per process"
+            )
+            message = (
+                "tcdn-ai has no Redis — nonce store, ticket replay cache, rate "
+                "limiter and daily verification counter are per-process"
+            )
+            if self.settings.is_production:
+                logger.error(
+                    "%s; allowed by TCDN_AI_ALLOW_IN_PROCESS_STORES=true, so "
+                    "limits and replay protection do not span instances",
+                    message,
+                )
+            else:
+                logger.warning("%s (fine for one development instance)", message)
+        elif not shared:
+            per_process = [
+                name
+                for name, state in zip(
+                    (
+                        "nonce_store",
+                        "replay_cache",
+                        "rate_limiter",
+                        "verification_counter",
+                    ),
+                    states,
+                    strict=True,
+                )
+                if state != "redis"
+            ]
+            detail = "not shared with Redis: " + ", ".join(per_process)
+            logger.error(
+                "tcdn-ai is only partly Redis-backed — %s; those controls are "
+                "per instance",
+                detail,
+            )
+        return StorePosture(
+            nonce_store=nonce,
+            replay_cache=replay,
+            rate_limiter=limiter,
+            verification_counter=counter,
+            shared=shared,
+            in_process_allowed=self.settings.in_process_stores_allowed,
+            detail=detail,
         )
 
     # ── authentication ─────────────────────────────────────────────────────
@@ -306,6 +603,8 @@ class Coordinator:
         request: PlacementRequest,
         *,
         idempotency_key: str | None = None,
+        via_gateway: bool = False,
+        sampling_deterministic: bool = False,
     ) -> TicketResponse:
         """Place a job, replaying the original ticket for a repeated key.
 
@@ -315,7 +614,12 @@ class Coordinator:
         every caller (SDK, gateway, HTTP) gets the same guarantee.
         """
         if idempotency_key is None:
-            return await self._place(auth, request)
+            return await self._place(
+                auth,
+                request,
+                via_gateway=via_gateway,
+                sampling_deterministic=sampling_deterministic,
+            )
         if not 1 <= len(idempotency_key) <= 128:
             raise ValidationError(
                 "Idempotency-Key must be 1-128 characters",
@@ -342,7 +646,12 @@ class Coordinator:
                 )
             return TicketResponse.model_validate(existing["response"])
         try:
-            response = await self._place(auth, request)
+            response = await self._place(
+                auth,
+                request,
+                via_gateway=via_gateway,
+                sampling_deterministic=sampling_deterministic,
+            )
         except BaseException:
             # A failed attempt must not burn the key: the client's retry is a new
             # attempt at the same request, not a replay of a response.
@@ -359,7 +668,12 @@ class Coordinator:
         return response
 
     async def _place(
-        self, auth: AuthContext, request: PlacementRequest
+        self,
+        auth: AuthContext,
+        request: PlacementRequest,
+        *,
+        via_gateway: bool = False,
+        sampling_deterministic: bool = False,
     ) -> TicketResponse:
         self.require_scope(auth, "inference")
         # Concurrency cap (row 2.6): a key may hold at most
@@ -430,7 +744,24 @@ class Coordinator:
             if node.last_heartbeat is not None
             and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
         ]
-        candidates = [self._candidate(node) for node in nodes]
+
+        async def _candidates() -> list[WorkerCandidate]:
+            """Score every live node, with the pull readiness of the moment."""
+            current = [self._candidate(node, now=now) for node in nodes]
+            if self.pull is None:
+                return current
+            enriched: list[WorkerCandidate] = []
+            for candidate in current:
+                if candidate.transport == "pull":
+                    # Backoff suppresses pull_ready on every replica, not just
+                    # the one that saw the failure (G4).
+                    ready = await self.pull.is_ready(candidate.node_id)
+                    p95, _measured = self.pull.metrics.dispatch_p95(candidate.node_id)
+                    candidate = replace(candidate, parked=ready, dispatch_ms_p95=p95)
+                enriched.append(candidate)
+            return enriched
+
+        candidates = await self._hold_verification_floor(await _candidates())
         requirements = Requirements(
             model=request.model,
             vram_gb=request.vram_gb or model.required_vram_gb,
@@ -442,10 +773,70 @@ class Coordinator:
                 self.settings.allow_simulated_attestation
                 and not self.settings.is_production
             ),
+            via_gateway=via_gateway,
         )
-        selection = select_worker(candidates, requirements, now=now)
+        # Overload behaviour (C6b/A5). With no parked worker the honest answer
+        # is a fast 503 with Retry-After; a deployment can instead raise
+        # ``pull_dispatch_wait_seconds`` to wait for one, bounded by that
+        # deadline and re-reading pull readiness on every poll. Either way the
+        # failure is the same stable code, so a client behaves identically.
+        wait_seconds = float(self.settings.pull_dispatch_wait_seconds)
+        dispatch_deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                selection = select_worker(candidates, requirements, now=now)
+                break
+            except NoEligibleWorker:
+                if self._verification_floor_held:
+                    # Name the reason: this shed is deliberate capacity
+                    # reservation (D2), not a worker shortage.
+                    await self.store.audit(
+                        "pull.verification_floor_held",
+                        actor="coordinator",
+                        detail={"slots": self._verification_floor_held},
+                    )
+                if self.pull is None or wait_seconds <= 0:
+                    raise
+                if time.monotonic() >= dispatch_deadline:
+                    raise
+                self.pull.metrics.record_dispatch_wait()
+                await asyncio.sleep(0.05)
+                candidates = await _candidates()
         worker = selection.worker
         node = next(n for n in nodes if n.node_id == worker.node_id)
+        job_id = uuid.uuid4().hex
+        # C7/B3: one parked worker serves one job. The slot is reserved here,
+        # before a hold exists, so a second placement for the same worker is
+        # shed with the fast overload 503 instead of being queued behind the
+        # first job and missing its start window. A worker kill is then the
+        # only handoff failure left, and it is not the coordinator's race.
+        reserved_pull = False
+        if self.pull is not None and node.transport == "pull":
+            tried = {node.node_id}
+            while True:
+                park = await self.pull.current_park(node.node_id, raise_on_error=True)
+                reserved_pull = bool(park) and await self.pull.reserve_park(
+                    node.node_id,
+                    str(park["park_id"]),
+                    job_id,
+                    JOB_TTL_SECONDS,
+                )
+                if reserved_pull:
+                    break
+                await self.store.audit(
+                    "pull.reservation_miss",
+                    actor="coordinator",
+                    subject=job_id,
+                    detail={"node_id": node.node_id},
+                )
+                selection = select_worker(
+                    [c for c in candidates if c.node_id not in tried],
+                    requirements,
+                    now=now,
+                )
+                tried.add(selection.worker.node_id)
+                worker = selection.worker
+                node = next(n for n in nodes if n.node_id == worker.node_id)
 
         # The hold reserves the WORST CASE, so it must cover the tokens a real
         # engine reports (chat-template overhead included) — the client estimate
@@ -459,7 +850,6 @@ class Coordinator:
             hold_extra_tokens * quote.input_rate, MICRO_PER_MTOK
         )
 
-        job_id = uuid.uuid4().hex
         ticket_document, ticket = self.tickets.issue(
             job_id=job_id,
             account_id=auth.account_id,
@@ -494,6 +884,7 @@ class Coordinator:
             input_micro_per_mtok=quote.input_rate,
             output_micro_per_mtok=quote.output_rate,
             created_at=now,
+            via_gateway=via_gateway,
         )
         try:
             await self.store.create_job(job)
@@ -501,6 +892,8 @@ class Coordinator:
             release = getattr(self.store, "release_hold", None)
             if release is not None:
                 await release(job_id)
+            if reserved_pull and self.pull is not None:
+                await self.pull.release_park_reservation(job_id)
             raise
 
         await self.store.audit(
@@ -532,6 +925,7 @@ class Coordinator:
             request=request,
             quote=quote,
             now=now,
+            deterministic=sampling_deterministic,
         )
         return TicketResponse(
             job_id=job_id,
@@ -560,48 +954,37 @@ class Coordinator:
         request: PlacementRequest,
         quote: Any,
         now: int,
+        deterministic: bool,
     ) -> None:
         """Decide the sample and issue a second ticket to a *different* operator.
 
-        Sampling is deterministic on the job id (an attacker cannot influence it
-        by retrying), the second node is excluded by id (never the same
-        operator), and the second ticket is an ordinary signed ticket with its
-        own job id and no hold — the verification run is priced at zero because
-        the customer already paid for one execution.
+        Three rules, in this order:
+
+        * only a deterministic request is sampled (``temperature == 0``; the
+          gateway refuses ``seed`` outright, so that is the only marker a
+          caller can set) — a sampled job that cannot be reproduced would turn
+          every honest node into a mismatch candidate;
+        * the verifier must differ by node id **and** owner id, so one operator
+          running two nodes cannot verify itself; a node with no owner is
+          excluded by id only and the record says so;
+        * the run is an ordinary signed ticket with no hold, and its job id has
+          exactly the shape of a customer job id so a node cannot tell from the
+          envelope that it is executing a verification.
         """
         decision = self.verification.decide(job_id)
         if not decision.sampled:
             return
-        if not await self._claim_verification_slot(now):
+        if not deterministic:
             await self.store.save_verification(
                 VerificationRecord(
                     job_id=job_id,
                     account_id=account_id,
                     primary_node_id=primary_node.node_id,
-                    verification_job_id=f"v{uuid.uuid4().hex}",
+                    verification_job_id=uuid.uuid4().hex,
                     verification_node_id="",
-                    status="daily_cap_reached",
-                    created_at=now,
-                )
-            )
-            return
-
-        try:
-            selection = select_worker(
-                candidates,
-                requirements,
-                now=now,
-                exclude=frozenset({primary_node.node_id}),
-            )
-        except NoEligibleWorker:
-            await self.store.save_verification(
-                VerificationRecord(
-                    job_id=job_id,
-                    account_id=account_id,
-                    primary_node_id=primary_node.node_id,
-                    verification_job_id=f"v{uuid.uuid4().hex}",
-                    verification_node_id="",
-                    status="no_alternate_node",
+                    status="skipped_nondeterministic",
+                    outcome="not_sampled",
+                    reason="nondeterministic_request",
                     created_at=now,
                 )
             )
@@ -609,14 +992,91 @@ class Coordinator:
                 "job.verification_skipped",
                 actor=account_id,
                 subject=job_id,
-                detail={"reason": "no_alternate_node", "model": request.model},
+                detail={"reason": "nondeterministic_request"},
+            )
+            return
+        if not await self._claim_verification_slot(now):
+            await self.store.save_verification(
+                VerificationRecord(
+                    job_id=job_id,
+                    account_id=account_id,
+                    primary_node_id=primary_node.node_id,
+                    verification_job_id=uuid.uuid4().hex,
+                    verification_node_id="",
+                    status="daily_cap_reached",
+                    outcome="not_sampled",
+                    reason="daily_cap_reached",
+                    created_at=now,
+                )
             )
             return
 
-        second = await self.store.get_node(selection.worker.node_id)
-        if second is None:  # pragma: no cover - the candidate came from the store
-            return
-        verification_job_id = f"v{uuid.uuid4().hex}"
+        # C9/L1: a pull verifier's single park slot is taken for this sample at
+        # the moment it is chosen, and held until the gateway hands it over. A
+        # candidate whose park ended, or whose slot is already a customer job's,
+        # is skipped; if no candidate is left the sample is lost with a reason
+        # rather than scheduled against a node that can never receive it.
+        tried: set[str] = set()
+        blocked_reason = ""
+        verification_job_id = uuid.uuid4().hex
+        parked_before = sum(1 for candidate in candidates if candidate.parked)
+        candidates = await self._verification_candidates(candidates)
+        busy_slots = parked_before - sum(
+            1 for candidate in candidates if candidate.parked
+        )
+        while True:
+            try:
+                selection = select_worker(
+                    candidates,
+                    replace(requirements, verification=True),
+                    now=now,
+                    exclude=frozenset({primary_node.node_id}) | tried,
+                    exclude_owners=(
+                        frozenset({primary_node.owner_id})
+                        if primary_node.owner_id
+                        else frozenset()
+                    ),
+                )
+            except NoEligibleWorker:
+                await self.store.save_verification(
+                    VerificationRecord(
+                        job_id=job_id,
+                        account_id=account_id,
+                        primary_node_id=primary_node.node_id,
+                        verification_job_id=verification_job_id,
+                        verification_node_id="",
+                        status="lost_sample"
+                        if (tried or busy_slots)
+                        else "no_alternate_node",
+                        outcome="not_sampled",
+                        reason=(blocked_reason or "verification_slot_busy")
+                        if (tried or busy_slots)
+                        else "no_alternate_node",
+                        created_at=now,
+                    )
+                )
+                await self.store.audit(
+                    "job.verification_skipped",
+                    actor=account_id,
+                    subject=job_id,
+                    detail={
+                        "reason": (blocked_reason or "verification_slot_busy")
+                        if (tried or busy_slots)
+                        else "no_alternate_node",
+                        "model": request.model,
+                    },
+                )
+                return
+
+            second = await self.store.get_node(selection.worker.node_id)
+            if second is None:  # pragma: no cover - the candidate came from the store
+                return
+            blocked_reason = await self._hold_verification_slot(
+                second, verification_job_id
+            )
+            if not blocked_reason:
+                break
+            tried.add(second.node_id)
         ticket_document, _ticket = self.tickets.issue(
             job_id=verification_job_id,
             account_id=account_id,
@@ -627,6 +1087,7 @@ class Coordinator:
             max_tokens=request.max_tokens,
             max_price_micro=quote.total_micro,
             now=now,
+            ttl_seconds=int(self.settings.ticket_ttl_seconds),
         )
         await self.store.save_verification(
             VerificationRecord(
@@ -638,6 +1099,7 @@ class Coordinator:
                 status="scheduled",
                 created_at=now,
                 ticket=ticket_document,
+                owner_unknown=selection.owner_unknown,
             )
         )
         await self.store.audit(
@@ -649,8 +1111,273 @@ class Coordinator:
                 "primary_node_id": primary_node.node_id,
                 "verification_node_id": second.node_id,
                 "verification_job_id": verification_job_id,
+                "owner_unknown": selection.owner_unknown,
             },
         )
+
+    def _reserved_pull_slots(self, free: int) -> int:
+        """Parked pull slots customer placement must leave alone (C10/D2).
+
+        ``max(1, ceil(free * fraction))``, capped at ``free - 1``: reserving the
+        only free slot would starve customers, which is the failure the same
+        item forbids in the other direction. 0 when there is nothing to divide.
+        """
+        fraction = float(self.settings.verification_reserved_slots_fraction)
+        if free <= 1 or fraction <= 0:
+            return 0
+        return min(free - 1, max(1, math.ceil(free * fraction)))
+
+    async def _free_parked_pull(
+        self, candidates: list[WorkerCandidate]
+    ) -> list[WorkerCandidate]:
+        """Pull candidates parked with no reservation holding their slot."""
+        if self.pull is None:
+            return []
+        free: list[WorkerCandidate] = []
+        for candidate in candidates:
+            if candidate.transport != "pull" or not candidate.parked:
+                continue
+            if await self.pull.park_reservation(candidate.node_id) is None:
+                free.append(candidate)
+        return free
+
+    async def _hold_verification_floor(
+        self, candidates: list[WorkerCandidate]
+    ) -> list[WorkerCandidate]:
+        """Drop the parked slots reserved for verification and canaries (D2).
+
+        The reserved nodes are the last ``reserve`` free pull candidates by
+        node id, so the floor is stable across placements and every coordinator
+        derives the same answer. Push workers are untouched: they do not
+        consume a park slot.
+        """
+        free = await self._free_parked_pull(candidates)
+        reserve = self._reserved_pull_slots(len(free))
+        self._verification_floor_held = reserve
+        if reserve <= 0:
+            return candidates
+        held = {
+            candidate.node_id
+            for candidate in sorted(free, key=lambda candidate: candidate.node_id)[
+                -reserve:
+            ]
+        }
+        return [c for c in candidates if c.node_id not in held]
+
+    async def _verification_candidates(
+        self, candidates: list[WorkerCandidate]
+    ) -> list[WorkerCandidate]:
+        """Candidates whose pull slot is actually free right now (C9/L1).
+
+        ``parked`` only says the worker is parked; its one slot can already
+        belong to a customer placement or another sample. Picking such a node
+        scheduled a sample that could never be handed over, which is what turned
+        the lane's coverage into ``lost_sample`` rows in the first soak.
+        """
+        if self.pull is None:
+            return candidates
+        out: list[WorkerCandidate] = []
+        for candidate in candidates:
+            if candidate.transport != "pull":
+                out.append(candidate)
+                continue
+            busy = await self.pull.park_reservation(candidate.node_id)
+            out.append(replace(candidate, parked=candidate.parked and busy is None))
+        return out
+
+    async def _verification_pool(self, now: int) -> list[WorkerCandidate]:
+        """Every live node, with pull readiness and only free slots (C9/L1)."""
+        candidates = [
+            self._candidate(node, now=now)
+            for node in await self.store.list_nodes()
+            if node.last_heartbeat is not None
+            and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
+        ]
+        if self.pull is None:
+            return candidates
+        enriched: list[WorkerCandidate] = []
+        for candidate in candidates:
+            if candidate.transport == "pull":
+                ready = await self.pull.is_ready(candidate.node_id)
+                busy = await self.pull.park_reservation(candidate.node_id)
+                p95, _measured = self.pull.metrics.dispatch_p95(candidate.node_id)
+                candidate = replace(
+                    candidate,
+                    parked=ready and busy is None,
+                    dispatch_ms_p95=p95,
+                )
+            enriched.append(candidate)
+        return enriched
+
+    async def _retarget_second_run(
+        self, record: VerificationRecord, *, job: Any, model: Any
+    ) -> NodeRecord | None:
+        """Replace a verifier that is not parked any more, at dispatch (C9/L1).
+
+        Waiting for one worker is not enough under saturation: it re-parks and
+        a customer placement takes the slot again. A different parked, free
+        operator is picked instead, and the same verification run gets a fresh
+        ticket for it -- the run id can be re-issued because no receipt exists
+        yet, and the worker still cannot tell it is a sample.
+        """
+        now = int(self.clock())
+        primary = await self.store.get_node(record.primary_node_id)
+        try:
+            selection = select_worker(
+                await self._verification_pool(now),
+                Requirements(
+                    model=job.model,
+                    vram_gb=model.required_vram_gb if model is not None else None,
+                    via_gateway=True,
+                    verification=True,
+                ),
+                now=now,
+                exclude=frozenset(
+                    {record.primary_node_id, record.verification_node_id}
+                ),
+                exclude_owners=frozenset(
+                    {primary.owner_id}
+                    if primary is not None and primary.owner_id
+                    else ()
+                ),
+            )
+        except NoEligibleWorker:
+            return None
+        node = await self.store.get_node(selection.worker.node_id)
+        if node is None:  # pragma: no cover - the candidate came from the store
+            return None
+        held = await self._hold_verification_slot(node, record.verification_job_id)
+        if held:
+            return None
+        ticket_document, _ticket = self.tickets.issue(
+            job_id=record.verification_job_id,
+            account_id=record.account_id,
+            node_id=node.node_id,
+            model=job.model,
+            worker_public_key=node.session_public_key,
+            confidentiality=Confidentiality(node.confidentiality),
+            max_tokens=job.max_tokens,
+            max_price_micro=job.max_price_micro or 0,
+            now=now,
+            ttl_seconds=int(self.settings.ticket_ttl_seconds),
+        )
+        await self.store.update_verification(
+            record.job_id, verification_node_id=node.node_id, ticket=ticket_document
+        )
+        await self.store.audit(
+            "job.verification_retargeted",
+            subject=record.job_id,
+            detail={
+                "from_node_id": record.verification_node_id,
+                "to_node_id": node.node_id,
+                "owner_unknown": selection.owner_unknown,
+            },
+        )
+        return node
+
+    async def _hold_verification_slot(self, node: NodeRecord, run_id: str) -> str:
+        """Hold a pull verifier's single park slot for ``run_id`` (C9/L1).
+
+        Returns ``""`` when the slot is ours (or when the node is not a pull
+        node and has no slot to hold), otherwise the reason it could not be
+        taken. Holding the slot is what makes the lane real: a customer
+        placement can no longer take the worker between the sample being chosen
+        and the gateway handing it over, which is exactly how the C8 soak lost
+        309 of 489 samples as ``verification_transport_failed``.
+        """
+        if self.pull is None or node.transport != "pull":
+            return ""
+        try:
+            park = await self.pull.current_park(node.node_id)
+        except UnavailableError:
+            return "verification_store_unavailable"
+        if park is None:
+            return "verification_no_park"
+        try:
+            held = await self.pull.reserve_park(
+                node.node_id,
+                str(park["park_id"]),
+                run_id,
+                int(self.settings.verification_reservation_ttl_seconds),
+            )
+        except UnavailableError:
+            return "verification_store_unavailable"
+        return "" if held else "verification_slot_busy"
+
+    async def _ensure_verification_slot(self, node: NodeRecord, run_id: str) -> str:
+        """Re-hold the slot at dispatch time, after a possible re-park (C9/L1)."""
+        if self.pull is None or node.transport != "pull":
+            return ""
+        held = await self.pull.park_reservation(node.node_id)
+        park = await self.pull.current_park(node.node_id)
+        if (
+            held is not None
+            and held[0] == run_id
+            and park is not None
+            and held[1] == str(park["park_id"])
+        ):
+            return ""
+        if held is not None and held[0] == run_id:
+            # The worker re-parked after the sample was scheduled: the old hold
+            # names a queue nobody reads any more, so take the current park.
+            await self.pull.release_park_reservation(run_id)
+        return await self._hold_verification_slot(node, run_id)
+
+    async def _dispatch_slot(self, node: NodeRecord, run_id: str) -> str:
+        """Hold the run's slot, waiting briefly for the worker to re-park (L1).
+
+        A pull verifier chosen while parked can take a customer job or let its
+        park expire before the sample is handed over -- measured as 68 of 293
+        samples in a 300 s soak. The worker re-parks within seconds and the
+        ticket is still valid for that node, so the lane waits for it rather
+        than losing the sample; the wait is bounded so a worker that is gone
+        for good cannot hold the sample open.
+        """
+        if self.pull is None or node.transport != "pull":
+            return ""
+        deadline = time.monotonic() + float(
+            self.settings.verification_slot_wait_seconds
+        )
+        while True:
+            reason = await self._ensure_verification_slot(node, run_id)
+            if not reason:
+                return ""
+            if time.monotonic() >= deadline:
+                return reason
+            await asyncio.sleep(0.05)
+
+    async def _release_verification_slots(
+        self, record: VerificationRecord | None
+    ) -> None:
+        """Give back every park slot a verification record was holding (L1)."""
+        if record is None or self.pull is None:
+            return
+        run_ids = [record.verification_job_id, record.tertiary_job_id or ""]
+        run_ids.extend(str(run.get("job_id") or "") for run in record.extra_runs)
+        for run_id in run_ids:
+            if run_id:
+                await self.pull.release_park_reservation(run_id)
+
+    async def _lose_verification_sample(self, job_id: str, reason: str) -> None:
+        """Record a sample that could not hold the verification lane (C9/L1).
+
+        Terminal, but not a transport failure: the run was never offered to
+        anyone, so the coverage report counts a lost sample with a reason and
+        no node is penalised.
+        """
+        record = await self.store.get_verification(job_id)
+        await self.store.update_verification(
+            job_id,
+            status="lost_sample",
+            reason=reason[:48],
+            completed_at=int(self.clock()),
+        )
+        await self.store.audit(
+            "job.verification_lost",
+            subject=job_id,
+            detail={"reason": reason[:300]},
+        )
+        await self._release_verification_slots(record)
 
     async def _claim_verification_slot(self, now: int) -> bool:
         """Take one slot from the shared per-UTC-day dispatch budget.
@@ -690,12 +1417,38 @@ class Coordinator:
         to two verifiers.
         """
         record = await self.store.get_verification(job_id)
-        if record is None or record.status != "scheduled" or not record.ticket:
+        if record is None or record.status != "scheduled":
             return None
+        # The stored ticket is durable evidence that the sample was scheduled;
+        # the one handed over is minted below, at handoff time (C10/X4).
+        ticket = record.ticket or {}
         node = await self.store.get_node(record.verification_node_id)
-        if node is None or not node.endpoint:
+        if node is None or (not node.endpoint and node.transport != "pull"):
             await self.store.update_verification(job_id, status="no_alternate_endpoint")
             return None
+        # C9/L1: the handoff only happens while the verifier's slot is held for
+        # this run. A re-parked worker is re-held here; a slot a customer job
+        # owns (or a park that ended) loses the sample instead of handing it to
+        # a queue nobody reads.
+        lost = await self._dispatch_slot(node, record.verification_job_id)
+        if lost and node.transport == "pull":
+            job = await self.store.get_job(job_id)
+            model = await self.store.get_model(job.model) if job is not None else None
+            if job is not None:
+                replacement = await self._retarget_second_run(
+                    record, job=job, model=model
+                )
+                if replacement is not None:
+                    node = replacement
+                    refreshed = await self.store.get_verification(job_id)
+                    if refreshed is not None and refreshed.ticket:
+                        record = refreshed
+                        ticket = refreshed.ticket
+                        lost = ""
+        if lost:
+            await self._lose_verification_sample(job_id, lost)
+            return None
+        ticket = await self._fresh_verification_ticket(record, node)
         await self.store.update_verification(job_id, status="dispatched")
         await self.store.audit(
             "job.verification_dispatched",
@@ -703,15 +1456,66 @@ class Coordinator:
             detail={
                 "verification_job_id": record.verification_job_id,
                 "verification_node_id": record.verification_node_id,
+                "transport": node.transport,
             },
         )
+        return self._assignment(
+            record,
+            node=node,
+            verification_job_id=record.verification_job_id,
+            ticket=ticket,
+        )
+
+    async def _fresh_verification_ticket(
+        self, record: VerificationRecord, node: NodeRecord
+    ) -> dict[str, Any]:
+        """Mint the sample's ticket at handoff time, with a customer lifetime.
+
+        The ticket is a wire object: the worker reads ``expires_at -
+        issued_at`` before it runs anything, so a sample carrying a longer
+        lifetime than every customer job is a check announced in the envelope
+        (C10/X4). The run waits behind the primary completion, so the ticket is
+        issued now -- at the handoff -- rather than kept alive from scheduling
+        time with a longer life.
+        """
+        job = await self.store.get_job(record.job_id)
+        if job is None:  # pragma: no cover - the record outlived its job
+            return record.ticket or {}
+        document, _ticket = self.tickets.issue(
+            job_id=record.verification_job_id,
+            account_id=job.account_id,
+            node_id=node.node_id,
+            model=job.model,
+            worker_public_key=node.session_public_key,
+            confidentiality=Confidentiality(node.confidentiality),
+            max_tokens=job.max_tokens,
+            max_price_micro=job.max_price_micro or 0,
+            now=int(self.clock()),
+        )
+        await self.store.update_verification(record.job_id, ticket=document)
+        return document
+
+    @staticmethod
+    def _assignment(
+        record: VerificationRecord,
+        *,
+        node: NodeRecord,
+        verification_job_id: str,
+        ticket: dict[str, Any],
+    ) -> dict[str, Any]:
+        """The one shape a verification dispatch sees, push or pull.
+
+        A pull node has no endpoint by design; the gateway hands the same
+        sealed envelope to the pull store instead of dialling it.
+        """
         return {
             "job_id": record.job_id,
-            "verification_job_id": record.verification_job_id,
-            "node_id": record.verification_node_id,
+            "verification_job_id": verification_job_id,
+            "node_id": node.node_id,
             "endpoint": node.endpoint,
+            "transport": node.transport,
             "worker_public_key": node.session_public_key,
-            "ticket": record.ticket,
+            "ticket": ticket,
         }
 
     async def submit_verification_receipt(self, envelope: SignedEnvelope) -> dict:
@@ -725,7 +1529,27 @@ class Coordinator:
         record = await self.store.get_verification_by_shadow(shadow_job_id)
         if record is None:
             raise NotFoundError("unknown verification job")
-        node = await self.store.get_node(record.verification_node_id)
+        extra_index: int | None = None
+        if shadow_job_id == record.verification_job_id:
+            node_id = record.verification_node_id
+            hash_field = "shadow_output_sha256"
+        elif shadow_job_id == record.tertiary_job_id:
+            node_id = record.tertiary_node_id or ""
+            hash_field = "tertiary_output_sha256"
+        else:
+            extra_index = next(
+                (
+                    index
+                    for index, run in enumerate(record.extra_runs)
+                    if run.get("job_id") == shadow_job_id
+                ),
+                None,
+            )
+            if extra_index is None:  # pragma: no cover - the lookup matched a run
+                raise NotFoundError("unknown verification job")
+            node_id = str(record.extra_runs[extra_index].get("node_id", ""))
+            hash_field = ""
+        node = await self.store.get_node(node_id)
         if node is None:
             raise NotFoundError("the verification node is no longer registered")
         self._verify_self_signed(envelope, RECEIPT_DOMAIN, node.identity_public_key)
@@ -735,8 +1559,13 @@ class Coordinator:
             raise ReceiptError(
                 "verification receipt is missing output_sha256", code="bad_receipt"
             )
-        if record.shadow_output_sha256 is not None and not crypto.constant_time_eq(
-            record.shadow_output_sha256, shadow_hash
+        if hash_field:
+            stored_hash = getattr(record, hash_field)
+        else:
+            assert extra_index is not None
+            stored_hash = record.extra_runs[extra_index].get("output_sha256")
+        if stored_hash is not None and not crypto.constant_time_eq(
+            stored_hash, shadow_hash
         ):
             raise ConflictError(
                 "a different verification receipt already exists for this job",
@@ -744,12 +1573,19 @@ class Coordinator:
             )
         input_tokens = self._receipt_token(envelope.payload, "input_tokens")
         output_tokens = self._receipt_token(envelope.payload, "output_tokens")
-        await self.store.update_verification(
-            record.job_id, shadow_output_sha256=shadow_hash
-        )
+        if hash_field:
+            await self.store.update_verification(
+                record.job_id, **{hash_field: shadow_hash}
+            )
+        else:
+            assert extra_index is not None
+            runs = [dict(run) for run in record.extra_runs]
+            runs[extra_index] = {**runs[extra_index], "output_sha256": shadow_hash}
+            await self.store.update_verification(record.job_id, extra_runs=runs)
         paid = await self._pay_verification_node(
             record,
             node,
+            verification_job_id=shadow_job_id,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
         )
@@ -773,6 +1609,7 @@ class Coordinator:
         record: VerificationRecord,
         node: NodeRecord,
         *,
+        verification_job_id: str,
         input_tokens: int,
         output_tokens: int,
     ) -> int:
@@ -809,7 +1646,7 @@ class Coordinator:
             debit=PLATFORM_REVENUE,
             credit=compute_earnings(node.node_id),
             amount_micro=amount,
-            idempotency_key=f"verification:{record.verification_job_id}:compute",
+            idempotency_key=f"verification:{verification_job_id}:compute",
             kind="verification_compute",
             job_id=record.job_id,
         )
@@ -817,7 +1654,7 @@ class Coordinator:
             "job.verification_paid",
             subject=record.job_id,
             detail={
-                "verification_job_id": record.verification_job_id,
+                "verification_job_id": verification_job_id,
                 "verification_node_id": node.node_id,
                 "amount_micro": amount,
                 "shadow_cost_micro": cost,
@@ -840,6 +1677,18 @@ class Coordinator:
                 if record.faulty_node_id
                 else [],
             }
+        if record.status in {
+            # The sample was never run (or could not be). A primary receipt
+            # arriving later must not rewrite that decision into "waiting for a
+            # verifier that was never dispatched".
+            "skipped_nondeterministic",
+            "daily_cap_reached",
+            "no_alternate_node",
+            "no_alternate_endpoint",
+            "dispatch_failed",
+            "lost_sample",
+        }:
+            return {"status": record.status, "outcome": record.outcome}
         primary_receipt = await self.store.get_receipt(record.job_id)
         primary_hash = ""
         if primary_receipt:
@@ -847,49 +1696,1064 @@ class Coordinator:
                 primary_receipt.get("payload", {}).get("output_sha256", "")
             )
         if not primary_hash or not record.shadow_output_sha256:
-            # Only one side is in; state which side is missing rather than
-            # guessing an outcome. The other submission completes the pair.
-            await self.store.update_verification(
-                job_id,
-                status="awaiting_primary"
-                if not primary_hash
-                else "awaiting_verification",
-            )
+            # Only one side is in. The return value says which side is missing
+            # rather than guessing an outcome; the *stored status is left alone*
+            # because it records where the dispatch is, and a verifier that has
+            # already been handed its run must stay claimable
+            # (``dispatched``/``third_scheduled``) until it reports.
             return {
                 "status": "awaiting_primary"
                 if not primary_hash
                 else "awaiting_verification"
             }
 
-        outcome = await self.record_verification(
-            record.job_id,
-            {
-                record.primary_node_id: primary_hash,
-                record.verification_node_id: record.shadow_output_sha256,
-            },
+        # A disagreement between the primary and the verifier is not a verdict:
+        # exact-hash comparison cannot tell which of the two is wrong, and
+        # penalising both would punish an honest node half the time. Escalate to
+        # another execution on a node distinct by node id AND owner. C8/V2a:
+        # a majority now needs three agreeing owners, so escalation may continue
+        # past the third run up to ``verification_max_executions`` (default 5).
+        mismatched = not crypto.constant_time_eq(
+            primary_hash, record.shadow_output_sha256
         )
+        if mismatched and record.tertiary_output_sha256 is None:
+            if record.tertiary_job_id and record.status in (
+                "third_scheduled",
+                "third_dispatched",
+            ):
+                # A tie-breaker is already out; a second receipt must not
+                # schedule another one.
+                return {"status": "awaiting_tertiary"}
+            if await self._schedule_third(record):
+                # The gateway task that still holds this request's plaintext
+                # picks the stored ticket up with ``take_next_assignment``;
+                # whichever side settled the pair does not matter.
+                return {"status": "awaiting_tertiary"}
+            current = await self.store.get_verification(record.job_id)
+            return {
+                "status": "completed",
+                "outcome": "inconclusive",
+                "reason": (current.reason if current else None),
+                "faulty_nodes": [],
+            }
+
+        outputs = {
+            record.primary_node_id: primary_hash,
+            record.verification_node_id: record.shadow_output_sha256,
+        }
+        if record.tertiary_output_sha256 is not None and record.tertiary_node_id:
+            outputs[record.tertiary_node_id] = record.tertiary_output_sha256
+        for run in record.extra_runs:
+            run_job_id = run.get("job_id")
+            run_node_id = run.get("node_id")
+            run_digest = run.get("output_sha256")
+            if run_job_id and run_node_id and run_digest:
+                outputs[run_node_id] = run_digest
+        if any(not run.get("output_sha256") for run in record.extra_runs):
+            # An extra execution is still in flight; its receipt is what this
+            # comparison is waiting for.
+            return {"status": "awaiting_extra", "executions": len(outputs)}
+
+        owners, trusted = await self._output_owners(outputs)
+        verdict = resolve_executions(
+            job_id=record.job_id,
+            outputs=outputs,
+            owners=owners,
+            majority_owners=self.settings.verification_majority_owners,
+            eligible_owners=trusted,
+        )
+        if (
+            verdict.status == "inconclusive"
+            and len(outputs) < self.settings.verification_max_executions
+        ):
+            if await self._schedule_extra_execution(record, excluded=outputs):
+                return {
+                    "status": "awaiting_extra",
+                    "executions": len(outputs),
+                    "detail": verdict.detail,
+                }
+            record = await self.store.get_verification(record.job_id) or record
+
+        outcome = await self.record_verification(
+            record.job_id, outputs, model_id=self._verification_model(record)
+        )
+        reason = None
+        if outcome.status == "inconclusive":
+            reason = "owner_majority_not_reached"
         await self.store.update_verification(
             record.job_id,
             status="completed",
             outcome=outcome.status,
             faulty_node_id=(outcome.faulty_nodes[0] if outcome.faulty_nodes else None),
             completed_at=int(self.clock()),
+            reason=reason,
         )
         await self.store.audit(
             "job.verification_completed",
             subject=record.job_id,
             detail={
                 "outcome": outcome.status,
+                "detail": outcome.detail,
                 "faulty_nodes": list(outcome.faulty_nodes),
                 "primary_node_id": record.primary_node_id,
                 "verification_node_id": record.verification_node_id,
+                "tertiary_node_id": record.tertiary_node_id,
+                "extra_executions": len(record.extra_runs),
+                "executions": len(outputs),
             },
         )
         return {
             "status": "completed",
             "outcome": outcome.status,
             "faulty_nodes": list(outcome.faulty_nodes),
+            "detail": outcome.detail,
         }
+
+    async def _output_owners(
+        self, outputs: dict[str, str]
+    ) -> tuple[dict[str, str], set[str]]:
+        """Map nodes to owners and decide which owners may vote (C8/V4).
+
+        An owner that cannot vote is still mapped (so its nodes are never
+        attributed to someone else), but every one of its votes is dropped by
+        the resolver -- including a disagreement, so it cannot be penalised by
+        a majority either. The gate is enforced here, once per owner.
+        """
+        owners: dict[str, str] = {}
+        trusted: set[str] = set()
+        cache: dict[str, bool] = {}
+        for node_id in outputs:
+            node = await self.store.get_node(node_id)
+            owner = (
+                str(node.owner_id) if node is not None and node.owner_id else node_id
+            )
+            owners[node_id] = owner
+            if owner not in cache:
+                cache[owner] = await self._owner_may_vote(owner)
+            if cache[owner]:
+                trusted.add(owner)
+        return owners, trusted
+
+    async def _owner_may_vote(self, owner_id: str) -> bool:
+        if not self.settings.verification_owner_gate_enabled:
+            return True
+        try:
+            allowed, reason = await self.store.owner_verification_eligible(
+                owner_id,
+                min_age_seconds=self.settings.verification_owner_min_age_seconds,
+                at=int(self.clock()),
+            )
+        except Exception:
+            # An unreadable account is not a vote. Failing closed here can only
+            # make a verdict inconclusive, never penalise an honest node.
+            return False
+        if not allowed:
+            await self.store.audit(
+                "verification.owner_ineligible",
+                subject=owner_id,
+                detail={"reason": reason},
+            )
+        return allowed
+
+    def _verification_model(self, record: VerificationRecord) -> str | None:
+        ticket = record.ticket or {}
+        payload = ticket.get("payload", {}) if isinstance(ticket, dict) else {}
+        model = payload.get("model")
+        return str(model) if model else None
+
+    async def take_next_assignment(self, job_id: str) -> dict[str, Any] | None:
+        """Hand out the next scheduled execution once, push or pull.
+
+        Covers the third tie-breaker and every extra execution C8/V2a adds. The
+        status moves under the same call, so two callers cannot both dispatch
+        the same run.
+        """
+        record = await self.store.get_verification(job_id)
+        if record is None:
+            return None
+        if record.status == "third_scheduled":
+            return await self._take_third(record)
+        if record.status != "extra_scheduled":
+            return None
+        for index, run in enumerate(record.extra_runs):
+            if run.get("dispatched"):
+                continue
+            node = await self.store.get_node(run.get("node_id", ""))
+            if node is None or not run.get("ticket") or not run.get("job_id"):
+                await self.store.update_verification(
+                    job_id, status="dispatch_failed", reason="extra_node_gone"
+                )
+                return None
+            lost = await self._dispatch_slot(node, str(run["job_id"]))
+            if lost:
+                await self._lose_verification_sample(job_id, lost)
+                return None
+            extra_runs = [dict(item) for item in record.extra_runs]
+            extra_runs[index] = {**extra_runs[index], "dispatched": True}
+            await self.store.update_verification(
+                job_id, status="extra_dispatched", extra_runs=extra_runs
+            )
+            await self.store.audit(
+                "job.verification_extra_dispatched",
+                subject=job_id,
+                detail={
+                    "verification_job_id": run["job_id"],
+                    "node_id": node.node_id,
+                    "transport": node.transport,
+                    "execution": index + 4,
+                },
+            )
+            return self._assignment(
+                record,
+                node=node,
+                verification_job_id=run["job_id"],
+                ticket=run["ticket"],
+            )
+        return None
+
+    async def take_tertiary_assignment(self, job_id: str) -> dict[str, Any] | None:
+        """Backwards-compatible name for :meth:`take_next_assignment`."""
+        return await self.take_next_assignment(job_id)
+
+    async def _take_third(self, record: VerificationRecord) -> dict[str, Any] | None:
+        if not record.tertiary_ticket or not record.tertiary_job_id:
+            return None
+        node = await self.store.get_node(record.tertiary_node_id or "")
+        if node is None:
+            await self.store.update_verification(
+                record.job_id, status="dispatch_failed", reason="tertiary_node_gone"
+            )
+            return None
+        lost = await self._dispatch_slot(node, record.tertiary_job_id)
+        if lost:
+            await self._lose_verification_sample(record.job_id, lost)
+            return None
+        await self.store.update_verification(record.job_id, status="third_dispatched")
+        await self.store.audit(
+            "job.verification_third_dispatched",
+            subject=record.job_id,
+            detail={
+                "tertiary_job_id": record.tertiary_job_id,
+                "tertiary_node_id": node.node_id,
+                "transport": node.transport,
+            },
+        )
+        return self._assignment(
+            record,
+            node=node,
+            verification_job_id=record.tertiary_job_id,
+            ticket=record.tertiary_ticket,
+        )
+
+    async def _schedule_third(self, record: VerificationRecord) -> bool:
+        """Schedule the tie-breaking execution, or record why it could not run.
+
+        The third run counts against the same daily dispatch cap and the same
+        per-run payout cap as the second, and is paid by the platform like it.
+        Nothing here may raise: the caller is a gateway background task holding
+        a customer's completed request, so a store outage becomes an
+        inconclusive record (nobody penalised) rather than an exception.
+        """
+        now = int(self.clock())
+        try:
+            if not await self._claim_verification_slot(now):
+                await self.store.update_verification(
+                    record.job_id,
+                    status="completed",
+                    outcome="inconclusive",
+                    reason="daily_cap_reached",
+                    completed_at=now,
+                )
+                await self.store.audit(
+                    "job.verification_inconclusive",
+                    subject=record.job_id,
+                    detail={"reason": "daily_cap_reached"},
+                )
+                return False
+
+            job = await self.store.get_job(record.job_id)
+            if job is None:  # pragma: no cover - the caller has the job
+                return False
+            model = await self.store.get_model(job.model)
+            candidates = [
+                self._candidate(node, now=now)
+                for node in await self.store.list_nodes()
+                if node.last_heartbeat is not None
+                and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
+            ]
+            if self.pull is not None:
+                enriched: list[WorkerCandidate] = []
+                for candidate in candidates:
+                    if candidate.transport == "pull":
+                        ready = await self.pull.is_ready(candidate.node_id)
+                        p95, _measured = self.pull.metrics.dispatch_p95(
+                            candidate.node_id
+                        )
+                        candidate = replace(
+                            candidate, parked=ready, dispatch_ms_p95=p95
+                        )
+                    enriched.append(candidate)
+                candidates = enriched
+
+            primary = await self.store.get_node(record.primary_node_id)
+            second = await self.store.get_node(record.verification_node_id)
+            owners = {
+                node.owner_id
+                for node in (primary, second)
+                if node is not None and node.owner_id
+            }
+            # C9/L1: the tie-breaker holds its chosen pull node's park slot too,
+            # or it would be handed to a queue another job already took.
+            candidates = await self._verification_candidates(candidates)
+            tried: set[str] = set()
+            tertiary_job_id = uuid.uuid4().hex
+            while True:
+                selection = select_worker(
+                    candidates,
+                    Requirements(
+                        model=job.model,
+                        vram_gb=model.required_vram_gb if model is not None else None,
+                        via_gateway=True,
+                        verification=True,
+                    ),
+                    now=now,
+                    exclude=frozenset(
+                        {record.primary_node_id, record.verification_node_id}
+                    )
+                    | tried,
+                    exclude_owners=frozenset(owners),
+                )
+                third = await self.store.get_node(selection.worker.node_id)
+                if (
+                    third is None
+                ):  # pragma: no cover - the candidate came from the store
+                    return False
+                blocked = await self._hold_verification_slot(third, tertiary_job_id)
+                if not blocked:
+                    break
+                tried.add(third.node_id)
+            ticket_document, _ticket = self.tickets.issue(
+                job_id=tertiary_job_id,
+                account_id=record.account_id,
+                node_id=third.node_id,
+                model=job.model,
+                worker_public_key=third.session_public_key,
+                confidentiality=Confidentiality(third.confidentiality),
+                max_tokens=job.max_tokens,
+                max_price_micro=job.max_price_micro or 0,
+                now=now,
+                ttl_seconds=int(self.settings.ticket_ttl_seconds),
+            )
+            await self.store.update_verification(
+                record.job_id,
+                status="third_scheduled",
+                tertiary_job_id=tertiary_job_id,
+                tertiary_node_id=third.node_id,
+                tertiary_ticket=ticket_document,
+                reason="primary_verifier_mismatch",
+            )
+            await self.store.audit(
+                "job.verification_third_scheduled",
+                subject=record.job_id,
+                detail={
+                    "tertiary_job_id": tertiary_job_id,
+                    "tertiary_node_id": third.node_id,
+                    "owner_unknown": selection.owner_unknown,
+                },
+            )
+            return True
+        except NoEligibleWorker as exc:
+            reason = (
+                "no_eligible_third_node"
+                if exc.code == "no_eligible_worker"
+                else "no_attested_third_node"
+            )
+            await self.store.update_verification(
+                record.job_id,
+                status="completed",
+                outcome="inconclusive",
+                reason=reason,
+                completed_at=now,
+            )
+            await self.store.audit(
+                "job.verification_inconclusive",
+                subject=record.job_id,
+                detail={"reason": reason, "rejected": exc.details},
+            )
+            return False
+        except Exception as exc:
+            # Redis or the store is down. Fail closed: no third execution, no
+            # penalty, and a reason on the record instead of an exception out of
+            # the gateway's background task.
+            await self.store.audit(
+                "job.verification_inconclusive",
+                subject=record.job_id,
+                detail={
+                    "reason": "verification_store_unavailable",
+                    "error": type(exc).__name__,
+                },
+            )
+            await self.store.update_verification(
+                record.job_id,
+                status="completed",
+                outcome="inconclusive",
+                reason="verification_store_unavailable",
+                completed_at=now,
+            )
+            return False
+
+    async def _schedule_extra_execution(
+        self, record: VerificationRecord, *, excluded: dict[str, str]
+    ) -> bool:
+        """Schedule one more execution while an owner majority is still missing.
+
+        C8/V2a: the first three executions can split 2-1 without the agreeing
+        side owning three distinct owners. Rather than call that inconclusive
+        immediately, ask a node owned by someone new to run the same request,
+        up to ``verification_max_executions`` (5). The extra run is platform
+        paid, counted against ``verification_daily_cap``, and never billed to
+        the customer. Any refusal is inconclusive, never a penalty.
+        """
+        now = int(self.clock())
+        try:
+            job = await self.store.get_job(record.job_id)
+            if job is None:  # pragma: no cover - the caller has the job
+                return False
+            if not await self._claim_verification_slot(now):
+                await self.store.audit(
+                    "job.verification_extra_refused",
+                    subject=record.job_id,
+                    detail={"reason": "daily_cap_reached"},
+                )
+                return False
+            model = await self.store.get_model(job.model)
+            candidates = [
+                self._candidate(node, now=now)
+                for node in await self.store.list_nodes()
+                if node.last_heartbeat is not None
+                and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
+            ]
+            if self.pull is not None:
+                enriched: list[WorkerCandidate] = []
+                for candidate in candidates:
+                    if candidate.transport == "pull":
+                        ready = await self.pull.is_ready(candidate.node_id)
+                        p95, _measured = self.pull.metrics.dispatch_p95(
+                            candidate.node_id
+                        )
+                        candidate = replace(
+                            candidate, parked=ready, dispatch_ms_p95=p95
+                        )
+                    enriched.append(candidate)
+                candidates = enriched
+            used = {
+                record.primary_node_id,
+                record.verification_node_id,
+                record.tertiary_node_id or "",
+                *excluded.keys(),
+            }
+            used_owners: set[str] = set()
+            for node_id in used:
+                node = await self.store.get_node(node_id) if node_id else None
+                if node is not None and node.owner_id:
+                    used_owners.add(str(node.owner_id))
+            # C9/L1: each extra execution holds its pull node's slot as well.
+            candidates = await self._verification_candidates(candidates)
+            tried: set[str] = set()
+            extra_job_id = uuid.uuid4().hex
+            while True:
+                selection = select_worker(
+                    candidates,
+                    Requirements(
+                        model=job.model,
+                        vram_gb=model.required_vram_gb if model is not None else None,
+                        via_gateway=True,
+                        verification=True,
+                    ),
+                    now=now,
+                    exclude=frozenset(used) | tried,
+                    exclude_owners=frozenset(used_owners),
+                )
+                extra = await self.store.get_node(selection.worker.node_id)
+                if (
+                    extra is None
+                ):  # pragma: no cover - the candidate came from the store
+                    return False
+                blocked = await self._hold_verification_slot(extra, extra_job_id)
+                if not blocked:
+                    break
+                tried.add(extra.node_id)
+            ticket_document, _ticket = self.tickets.issue(
+                job_id=extra_job_id,
+                account_id=record.account_id,
+                node_id=extra.node_id,
+                model=job.model,
+                worker_public_key=extra.session_public_key,
+                confidentiality=Confidentiality(extra.confidentiality),
+                max_tokens=job.max_tokens,
+                max_price_micro=job.max_price_micro or 0,
+                now=now,
+                ttl_seconds=int(self.settings.ticket_ttl_seconds),
+            )
+            runs = [dict(run) for run in record.extra_runs]
+            runs.append(
+                {
+                    "job_id": extra_job_id,
+                    "node_id": extra.node_id,
+                    "ticket": ticket_document,
+                    "output_sha256": None,
+                    "dispatched": False,
+                }
+            )
+            await self.store.update_verification(
+                record.job_id,
+                status="extra_scheduled",
+                extra_runs=runs,
+                reason="owner_majority_needs_more_executions",
+            )
+            await self.store.audit(
+                "job.verification_extra_scheduled",
+                subject=record.job_id,
+                detail={
+                    "verification_job_id": extra_job_id,
+                    "node_id": extra.node_id,
+                    "execution": len(runs) + 3,
+                    "owner_unknown": selection.owner_unknown,
+                },
+            )
+            return True
+        except NoEligibleWorker as exc:
+            await self.store.audit(
+                "job.verification_extra_refused",
+                subject=record.job_id,
+                detail={"reason": "no_eligible_extra_node", "rejected": exc.details},
+            )
+            return False
+        except Exception as exc:
+            await self.store.audit(
+                "job.verification_extra_refused",
+                subject=record.job_id,
+                detail={
+                    "reason": "verification_store_unavailable",
+                    "error": type(exc).__name__,
+                },
+            )
+            return False
+
+    # ── known-answer canaries (C8/V2b) ──────────────────────────────────
+
+    async def register_canary_probe(
+        self,
+        *,
+        model_id: str,
+        probe_id: str,
+        messages: list[dict[str, str]],
+        max_tokens: int | None = None,
+    ) -> CanaryProbeRecord:
+        """Record a probe's prompt. Accepted hashes arrive as observations."""
+        probe = CanaryProbeRecord(
+            model_id=model_id,
+            probe_id=probe_id,
+            messages=messages,
+            max_tokens=max_tokens or self.settings.canary_max_tokens,
+            created_at=int(self.clock()),
+        )
+        await self.store.save_canary_probe(probe)
+        return probe
+
+    async def record_canary_observation(
+        self,
+        *,
+        model_id: str,
+        probe_id: str,
+        output_sha256: str,
+        source: str,
+    ) -> dict[str, Any]:
+        """Record one trusted engine's output for a probe (registry ground truth).
+
+        Two *distinct* sources on the same hash confirm the probe. One source
+        leaves it marked ``single_source``: it can still be sent, but a failure
+        is logged and never penalised until a second engine confirms it.
+        """
+        if len(output_sha256) != 64:
+            raise ValidationError(
+                "canary output hash must be sha256", code="bad_canary"
+            )
+        sources = await self.store.add_canary_observation(
+            model_id, probe_id, output_sha256, source
+        )
+        probe = await self.store.get_canary_probe(model_id, probe_id)
+        confirmed = bool(probe and probe.confirmed)
+        await self.store.audit(
+            "canary.observed",
+            subject=f"{model_id}:{probe_id}",
+            detail={
+                "source": source,
+                "sources": sources,
+                "confirmed": confirmed,
+            },
+        )
+        return {
+            "model_id": model_id,
+            "probe_id": probe_id,
+            "output_sha256": output_sha256,
+            "sources": sources,
+            "confirmed": confirmed,
+        }
+
+    async def list_canary_probes(self, model_id: str) -> list[CanaryProbeRecord]:
+        return await self.store.list_canary_probes(model_id)
+
+    async def schedule_canary(
+        self,
+        node_id: str,
+        *,
+        model_id: str | None = None,
+        reason: str = "random",
+    ) -> dict[str, Any] | None:
+        """Queue a canary for a registered node, return its dispatch assignment.
+
+        At registration the first model with a registered probe is used; the
+        background loop covers the rest at random. No probe known for any of the
+        node's models means no canary -- an empty registry must not invent
+        ground truth.
+        """
+        node = await self.store.get_node(node_id)
+        if node is None or node.suspended:
+            return None
+        models = [model_id] if model_id else list(node.models)
+        random.shuffle(models)
+        for candidate in models:
+            chosen, relaxed = await self._select_canary_probe(
+                candidate, node.node_id, confirmed_only=False
+            )
+            if chosen is None:
+                continue
+            if relaxed:
+                await self.store.audit(
+                    "canary.cooldown_relaxed",
+                    subject=node.node_id,
+                    detail={"probe_id": chosen.probe_id, "model": candidate},
+                )
+            return await self._issue_canary_run(
+                node, chosen, attempt=1, parent_job_id=None, reason=reason
+            )
+        return None
+
+    async def _select_canary_probe(
+        self, model_id: str, node_id: str, *, confirmed_only: bool
+    ) -> tuple[CanaryProbeRecord | None, bool]:
+        """Pick a live probe, preferring one not used on this node recently.
+
+        C10/C-PRIV rotation: retired probes are never selected. Within the
+        cooldown window one node is not asked the same probe twice, so a cheater
+        cannot cache one answer (or fingerprint one prompt) and ride it. If the
+        bank is too small to honour the cooldown, the least dishonest option is
+        still to probe: a candidate is reused and the relaxation is audited,
+        because silently skipping the probe would weaken D1's detection bound.
+        """
+        probes = await self.store.list_canary_probes(model_id)
+        pool = [
+            probe
+            for probe in probes
+            if not probe.retired and (probe.confirmed or not confirmed_only)
+        ]
+        if not pool:
+            return None, False
+        cooldown = int(self.settings.canary_probe_cooldown_seconds)
+        if cooldown > 0:
+            since = int(self.clock()) - cooldown
+            recent = await self.store.canary_probe_uses_since(model_id, node_id, since)
+            fresh = [probe for probe in pool if probe.probe_id not in recent]
+            if fresh:
+                return random.choice(fresh), False
+            return random.choice(pool), True
+        return random.choice(pool), False
+
+    async def schedule_conviction_canary(
+        self, node_id: str, *, model_id: str | None, job_id: str
+    ) -> bool:
+        """Queue a known-answer probe because a majority disagreed (C9/L2).
+
+        The conviction rule: three agreeing owners are evidence that a fourth
+        output is wrong, but they can also be three colluding accounts. The
+        strike is therefore withheld until a canary -- accepted by two
+        independent trusted engines -- confirms this node cannot reproduce a
+        known answer. False means no confirmed probe exists for the model, and
+        the caller falls back to the lower-confidence majority strike.
+        """
+        if not model_id:
+            return False
+        node = await self.store.get_node(node_id)
+        if node is None or node.suspended:
+            return False
+        chosen, _relaxed = await self._select_canary_probe(
+            model_id, node.node_id, confirmed_only=True
+        )
+        if chosen is None:
+            return False
+        run = await self._issue_canary_run(
+            node,
+            chosen,
+            attempt=1,
+            parent_job_id=job_id,
+            reason="conviction",
+            require_park=False,
+        )
+        await self.store.audit(
+            "canary.conviction_queued",
+            subject=node_id,
+            detail={
+                "job_id": job_id,
+                "model": model_id,
+                "queued": run is not None,
+            },
+        )
+        return True
+
+    async def _issue_canary_run(
+        self,
+        node: NodeRecord,
+        probe: CanaryProbeRecord,
+        *,
+        attempt: int,
+        parent_job_id: str | None,
+        reason: str,
+        require_park: bool = True,
+    ) -> dict[str, Any] | None:
+        """Save one canary run, reserving its slot when the node is parked.
+
+        ``require_park=False`` (C9/L2) is for a conviction probe: the verdict
+        that queued it is already in, so the run is saved as ``scheduled`` and
+        the periodic dispatch hands it over as soon as the node has a slot.
+        """
+        now = int(self.clock())
+        # K1: a canary takes the same atomic park reservation as a customer
+        # job. Without it the window between "this node is parked" and "push
+        # the handoff" is open, and a worker cycling its park (the normal case
+        # under load, and always at registration) leaves nothing to push into.
+        reserved_park_id: str | None = None
+        if self.pull is not None and node.transport == "pull":
+            park = await self.pull.current_park(node.node_id, raise_on_error=True)
+            if park is None:
+                await self.store.audit(
+                    "canary.deferred",
+                    subject=node.node_id,
+                    detail={"reason": "not_parked", "probe_id": probe.probe_id},
+                )
+                if require_park:
+                    return None
+            else:
+                reserved_park_id = str(park["park_id"])
+        job_id = uuid.uuid4().hex
+        if self.pull is not None and reserved_park_id is not None:
+            ttl = (
+                max(
+                    int(self.settings.ticket_ttl_seconds),
+                    int(self.settings.pull_start_timeout_seconds),
+                )
+                + 30
+            )
+            reserved = await self.pull.reserve_park(
+                node.node_id, reserved_park_id, job_id, ttl
+            )
+            if not reserved:
+                await self.store.audit(
+                    "canary.deferred",
+                    subject=node.node_id,
+                    detail={"reason": "reservation_miss", "probe_id": probe.probe_id},
+                )
+                return None
+        # The ticket's account id is a real account (the node's owner) and every
+        # other field matches a customer/verification ticket: the worker has no
+        # field that says "canary".
+        account_id = str(node.owner_id or "00000000-0000-4000-8000-000000000000")
+        ticket_document, _ticket = self.tickets.issue(
+            job_id=job_id,
+            account_id=account_id,
+            node_id=node.node_id,
+            model=probe.model_id,
+            worker_public_key=node.session_public_key,
+            confidentiality=Confidentiality(node.confidentiality),
+            max_tokens=probe.max_tokens,
+            max_price_micro=0,
+            now=now,
+        )
+        run = CanaryRunRecord(
+            job_id=job_id,
+            node_id=node.node_id,
+            model_id=probe.model_id,
+            probe_id=probe.probe_id,
+            attempt=attempt,
+            parent_job_id=parent_job_id,
+            status="scheduled",
+            ticket=ticket_document,
+            created_at=now,
+        )
+        try:
+            await self.store.save_canary_run(run)
+        except BaseException:
+            if self.pull is not None:
+                await self.pull.release_park_reservation(job_id)
+            raise
+        await self.store.audit(
+            "canary.scheduled",
+            subject=node.node_id,
+            detail={
+                "model": probe.model_id,
+                "probe_id": probe.probe_id,
+                "attempt": attempt,
+                "reason": reason,
+            },
+        )
+        return self._canary_assignment(run, node, probe)
+
+    def _canary_assignment(
+        self, run: CanaryRunRecord, node: NodeRecord, probe: CanaryProbeRecord
+    ) -> dict[str, Any]:
+        """The dispatcher's view. ``plaintext`` never leaves the coordinator."""
+        return {
+            "job_id": run.job_id,
+            "verification_job_id": run.job_id,
+            "node_id": node.node_id,
+            "endpoint": node.endpoint,
+            "transport": node.transport,
+            "worker_public_key": node.session_public_key,
+            "ticket": run.ticket,
+            "plaintext": self._canary_plaintext(probe),
+            "probe_id": probe.probe_id,
+            "model_id": probe.model_id,
+        }
+
+    @staticmethod
+    def _canary_plaintext(probe: CanaryProbeRecord) -> bytes:
+        return crypto.canonical_json(
+            {
+                "model": probe.model_id,
+                "messages": probe.messages,
+                "max_tokens": probe.max_tokens,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "stop": [],
+                "stream": False,
+            }
+        )
+
+    async def take_canary_assignment(self, job_id: str) -> dict[str, Any] | None:
+        """Hand a scheduled canary to the dispatcher exactly once."""
+        run = await self.store.get_canary_run(job_id)
+        if run is None or run.status != "scheduled":
+            return None
+        node = await self.store.get_node(run.node_id)
+        probe = await self.store.get_canary_probe(run.model_id, run.probe_id)
+        if node is None or probe is None:
+            await self.store.update_canary_run(
+                job_id,
+                status="dispatch_failed",
+                reason="canary_node_or_probe_gone",
+                completed_at=int(self.clock()),
+            )
+            return None
+        if self.pull is not None and node.transport == "pull":
+            # A conviction canary may have been queued while the node had no
+            # park; take its slot now, or leave the run scheduled for the next
+            # sweep. Never dispatch into a queue nobody reads (C9/L1).
+            lost = await self._ensure_verification_slot(node, job_id)
+            if lost:
+                await self.store.audit(
+                    "canary.deferred",
+                    subject=node.node_id,
+                    detail={"reason": lost, "job_id": job_id},
+                )
+                return None
+        await self.store.update_canary_run(job_id, status="dispatched")
+        await self.store.audit(
+            "canary.dispatched",
+            subject=node.node_id,
+            detail={
+                "job_id": job_id,
+                "model": run.model_id,
+                "probe_id": run.probe_id,
+                "attempt": run.attempt,
+                "transport": node.transport,
+            },
+        )
+        return self._canary_assignment(run, node, probe)
+
+    async def submit_canary_receipt(self, envelope: SignedEnvelope) -> dict[str, Any]:
+        """Compare a canary receipt with the registry's accepted hash.
+
+        A mismatch is *not* a penalty: it schedules a re-probe with a different
+        canary on the same node. Only a repeated mismatch on a probe confirmed
+        by two independent engines becomes a strike, because there is no majority
+        here that could be gamed. Single-source probes never penalise.
+        """
+        job_id = str(envelope.payload.get("job_id", ""))
+        run = await self.store.get_canary_run(job_id)
+        if run is None:
+            raise NotFoundError("unknown canary job")
+        node = await self.store.get_node(run.node_id)
+        if node is None:
+            raise NotFoundError("the canary node is no longer registered")
+        self._verify_self_signed(envelope, RECEIPT_DOMAIN, node.identity_public_key)
+        digest = envelope.payload.get("output_sha256")
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ReceiptError(
+                "canary receipt is missing output_sha256", code="bad_receipt"
+            )
+        if run.output_sha256 is not None:
+            if not crypto.constant_time_eq(run.output_sha256, digest):
+                raise ConflictError(
+                    "a different canary receipt already exists for this job",
+                    code="duplicate_receipt",
+                )
+            # The same receipt arrives twice: the worker posts it over HTTP and
+            # the gateway also reads it from the frame stream. The verdict is
+            # already recorded; re-running it would schedule a second re-probe
+            # and add strike weight twice, so answer with what is on record.
+            return {
+                "status": "replay",
+                "recorded": run.status,
+                "node_id": node.node_id,
+            }
+        probe = await self.store.get_canary_probe(run.model_id, run.probe_id)
+        now = int(self.clock())
+        if probe is None:  # pragma: no cover - the run was issued from a probe
+            await self.store.update_canary_run(
+                job_id,
+                status="failed",
+                output_sha256=digest,
+                reason="canary_probe_missing",
+                completed_at=now,
+            )
+            return {"status": "failed", "reason": "canary_probe_missing"}
+        if digest in probe.hashes:
+            await self.store.update_canary_run(
+                job_id,
+                status="passed",
+                output_sha256=digest,
+                completed_at=now,
+            )
+            await self.store.audit(
+                "canary.passed",
+                subject=node.node_id,
+                detail={
+                    "job_id": job_id,
+                    "model": run.model_id,
+                    "probe_id": run.probe_id,
+                    "attempt": run.attempt,
+                },
+            )
+            return {"status": "passed", "node_id": node.node_id}
+
+        await self.store.update_canary_run(
+            job_id,
+            status="failed",
+            output_sha256=digest,
+            reason="canary_mismatch",
+            completed_at=now,
+        )
+        await self.store.audit(
+            "canary.failed",
+            subject=node.node_id,
+            detail={
+                "job_id": job_id,
+                "model": run.model_id,
+                "probe_id": run.probe_id,
+                "attempt": run.attempt,
+                "probe_confirmed": probe.confirmed,
+                "probe_sources": probe.sources,
+            },
+        )
+        if not probe.confirmed:
+            await self.store.update_canary_run(job_id, reason="canary_single_source")
+            await self.store.audit(
+                "canary.single_source_unconfirmed",
+                subject=node.node_id,
+                detail={"job_id": job_id, "probe_id": run.probe_id},
+            )
+            return {"status": "single_source", "node_id": node.node_id}
+        if run.attempt < self.settings.canary_reprobe_attempts:
+            replays = [
+                candidate
+                for candidate in await self.store.list_canary_probes(run.model_id)
+                if candidate.confirmed and candidate.probe_id != run.probe_id
+            ]
+            if replays:
+                assignment = await self._issue_canary_run(
+                    node,
+                    random.choice(replays),
+                    attempt=run.attempt + 1,
+                    parent_job_id=run.job_id,
+                    reason="reprobe",
+                )
+                if assignment is None:
+                    # Not parked right now: the periodic loop probes again.
+                    return {"status": "deferred", "node_id": node.node_id}
+                return {
+                    "status": "reprobe",
+                    "node_id": node.node_id,
+                    "assignment": assignment,
+                    "plaintext": assignment["plaintext"],
+                }
+            await self.store.audit(
+                "canary.no_alternate_probe",
+                subject=node.node_id,
+                detail={"job_id": job_id, "model": run.model_id},
+            )
+            return {"status": "no_alternate_probe", "node_id": node.node_id}
+
+        weight = await self._record_verification_failure(
+            node.node_id,
+            kind="canary",
+            reason="canary_mismatch",
+            job_id=run.job_id,
+            model_id=run.model_id,
+        )
+        await self.store.update_canary_run(
+            job_id, status="confirmed", reason="repeated_canary_failure"
+        )
+        await self.store.audit(
+            "canary.confirmed_failure",
+            subject=node.node_id,
+            detail={
+                "job_id": job_id,
+                "model": run.model_id,
+                "probe_id": run.probe_id,
+                "attempts": run.attempt,
+                "strike_weight": round(weight, 3),
+            },
+        )
+        return {
+            "status": "confirmed",
+            "node_id": node.node_id,
+            "model": run.model_id,
+            "strike_weight": round(weight, 3),
+        }
+
+    async def fail_canary(self, job_id: str, reason: str) -> None:
+        """Record a canary that could not be run. Never a penalty for the node."""
+        run = await self.store.get_canary_run(job_id)
+        if run is None or run.status in (
+            "passed",
+            "failed",
+            "confirmed",
+            "dispatch_failed",
+        ):
+            return
+        await self.store.update_canary_run(
+            job_id,
+            status="dispatch_failed",
+            reason=reason,
+            completed_at=int(self.clock()),
+        )
+        if self.pull is not None:
+            await self.pull.release_park_reservation(job_id)
+        await self.store.audit(
+            "canary.dispatch_failed",
+            subject=run.node_id,
+            detail={"job_id": job_id, "reason": reason},
+        )
 
     async def _note_undispatched_verification(self, job_id: str) -> None:
         """Mark a sampled job that finished without a verification run.
@@ -914,12 +2778,19 @@ class Coordinator:
         record = await self.store.get_verification(job_id)
         if record is None or record.status == "completed":
             return
-        await self.store.update_verification(job_id, status="dispatch_failed")
+        # C6b/Part 3: a sample that never completes is a lost sample, recorded
+        # with why. It is terminal (the coverage report counts it, the sweep
+        # does not retry it) and it penalizes neither node.
+        await self.store.update_verification(
+            job_id, status="dispatch_failed", reason=reason[:48]
+        )
         await self.store.audit(
             "job.verification_failed",
             subject=job_id,
             detail={"reason": reason[:300]},
         )
+        # C9/L1: the sample is over, so its hold on the verifier's slot is too.
+        await self._release_verification_slots(record)
 
     # ── Redis failure signalling (the paths fail closed; say so) ───────────
 
@@ -970,10 +2841,70 @@ class Coordinator:
             written += 1
         return written
 
+    async def mark_dispatched(self, job_id: str) -> bool:
+        """Record that the job left the coordinator. Exactly once.
+
+        Called at the two points that actually dispatch: the gateway just before
+        the first encrypted byte goes to a worker, and the direct route just
+        before the ticket is returned to the SDK client. After this returns
+        True the job may never be abandoned — a crash this side of settlement
+        is the sweep's business, because the worker may already be running it.
+        """
+        return await self.store.mark_dispatched(job_id, int(self.clock()))
+
+    async def abandon_placement(self, job_id: str, reason: str) -> bool:
+        """Fail a job that never left the coordinator, and release its hold.
+
+        Placement creates the hold and the job before the gateway verifies the
+        ticket and the worker endpoint. If any of that fails (a ticket-store
+        outage, a mismatched worker key, a missing endpoint) the request is
+        answered with an error, so the job must not sit `placed` with a hold
+        until the 900 s sweep: the customer's available balance would be
+        reduced for a request that never ran.
+
+        Idempotent, and **only** reachable before dispatch. ``dispatched_at`` is
+        the authority (K2), not the caller's position in the code: it is set
+        atomically before the first byte leaves the coordinator, so a job that
+        the worker may already be running can never have its hold released and
+        be marked failed here. Such a job is left for the TTL sweep, which
+        expires it and frees the hold once the worker has provably not reported.
+        """
+        job = await self.store.get_job(job_id)
+        if job is None or job.status != JobStatus.PLACED.value:
+            return False
+        if job.dispatched_at is not None:
+            return False
+        if self.pull is not None and job.node_id:
+            # The placement reserved this worker's slot (C7/B3); a request that
+            # never left the coordinator must give it back at once.
+            await self.pull.release_park_reservation(job_id)
+        await self.store.release_hold(job_id)
+        await self.store.mark_job(job_id, status=JobStatus.FAILED.value)
+        await self.store.audit(
+            "job.abandoned",
+            actor="coordinator",
+            subject=job_id,
+            detail={"reason": reason},
+        )
+        logger.warning("abandoned placement %s before dispatch (%s)", job_id, reason)
+        return True
+
     async def expire_stale_jobs(self) -> list[str]:
         """Fail jobs whose worker never reported and release their holds."""
         await self.flush_redis_failures()
         expired = await self.store.expire_stale_jobs(JOB_TTL_SECONDS)
+        if self.pull is not None:
+            # An expired job can no longer be claimed; give its park slot back
+            # instead of waiting for the reservation TTL (C7/B3).
+            for job_id in expired:
+                await self.pull.release_park_reservation(job_id)
+            # Durable backstop for the per-claim watch task: a claimed pull job
+            # that never started fails early on whichever replica sweeps.
+            for job_id in await self.pull.stale_unstarted(
+                self.settings.pull_start_timeout_seconds
+            ):
+                if await self.fail_pull_job(job_id, "pull_start_timeout"):
+                    expired.append(job_id)
         if expired:
             await self.store.audit(
                 "job.expired",
@@ -991,7 +2922,21 @@ class Coordinator:
         )
 
     @staticmethod
-    def _candidate(node: NodeRecord) -> WorkerCandidate:
+    def _candidate(node: NodeRecord, *, now: int) -> WorkerCandidate:
+        """Map a stored node to a placement candidate.
+
+        Health is **server-derived** (C2/P2): a heartbeat the coordinator
+        received within the timeout, not the ``relay_reachable`` value the
+        worker put in that heartbeat. A worker cannot make itself schedulable
+        or unschedulable by claiming a relay fact the coordinator never
+        verified; ``Nodes.healthy`` remains in the table for operators and old
+        rows, but it is not an input here. Pull nodes add a separate readiness
+        bit (the current park key), checked at selection and again at claim.
+        """
+        healthy = (
+            node.last_heartbeat is not None
+            and now - int(node.last_heartbeat) <= HEARTBEAT_TIMEOUT_SECONDS
+        )
         return WorkerCandidate(
             node_id=node.node_id,
             owner_id=node.owner_id or "",
@@ -1003,11 +2948,14 @@ class Coordinator:
             reputation=node.reputation,
             load=node.load,
             latency_ms_p95=node.latency_ms_p95,
-            healthy=node.healthy,
+            healthy=healthy,
             suspended=node.suspended,
             confidentiality=Confidentiality(node.confidentiality),
             attestation_expires_at=node.attestation_expires_at,
             attestation_verdict=node.attestation_verdict,
+            endpoint=node.endpoint,
+            transport=node.transport,
+            dispatch_ms_p95=None,
         )
 
     # ── node registry ──────────────────────────────────────────────────────
@@ -1029,6 +2977,11 @@ class Coordinator:
                 :24
             ]
         )
+        # Read the previous registration first: the node id is derived from the
+        # identity key, so a re-registration updates the same row, and a
+        # transport change is exactly the event an operator must be able to see
+        # afterwards. The signature covers this field like every other.
+        existing = await self.store.get_node(node_id)
         node = NodeRecord(
             node_id=node_id,
             owner_id=auth.account_id,
@@ -1044,14 +2997,35 @@ class Coordinator:
             confidentiality=payload.confidentiality.value,
             software_version=payload.software_version,
             endpoint=payload.endpoint,
+            transport=payload.transport,
         )
         await self.store.register_node(node)
+        if existing is not None and existing.transport != node.transport:
+            await self.store.audit(
+                "node.transport_changed",
+                actor=auth.account_id,
+                subject=node_id,
+                detail={"from": existing.transport, "to": node.transport},
+            )
         await self.store.audit(
             "node.registered",
             actor=auth.account_id,
             subject=node_id,
-            detail={"confidentiality": node.confidentiality, "models": payload.models},
+            detail={
+                "confidentiality": node.confidentiality,
+                "models": payload.models,
+                "transport": node.transport,
+            },
         )
+        # C8/V2b: a newly registered node is canaried at registration, before
+        # its first customer job, when ground truth exists for one of its
+        # models. Best effort: an empty registry (the normal case until the
+        # operator runs scripts/canary_register.py) schedules nothing, and a
+        # failure here must never fail a registration.
+        try:
+            await self.schedule_canary(node_id, reason="registration")
+        except Exception:
+            logger.warning("registration canary for %s could not be scheduled", node_id)
         return NodeRegistrationResponse(
             node_id=node_id,
             identity_key_id=node.identity_key_id,
@@ -1077,14 +3051,598 @@ class Coordinator:
         load = min(
             1.0, payload.queue_depth / max(1, self.settings.max_worker_concurrency)
         )
+        # ``relay_reachable`` is accepted for compatibility and deliberately
+        # ignored: it is a client claim, and health is derived by the
+        # coordinator from heartbeat age (see _candidate). The stored column is
+        # kept true so old readers see a stable value rather than a worker's
+        # self-report.
         await self.store.update_node_heartbeat(
             node.node_id,
             load=load,
-            healthy=payload.relay_reachable,
+            healthy=True,
             at=int(self.clock()),
             endpoint="",
         )
         return {"node_id": node.node_id, "acknowledged_at": int(self.clock())}
+
+    # ── pull transport (C3) ──────────────────────────────────────────────
+
+    async def authorize_pull(
+        self, auth: AuthContext, envelope: SignedEnvelope
+    ) -> tuple[PullRequestPayload, NodeRecord]:
+        """Worker key **and** signature over tcdn-ai/pull/v1, then spend a nonce.
+
+        Order is deliberate: a leaked API key alone reaches the node lookup and
+        the owner check, never a park; a signature from another node's key is
+        refused by the key id; the nonce is spent only after both, so an
+        unauthenticated caller cannot burn a legitimate nonce.
+        """
+        self.require_scope(auth, "worker")
+        payload = parse_signed_payload(PullRequestPayload, envelope)
+        node = await self.store.get_node(payload.node_id)
+        if node is None:
+            raise NotFoundError("unknown node")
+        if not node.owner_id or node.owner_id != auth.account_id:
+            raise AuthorizationError("node belongs to a different account")
+        self._verify_self_signed(envelope, PULL_DOMAIN, node.identity_public_key)
+        now = int(self.clock())
+        if abs(now - int(payload.sent_at)) > self.settings.pull_clock_skew_seconds:
+            raise ValidationError(
+                "pull request is outside the allowed clock skew",
+                code="stale_pull_request",
+            )
+        if payload.wait_seconds > self.settings.pull_wait_max_seconds:
+            raise ValidationError(
+                "wait_seconds exceeds this deployment's maximum",
+                code="invalid_wait",
+                details={"limit": self.settings.pull_wait_max_seconds},
+            )
+        if self.pull is None:
+            raise UnavailableError(
+                "pull transport is not configured on this coordinator",
+                code="pull_store_unavailable",
+                details={"retry_after": 2},
+            )
+        if not await self.pull.consume_nonce(payload.node_id, payload.park_nonce):
+            raise ConflictError(
+                "this park nonce was already used", code="pull_nonce_replayed"
+            )
+        return payload, node
+
+    @staticmethod
+    def _verification_claim_node(record: VerificationRecord, job_id: str) -> str:
+        """The node a verification id was handed to, whichever run it is."""
+        if job_id == record.tertiary_job_id:
+            return str(record.tertiary_node_id or "")
+        return str(record.verification_node_id or "")
+
+    @staticmethod
+    def _claim_is_live(target: ClaimTarget, node_id: str) -> bool:
+        """Is this a live verification run or canary handed to ``node_id``?
+
+        A verification run has no job row (never billed, never settles), so the
+        start-ack and frame upload cannot lean on ``ai_jobs``. The verification
+        record plus the node it was assigned to is the authority; requiring a
+        job row made every pull-transport sample 404 at pull-start, which the
+        S-c soak measured as zero completed comparisons.
+        """
+        if target.node_id != node_id:
+            return False
+        if target.kind == "verification":
+            return target.status in {"dispatched", "third_dispatched"}
+        if target.kind == "canary":
+            # K1: a canary has no verification row either. Its start-ack must
+            # pass the same proof as any other handoff, or the worker's frames
+            # are refused and the canary can never produce evidence.
+            return target.status in {"scheduled", "dispatched"}
+        return False
+
+    async def claim_pull_job(
+        self,
+        node_id: str,
+        job_id: str,
+        sealed: dict[str, Any],
+        *,
+        verification: bool = False,
+    ) -> bool:
+        """DB claim first, then enqueue on the queue the current park reads.
+
+        The dispatch marker is set before the sealed envelope can reach Redis,
+        so the existing abandon path already refuses this job (K2). If the
+        enqueue fails the job fails **early**: the hold is released, the job is
+        terminal, and no second worker is ever offered it.
+
+        A verification run has no job row — no hold, never billed, never
+        settles — so it is claimed against its verification record instead, and
+        never sets a dispatch marker or starts a start-watch task. What the
+        worker receives is the same sealed envelope either way.
+        """
+        if self.pull is None:
+            raise UnavailableError(
+                "pull transport is not configured on this coordinator",
+                code="pull_store_unavailable",
+                details={"retry_after": 2},
+            )
+        job: JobRecord | None = None
+        reservation: tuple[str, str] | None = None
+        canary_run: CanaryRunRecord | None = None
+        if verification:
+            record = await self.store.get_verification_by_shadow(job_id)
+            if record is None:
+                # C8/V2b: a canary rides the verification transport but has no
+                # verification row, so the claim must accept the canary run it
+                # was issued from. Without this branch every canary dispatch
+                # failed as ``canary_transport_failed`` and no canary could
+                # ever produce evidence.
+                canary_run = await self.store.get_canary_run(job_id)
+                if (
+                    canary_run is None
+                    or canary_run.status not in {"scheduled", "dispatched"}
+                    or canary_run.node_id != node_id
+                ):
+                    return False
+                # K1: the schedule took the park slot; the claim must be for
+                # that reservation, exactly as a customer claim is.
+                reservation = await self.pull.park_reservation(node_id)
+                if reservation is None or reservation[0] != job_id:
+                    return False
+            elif (
+                record.status not in {"dispatched", "third_dispatched"}
+                or self._verification_claim_node(record, job_id) != node_id
+            ):
+                return False
+        else:
+            job = await self.store.get_job(job_id)
+            if job is None or job.status != JobStatus.PLACED.value:
+                return False
+            if job.node_id != node_id:
+                return False
+            if job.dispatched_at is not None:
+                return False
+            # The placement took this worker's slot for this job; without the
+            # reservation the job was never placed on it (C7/B3). Two jobs can
+            # therefore never be handed to one parked worker.
+            reservation = await self.pull.park_reservation(node_id)
+            if reservation is None:
+                reason = "reservation_missing"
+            elif reservation[0] != job_id:
+                reason = "reserved_by_other"
+            else:
+                reason = ""
+            if reason:
+                await self.store.audit(
+                    "pull.claim_miss",
+                    actor="coordinator",
+                    subject=job_id,
+                    detail={"reason": reason, "node_id": node_id},
+                )
+                # This job will never be delivered to that worker, so fail it
+                # here instead of leaving it placed for the start watchdog: the
+                # watchdog would fire 30 s later and strike a node that never
+                # received it (C7/B3, measured at 50 clients).
+                await self.fail_pull_job(job_id, f"pull_claim_miss_{reason}")
+                return False
+        node = await self.store.get_node(node_id)
+        if node is None or node.transport != "pull":
+            return False
+        try:
+            park = await self.pull.current_park(node_id, raise_on_error=True)
+        except UnavailableError:
+            # The store died before the DB claim, so nothing was dispatched.
+            # Fail the job now rather than leaving its hold to the 900 s sweep.
+            await self.fail_pull_job(job_id, "pull_store_unavailable")
+            raise
+        if park is None:
+            # The park expired or was replaced between selection and claim.
+            # Re-read once, then give up: never dispatch into a dead queue.
+            self.pull.metrics.record_claim_miss()
+            await self.store.audit(
+                "pull.claim_miss",
+                actor="coordinator",
+                subject=job_id,
+                detail={"reason": "park_ended", "node_id": node_id},
+            )
+            # The park ended before the worker claimed it: a lifetime race, not
+            # a worker fault, so no start-window strike (C7/B3).
+            await self.fail_pull_job(job_id, "pull_claim_miss_park_ended")
+            return False
+        if verification and canary_run is None and node.transport == "pull":
+            # C9/L1: a sample is handed over only against the slot its own
+            # scheduling held. Without that check a verification could be
+            # pushed into a park another job reserved.
+            held = await self.pull.park_reservation(node_id)
+            if held is None or held[0] != job_id:
+                self.pull.metrics.record_claim_miss()
+                await self.store.audit(
+                    "pull.claim_miss",
+                    actor="coordinator",
+                    subject=job_id,
+                    detail={
+                        "reason": "verification_reservation_missing",
+                        "node_id": node_id,
+                    },
+                )
+                return False
+            reservation = held
+        if reservation is not None and str(park.get("park_id") or "") != reservation[1]:
+            # The node re-parked after this job reserved its previous park, so
+            # the queue this job would push to no longer exists.
+            self.pull.metrics.record_claim_miss()
+            await self.store.audit(
+                "pull.claim_miss",
+                actor="coordinator",
+                subject=job_id,
+                detail={"reason": "park_replaced", "node_id": node_id},
+            )
+            await self.fail_pull_job(job_id, "pull_claim_miss_park_replaced")
+            return False
+        if not verification and not await self.store.mark_dispatched(
+            job_id, int(self.clock())
+        ):
+            return False
+        # The proof the worker presents in its start-ack and frame upload. It is
+        # random per handoff, so a stale id from an earlier job is useless.
+        claim_id = secrets.token_hex(16)
+        try:
+            pushed = await self.pull.push(park, job_id, sealed, claim_id)
+        except Exception:
+            if not verification:
+                await self.fail_pull_job(job_id, "pull_handoff_failed")
+            raise
+        if not pushed:
+            # The park ended between the key read and the enqueue: the job was
+            # never offered to anyone, so it fails early and its hold is free.
+            if canary_run is not None:
+                await self.pull.release_park_reservation(job_id)
+            elif not verification:
+                await self.fail_pull_job(job_id, "pull_park_ended")
+            return False
+        if canary_run is not None:
+            # The handoff is on the wire; the run is no longer claimable and a
+            # missing receipt is a transport failure, not a pass. Give the
+            # slot back now: a canary is one execution, like a job.
+            await self.store.update_canary_run(job_id, status="dispatched")
+            await self.pull.release_park_reservation(job_id)
+            return True
+        if verification:
+            # Nothing to watch: a verification id has no job row to fail. The
+            # worker holds the handoff, so the slot is no longer ours (C9/L1).
+            if canary_run is None:
+                await self.pull.release_park_reservation(job_id)
+            return True
+        # The handoff is delivered: the park the reservation named has been
+        # consumed by this worker, so the slot is no longer "held for this
+        # job". Releasing here (rather than only at the job's end) removes
+        # every way a settled, failed or abandoned job could strand a worker
+        # for the reservation TTL (C7/B3).
+        await self.pull.release_park_reservation(job_id)
+        task = asyncio.create_task(self._watch_pull_start(job_id))
+        self._pull_watch_tasks.add(task)
+        task.add_done_callback(self._pull_watch_tasks.discard)
+        return True
+
+    async def mark_pull_started(self, job_id: str, claim_id: str) -> bool:
+        """Record start for a handoff the caller proved it owns (G3)."""
+        if self.pull is None:
+            return False
+        return await self.pull.mark_started(job_id, claim_id=claim_id) is not None
+
+    async def _verified_pull_claim(
+        self, auth: AuthContext, envelope: SignedEnvelope, job_id: str
+    ) -> tuple[PullStartPayload, Any]:
+        """Verify worker key, node signature over the claim, and the claim id.
+
+        Order: scope, payload shape, node/owner, signature, then the claim
+        record. A leaked API key alone never reaches the claim; a signature from
+        another node is refused on the key id; only the node that received this
+        exact handoff can present its random ``claim_id``.
+        """
+        self.require_scope(auth, "worker")
+        payload = parse_signed_payload(PullStartPayload, envelope)
+        if payload.job_id != job_id:
+            raise ValidationError(
+                "pull proof does not match the path job", code="job_mismatch"
+            )
+        node = await self.store.get_node(payload.node_id)
+        if node is None:
+            raise NotFoundError("unknown node")
+        if not node.owner_id or node.owner_id != auth.account_id:
+            raise AuthorizationError("node belongs to a different account")
+        self._verify_self_signed(envelope, PULL_START_DOMAIN, node.identity_public_key)
+        if self.pull is None:
+            raise UnavailableError(
+                "pull transport is not configured on this coordinator",
+                code="pull_store_unavailable",
+                details={"retry_after": 2},
+            )
+        target = await self.store.resolve_claim_target(job_id)
+        if target is None or (
+            target.kind != "job" and not self._claim_is_live(target, payload.node_id)
+        ):
+            raise NotFoundError("unknown job")
+        if target.kind == "job" and target.node_id != payload.node_id:
+            raise AuthorizationError(
+                "this job was not assigned to that node", code="claim_node_mismatch"
+            )
+        claim = await self.pull.claim_record(job_id)
+        if claim is None:
+            # An early failure forgets the claim, so a proof presented after it
+            # must read as "this job is over", not "try again with a new id".
+            if target.kind == "job" and target.status in {
+                JobStatus.FAILED.value,
+                JobStatus.EXPIRED.value,
+                JobStatus.SETTLED.value,
+            }:
+                raise ReceiptError("job is no longer startable", code="job_failed")
+            raise ConflictError("the pull claim has expired", code="pull_claim_expired")
+        if (
+            str(claim.get("node_id") or "") != payload.node_id
+            or str(claim.get("claim_id") or "") != payload.claim_id
+        ):
+            raise AuthorizationError(
+                "claim proof does not match this handoff", code="bad_claim_proof"
+            )
+        return payload, target
+
+    async def ack_pull_started(
+        self, auth: AuthContext, job_id: str, envelope: SignedEnvelope
+    ) -> dict[str, Any]:
+        """The worker has the job and is about to execute it (G3).
+
+        Idempotent for the same proof (a retried ack is a no-op), refused for a
+        terminal job: an ack after an early failure cannot resurrect it.
+        """
+        payload, target = await self._verified_pull_claim(auth, envelope, job_id)
+        if target.kind == "job" and target.status in {
+            JobStatus.FAILED.value,
+            JobStatus.EXPIRED.value,
+            JobStatus.SETTLED.value,
+        }:
+            raise ReceiptError("job is no longer startable", code="job_failed")
+        already_started = await self.pull.started(job_id)
+        accepted = await self.mark_pull_started(job_id, payload.claim_id)
+        if not accepted:
+            raise ConflictError(
+                "the pull claim changed before the start could be recorded",
+                code="pull_claim_expired",
+            )
+        return {
+            "job_id": job_id,
+            "acknowledged_at": int(self.clock()),
+            "claim_id": payload.claim_id,
+            "already_started": already_started,
+        }
+
+    async def authorize_pull_upload(
+        self,
+        auth: AuthContext,
+        job_id: str,
+        *,
+        node_id: str,
+        claim_id: str,
+        sent_at: int,
+        signature: str,
+    ) -> JobRecord | None:
+        """Header-based claim proof for a streaming frame upload (F1).
+
+        The body is the frame stream, so the proof travels in headers and signs
+        the same ``{node_id, job_id, claim_id, sent_at}`` document as the
+        start-ack. The job must be dispatched and already started by this node.
+        """
+        self.require_scope(auth, "worker")
+        now = int(self.clock())
+        if abs(now - int(sent_at)) > self.settings.pull_clock_skew_seconds:
+            raise ValidationError(
+                "pull upload proof is outside the allowed clock skew",
+                code="stale_pull_request",
+            )
+        node = await self.store.get_node(node_id)
+        if node is None:
+            raise NotFoundError("unknown node")
+        if not node.owner_id or node.owner_id != auth.account_id:
+            raise AuthorizationError("node belongs to a different account")
+        payload = {
+            "node_id": node_id,
+            "job_id": job_id,
+            "claim_id": claim_id,
+            "sent_at": int(sent_at),
+        }
+        if not crypto.verify(
+            PULL_START_DOMAIN, payload, signature, node.identity_public_key
+        ):
+            raise AuthorizationError(
+                "upload proof signature verification failed", code="bad_signature"
+            )
+        if self.pull is None or self.pull_frames is None:
+            raise UnavailableError(
+                "pull transport is not configured on this coordinator",
+                code="pull_store_unavailable",
+                details={"retry_after": 2},
+            )
+        target = await self.store.resolve_claim_target(job_id)
+        if target is None or (
+            target.kind != "job" and not self._claim_is_live(target, node_id)
+        ):
+            raise NotFoundError("unknown job")
+        if target.kind == "job" and target.node_id != node_id:
+            raise AuthorizationError(
+                "this job was not assigned to that node", code="claim_node_mismatch"
+            )
+        if target.kind == "job" and target.status in {
+            JobStatus.FAILED.value,
+            JobStatus.EXPIRED.value,
+            JobStatus.SETTLED.value,
+        }:
+            raise ReceiptError("job is no longer uploadable", code="job_failed")
+        claim = await self.pull.claim_record(job_id)
+        if claim is None:
+            raise ConflictError("the pull claim has expired", code="pull_claim_expired")
+        if (
+            str(claim.get("node_id") or "") != node_id
+            or str(claim.get("claim_id") or "") != claim_id
+        ):
+            raise AuthorizationError(
+                "claim proof does not match this handoff", code="bad_claim_proof"
+            )
+        if not await self.pull.started(job_id):
+            # F1: an upload before the start-ack is indistinguishable from an
+            # upload for a handoff the node never received.
+            raise ConflictError(
+                "pull job has not been started", code="pull_not_started"
+            )
+        # Nothing reads the record: the proof only authorizes the stream, and
+        # re-reading the job here would make a customer upload cost one round
+        # trip more than a verification's -- the same tell, one route over.
+        return None
+
+    async def fail_pull_from_node(
+        self, auth: AuthContext, job_id: str, envelope: SignedEnvelope
+    ) -> dict[str, Any]:
+        """The node that owns the claim reports it cannot run the job.
+
+        Same proof as the start-ack, so one operator cannot fail another's job.
+        """
+        _payload, job = await self._verified_pull_claim(auth, envelope, job_id)
+        if job.status in {
+            JobStatus.FAILED.value,
+            JobStatus.EXPIRED.value,
+            JobStatus.SETTLED.value,
+        }:
+            raise ReceiptError("job is no longer fail-able", code="job_failed")
+        failed = await self.fail_pull_job(job_id, "pull_worker_failed")
+        if not failed:
+            # A dispatched job is not "placed" any more, so the early-fail path
+            # refuses it; the worker still says it will not run it, so its slot
+            # must be free now (C7/B3). The job itself is left to the watchdog
+            # and the sweep, which is what billing already does.
+            if self.pull is not None:
+                await self.pull.release_park_reservation(job_id)
+            raise ConflictError(
+                "the job could not be failed from its current state",
+                code="job_not_failable",
+            )
+        return {"job_id": job_id, "failed": True}
+
+    async def _watch_pull_start(self, job_id: str) -> None:
+        await asyncio.sleep(self.settings.pull_start_timeout_seconds)
+        if self.pull is None:
+            return
+        if await self.pull.started(job_id):
+            return
+        await self.fail_pull_job(job_id, "pull_start_timeout")
+
+    async def fail_pull_job(self, job_id: str, reason: str) -> bool:
+        """Terminal early failure for a claimed pull job that never started.
+
+        Mirrors the push path's billing rule: a completion that never arrived is
+        never billed. Unlike the push path, the hold is released immediately
+        instead of at the 900 s sweep, because a pull handoff has a short,
+        explicit start window.
+        """
+        job = await self.store.get_job(job_id)
+        if job is None or job.status != JobStatus.PLACED.value:
+            if self.pull is not None:
+                # It is already terminal somewhere else; the slot is still
+                # this job's until it is given back, and the call is idempotent.
+                await self.pull.release_park_reservation(job_id)
+            return False
+        if self.pull is not None:
+            await self.pull.release_park_reservation(job_id)
+        await self.store.release_hold(job_id)
+        await self.store.mark_job(job_id, status=JobStatus.FAILED.value)
+        await self.store.audit(
+            "pull.early_fail",
+            actor="coordinator",
+            subject=job_id,
+            detail={"reason": reason, "node_id": job.node_id},
+        )
+        if reason == "pull_start_timeout" and job.node_id:
+            # Before forget(): the proof (delivery marker + claim record) is
+            # what decides the strike, and forget() deletes the claim record.
+            await self._strike_delivered_start_timeout(job)
+        if self.pull is not None:
+            self.pull.metrics.record_early_fail()
+            await self.pull.forget(job_id)
+        logger.warning("pull job %s failed early (%s)", job_id, reason)
+        return True
+
+    async def _strike_delivered_start_timeout(self, job: JobRecord) -> int:
+        """Strike a start-window miss only when the worker proved it took the job.
+
+        C8/W2: a start timeout has several causes that are not the worker's --
+        a park that expired between selection and handoff, a reservation race, a
+        coordinator restart. A strike now requires *delivery* (the worker's park
+        popped this exact handoff) and the claim record agreeing on node and
+        claim id. Anything weaker is audited and never counts, so a coordinator
+        race cannot back a node off, let alone suspend it.
+        """
+        if self.pull is None:
+            return 0
+        delivery = await self.pull.delivery(job.job_id)
+        claim = await self.pull.claim_record(job.job_id)
+        proven = bool(
+            delivery
+            and claim
+            and delivery.get("node_id") == job.node_id
+            and claim.get("node_id") == job.node_id
+            and delivery.get("claim_id") == claim.get("claim_id")
+        )
+        await self.store.audit(
+            "pull.start_timeout_strike" if proven else "pull.start_timeout_no_strike",
+            actor="coordinator",
+            subject=job.job_id,
+            detail={
+                "node_id": job.node_id,
+                "delivered": delivery is not None,
+                "claim_known": claim is not None,
+            },
+        )
+        if not proven:
+            return 0
+        return await self._record_pull_strike(job.node_id)
+
+    async def _record_pull_strike(self, node_id: str) -> int:
+        """Back off a pull node that keeps missing the start window (G4).
+
+        Reuses the existing suspension machinery: ``store.penalize_node(...
+        suspend=True)`` sets the persisted ``suspended`` flag that placement
+        and the admin health counts already honour, so a suspended pull node is
+        reported exactly like a suspended push node and needs an operator to
+        clear. Below the threshold the suppression is a Redis backoff key, so
+        it applies across replicas and expires without a restart.
+        """
+        if self.pull is None:
+            return 0
+        strikes = await self.pull.register_strike(node_id)
+        if strikes <= 0:
+            return 0
+        threshold = self.settings.pull_strike_suspend_threshold
+        if strikes >= threshold:
+            await self.store.penalize_node(node_id, reputation_delta=-10, suspend=True)
+            await self.store.audit(
+                "pull.node_suspended",
+                actor="coordinator",
+                subject=node_id,
+                detail={"strikes": strikes},
+            )
+            logger.warning(
+                "pull node %s suspended after %d start-window failures",
+                node_id,
+                strikes,
+            )
+            return strikes
+        delay = min(
+            self.settings.pull_strike_backoff_base_seconds * (2 ** (strikes - 1)),
+            self.settings.pull_strike_backoff_max_seconds,
+        )
+        await self.pull.begin_backoff(node_id, delay)
+        await self.store.audit(
+            "pull.backoff",
+            actor="coordinator",
+            subject=node_id,
+            detail={"strikes": strikes, "backoff_seconds": int(delay)},
+        )
+        return strikes
 
     async def attest(self, auth: AuthContext, envelope: SignedEnvelope) -> dict:
         self.require_scope(auth, "worker")
@@ -1136,7 +3694,9 @@ class Coordinator:
 
     # ── receipts and settlement ────────────────────────────────────────────
 
-    async def submit_receipt(self, envelope: SignedEnvelope) -> SettlementResponse:
+    async def submit_receipt(
+        self, envelope: SignedEnvelope
+    ) -> SettlementResponse | VerificationReceiptResponse | dict[str, Any]:
         payload = envelope.payload
         node_id = payload.get("node_id")
         if not isinstance(node_id, str):
@@ -1166,11 +3726,55 @@ class Coordinator:
             raise ReceiptError("receipt is missing job_id")
         job = await self.store.get_job(job_id)
         if job is None:
+            # A verification run's receipt arrives on this route too: the wire
+            # must not tell the run apart from a customer job (C9/X4), so the
+            # coordinator, not the worker, decides which ledger it belongs to.
+            # A shadow id has no ``ai_jobs`` row, only a verification record.
+            if await self.store.get_verification_by_shadow(job_id) is not None:
+                return VerificationReceiptResponse(
+                    **await self.submit_verification_receipt(envelope)
+                )
+            # A known-answer probe is a run on this transport too, with no
+            # customer row either -- the source of the C10/Z2 soak's remaining
+            # 7 `404 unknown_job` lines. It is acknowledged but *not* consumed
+            # here: the canary's verdict can schedule a re-probe with the
+            # plaintext, which only the gateway holding this run's stream can
+            # dispatch. The frame path is authoritative for it, exactly as it
+            # is for a verification run that arrives over the same wire.
+            canary_run = await self.store.get_canary_run(job_id)
+            if canary_run is not None:
+                # A run id is not a capability. The signature check above only
+                # proves *a* registered node sent this; the run belongs to the
+                # node it was scheduled on, and a foreign acknowledgement would
+                # mark it consumed so the real node's delivery is reported as a
+                # replay and its answer never reaches the frame path.
+                if canary_run.node_id != node.node_id:
+                    raise ReceiptError(
+                        "canary receipt is from a node that was not assigned this run",
+                        code="receipt_node_mismatch",
+                    )
+                # Acknowledge the first delivery and mark the run so the same
+                # receipt arriving a second time (worker HTTP post + gateway
+                # frame read) is reported as a replay instead of being
+                # processed twice. The run's output hash stays untouched here,
+                # so the frame path remains authoritative for the verdict.
+                if canary_run.reason == "http_acknowledged":
+                    return {
+                        "status": "replay",
+                        "recorded": canary_run.status,
+                        "node_id": canary_run.node_id,
+                    }
+                await self.store.update_canary_run(job_id, reason="http_acknowledged")
+                return {"status": "accepted", "deferred": "frame_stream"}
             raise NotFoundError("unknown job")
         await self._note_undispatched_verification(job_id)
         if job.status == "settled":
             await self._reconcile_verification(job_id)
             return self._settlement_response(job, "already settled")
+        if job.status in {"failed", "expired"}:
+            # Terminal before any receipt: a pull handoff that failed early (or
+            # a job the sweep expired) must never settle on a late receipt.
+            raise ReceiptError("job is no longer settleable", code="job_failed")
         if job.node_id != node.node_id:
             raise ReceiptError(
                 "receipt is from a node that was not assigned this job",
@@ -1299,6 +3903,24 @@ class Coordinator:
                 job, "measured; awaiting the worker receipt"
             )
         if job.status == "settled":
+            if job.via_gateway and measurement.completion_tokens != job.output_tokens:
+                # The receipt settled before this count existed (the bounded
+                # window closed, or a gateway held its measurement until the
+                # handoff finished). The charge is not rewritten — money moves
+                # only through a refund — but an operator must see that the
+                # billed output and the measured output disagree.
+                await self.store.flag_job_for_review(
+                    job.job_id, "gateway_measured_after_settlement"
+                )
+                await self.store.audit(
+                    "job.billing_review",
+                    subject=job.job_id,
+                    detail={
+                        "reason": "gateway_measured_after_settlement",
+                        "charged_output_tokens": job.output_tokens,
+                        "gateway_measured_output_tokens": measurement.completion_tokens,
+                    },
+                )
             return self._settlement_response(job, "already settled")
         return await self._reconcile_and_settle(job, receipt)
 
@@ -1384,8 +4006,73 @@ class Coordinator:
             input_tokens * job.input_micro_per_mtok, MICRO_PER_MTOK
         ) + ceil_div(output_tokens * job.output_micro_per_mtok, MICRO_PER_MTOK)
 
+    @staticmethod
+    def _deferred_settlement(job: JobRecord, window: float) -> SettlementResponse:
+        """Receipt recorded; settlement waits, out of band, for the measurement."""
+        return SettlementResponse(
+            job_id=job.job_id,
+            status=JobStatus.RUNNING,
+            billable_input_tokens=0,
+            billable_output_tokens=0,
+            total_micro=0,
+            compute_micro=0,
+            seeder_micro=0,
+            platform_micro=0,
+            reason=(
+                "receipt_recorded; awaiting the gateway measurement "
+                f"(settles at zero output after {window:g}s without one)"
+            ),
+        )
+
+    def _settle_unmeasured_after_window(
+        self, job_id: str, window: float
+    ) -> asyncio.Task[None]:
+        """Close the R9 window without holding the request that opened it.
+
+        The wait has to be out of band. A pull worker posts its receipt *inside*
+        its frame upload and only then sends the final frame the gateway needs to
+        measure, so sleeping in the receipt request would block the very request
+        that produces the measurement — and starve the gateway's idle timer into
+        failing the job (observed as ten lane failures).
+
+        Any replica may own this task: settlement is idempotent and re-checks the
+        job, so the measurement path, the terminal paths and a sweep all win over
+        it. A process that dies before the window closes leaves the job to the
+        TTL sweep, which releases the hold — still zero billed.
+        """
+        task = asyncio.create_task(self._settle_unmeasured_later(job_id, window))
+        self._background_settles.add(task)
+        task.add_done_callback(self._background_settles.discard)
+        return task
+
+    async def _settle_unmeasured_later(self, job_id: str, window: float) -> None:
+        try:
+            await asyncio.sleep(window)
+            job = await self.store.get_job(job_id)
+            if job is None or job.status in {"settled", "failed", "expired"}:
+                return
+            if await self.store.get_gateway_measurement(job_id) is not None:
+                # The measurement landed; its own path settles (or has settled).
+                return
+            receipt_doc = job.receipt or await self.store.get_receipt(job_id)
+            if receipt_doc is None:
+                return
+            await self._reconcile_and_settle(
+                job, ReceiptPayload(**receipt_doc["payload"]), allow_wait=False
+            )
+        except asyncio.CancelledError:  # pragma: no cover - process teardown
+            raise
+        except Exception:
+            # Nothing here may fail a request: the worst case is that the job is
+            # left to the sweep, which bills nothing.
+            logger.exception("deferred settlement failed for job %s", job_id)
+
     async def _reconcile_and_settle(
-        self, job: JobRecord, receipt: ReceiptPayload | None
+        self,
+        job: JobRecord,
+        receipt: ReceiptPayload | None,
+        *,
+        allow_wait: bool = True,
     ) -> SettlementResponse:
         """Bill the job from the WORKER'S SIGNED RECEIPT.
 
@@ -1432,12 +4119,41 @@ class Coordinator:
         # recorded, not charged). This is the authority the ack must never have:
         # the ack is client-supplied, the measurement is not (no HTTP route).
         measurement = await self.store.get_gateway_measurement(job.job_id)
+        window = float(self.settings.gateway_measurement_wait_seconds)
+        if (
+            measurement is None
+            and job.via_gateway
+            and self.settings.gateway_billing_authority
+            and allow_wait
+            and window > 0
+        ):
+            # R9: the receipt may legitimately beat the gateway's own count to
+            # the database (the gateway measures at handoff, the worker posts
+            # its receipt as soon as it finishes). Record the receipt and settle
+            # out of band: the measurement settles the job when it lands, and
+            # this task closes the window at zero output if it never does. Never
+            # sleep here — a pull worker's receipt is posted inside the upload
+            # that still owes the gateway its frames.
+            self._settle_unmeasured_after_window(job.job_id, window)
+            return self._deferred_settlement(job, window)
         overclaim = False
         if self.settings.gateway_billing_authority and measurement is not None:
             gateway_input = int(measurement.get("prompt_tokens", 0) or 0)
             gateway_output = int(measurement.get("completion_tokens", 0) or 0)
             gateway_total = self._cost(job, gateway_input, gateway_output)
             tolerance = self.settings.gateway_token_tolerance_pct
+            if job.via_gateway and billed_output > gateway_output:
+                # R9: for a job whose plaintext went through the gateway, the
+                # output it delivered is the exact ceiling on billable output —
+                # not a tolerance band. A token frame it never streamed is
+                # output it never measured, and the claim for it is an overclaim
+                # however small. Input keeps the tolerance comparison below: a
+                # chat-template offset is a counting difference, not a missing
+                # delivery.
+                billed_output = gateway_output
+                total = self._cost(job, billed_input, billed_output)
+                overclaim = True
+                review_reason = review_reason or "node_overclaim"
             if total > gateway_total + (gateway_total * tolerance // 100):
                 billed_input, billed_output, total = (
                     gateway_input,
@@ -1452,6 +4168,23 @@ class Coordinator:
                 # an under-claiming engine is a correctness signal about the
                 # node, not a reason to charge the customer more.
                 review_reason = review_reason or "node_receipt_underclaim"
+        elif job.via_gateway and self.settings.gateway_billing_authority:
+            # R9: the bounded window closed with no measurement at all — the
+            # gateway streamed zero frames, so there is no delivered output to
+            # bill. Charging the receipt's output here was the bypass: a pull
+            # worker could forge a receipt for an answer nobody received. The
+            # input is still bounded by what was placed, exactly as direct mode
+            # bounds it, and the hold is released by the settlement below.
+            placed_input = int(job.prompt_tokens_estimate or 0)
+            tolerance = self.settings.gateway_token_tolerance_pct
+            if placed_input > 0 and receipt.input_tokens > placed_input + (
+                placed_input * tolerance // 100
+            ):
+                billed_input = placed_input
+            billed_output = 0
+            total = self._cost(job, billed_input, 0)
+            overclaim = True
+            review_reason = review_reason or "gateway_output_unmeasured"
         else:
             # R-08: direct (non-gateway) placements have no coordinator
             # measurement of the OUTPUT — the plaintext never comes back through
@@ -1496,6 +4229,8 @@ class Coordinator:
             # reservation without a ledger entry (there is no split of zero).
             await self.store.mark_job(job.job_id, status="settled")
             await self.store.release_hold(job.job_id)
+            if self.pull is not None:
+                await self.pull.release_park_reservation(job.job_id)
             await self.store.audit(
                 "job.settled",
                 subject=job.job_id,
@@ -1512,6 +4247,9 @@ class Coordinator:
             total_micro=total,
             dispute_reason=None,
         )
+        if self.pull is not None:
+            # The worker is free the moment its receipt settles (C7/B3).
+            await self.pull.release_park_reservation(job.job_id)
         if review_reason:
             await self.store.flag_job_for_review(job.job_id, review_reason)
             await self.store.audit(
@@ -1536,7 +4274,15 @@ class Coordinator:
                 "compute_micro": job.compute_micro,
                 "seeder_micro": job.seeder_micro,
                 "platform_micro": job.platform_micro,
-                "billed_from": "gateway_measurement" if overclaim else "worker_receipt",
+                "billed_from": (
+                    "gateway_measurement"
+                    if overclaim and measurement is not None
+                    else (
+                        "gateway_measurement_absent"
+                        if overclaim and job.via_gateway
+                        else "worker_receipt"
+                    )
+                ),
             },
         )
         await self._account_node_billing(
@@ -2166,33 +4912,154 @@ class Coordinator:
         return self.verification.decide(job_id)
 
     async def record_verification(
-        self, job_id: str, outputs: dict[str, str]
+        self, job_id: str, outputs: dict[str, str], *, model_id: str | None = None
     ) -> VerificationOutcome:
-        """Resolve independent executions; penalise and possibly suspend the faulty node.
+        """Resolve independent executions; a majority of three owners penalises.
 
-        This records the *resolution* of a sampled job. Scheduling the second
-        execution is `_schedule_verification` (placement hands out a second
-        signed ticket for a different operator) and dispatch is the gateway's,
-        the only party holding the plaintext. Two executions that disagree have
-        no majority, so `resolve_executions` returns ``inconclusive`` and nobody
-        is penalised — exact-hash comparison cannot attribute a near-miss.
+        C8/V2: exact-hash comparison still cannot attribute a near-miss, but it
+        can now attribute a *contradiction* without letting two independent
+        cheaters forge a majority. ``resolve_executions`` requires three
+        distinct owners on the agreeing hash, so the C7 shape (A and B forge
+        the same text, C is honest) is inconclusive and C keeps its reputation.
+
+        A confirmed failure is one strike, not a suspension: the strike weight
+        decays and a single verdict can never suspend (``_record_verification_failure``).
         """
-        outcome = resolve_executions(job_id=job_id, outputs=outputs)
+        owners, trusted = await self._output_owners(outputs)
+        outcome = resolve_executions(
+            job_id=job_id,
+            outputs=outputs,
+            owners=owners,
+            majority_owners=self.settings.verification_majority_owners,
+            eligible_owners=trusted,
+        )
         for node_id in outcome.faulty_nodes:
-            await self.store.penalize_node(node_id, reputation_delta=-20, suspend=False)
+            # C9/L2: a majority convicts, a canary confirms. The strike is
+            # withheld while the known-answer probe is queued, because the
+            # three agreeing owners may be three accounts of one operator; only
+            # a confirmed canary mismatch (two trusted engines) can prove this
+            # node's output wrong. A model with no confirmed probe keeps the
+            # lower-confidence majority strike.
+            if await self.schedule_conviction_canary(
+                node_id, model_id=model_id, job_id=job_id
+            ):
+                await self.store.audit(
+                    "node.verification_conviction_pending",
+                    subject=node_id,
+                    detail={"job_id": job_id, "model": model_id},
+                )
+                continue
+            await self._record_verification_failure(
+                node_id,
+                kind="majority",
+                reason="output_mismatch",
+                job_id=job_id,
+                model_id=model_id,
+            )
+        return outcome
+
+    async def _record_verification_failure(
+        self,
+        node_id: str,
+        *,
+        kind: str,
+        reason: str,
+        job_id: str | None = None,
+        model_id: str | None = None,
+    ) -> float:
+        """Record one confirmed failure as a decaying strike (C8/V2c).
+
+        Three properties, each a knob with a default:
+
+        * a strike never suspends by itself -- suspension needs
+          ``verification_strike_suspend_threshold`` (3) confirmed failures
+          inside the clean-history window;
+        * a strike's weight halves every ``verification_strike_decay_seconds``
+          (1 day) and rows older than ``verification_clean_history_seconds``
+          (7 days) are forgotten, so a clean node starts from zero. The weight
+          is reported in the audit, never used as the suspension gate: a sum of
+          decayed weights can never reach a whole threshold unless every strike
+          lands in the same second (measured: three strikes one second apart
+          weigh 2.99998), which made the threshold unreachable in practice;
+        * the reputation taken is bounded per UTC day by
+          ``verification_reputation_daily_cap`` (40), so a burst cannot zero a
+          node in one run.
+
+        Returns the decayed weight after this strike (for tests and the soak
+        report); nothing here raises on a store error -- a penalty is evidence,
+        and losing it must not crash a completed customer job.
+        """
+        settings = self.settings
+        now = int(self.clock())
+        day_start = now - (now % 86_400)
+        floor = now - settings.verification_clean_history_seconds
+        try:
+            history = await self.store.list_verification_penalties(node_id, since=floor)
+            used_today = sum(
+                row.reputation_delta for row in history if row.created_at >= day_start
+            )
+            # ``used_today`` is <= 0 (only losses are recorded); the budget is
+            # what is left of the daily cap.
+            budget = max(0, settings.verification_reputation_daily_cap + used_today)
+            delta = -min(settings.verification_reputation_penalty, budget)
+            penalty = await self.store.record_verification_penalty(
+                VerificationPenaltyRecord(
+                    node_id=node_id,
+                    kind=kind,
+                    reason=reason,
+                    reputation_delta=delta,
+                    model_id=model_id,
+                    job_id=job_id,
+                    created_at=now,
+                )
+            )
+            if delta:
+                await self.store.penalize_node(
+                    node_id, reputation_delta=delta, suspend=False
+                )
+            decay = max(1.0, float(settings.verification_strike_decay_seconds))
+            weight = 0.5 ** ((now - penalty.created_at) / decay)
+            for row in history:
+                weight += 0.5 ** ((now - row.created_at) / decay)
             await self.store.audit(
                 "node.verification_failed",
                 subject=node_id,
-                detail={"job_id": job_id, "detail": outcome.detail},
+                detail={
+                    "kind": kind,
+                    "reason": reason,
+                    "job_id": job_id,
+                    "model": model_id,
+                    "reputation_delta": delta,
+                    "strike_count": len(history) + 1,
+                    "strike_weight": round(weight, 3),
+                },
             )
-        if outcome.faulty_nodes and len(outcome.faulty_nodes) >= 2:
-            # Two independent mismatches against one worker is enough evidence to
-            # stop routing to it pending review.
-            for node_id in outcome.faulty_nodes:
+            strikes = len(history) + 1
+            if strikes >= settings.verification_strike_suspend_threshold:
                 await self.store.penalize_node(
                     node_id, reputation_delta=0, suspend=True
                 )
-        return outcome
+                await self.store.hold_node_for_review(
+                    node_id,
+                    f"{strikes} confirmed verification failures "
+                    f"(strike weight {weight:.2f})",
+                )
+                await self.store.audit(
+                    "node.verification_suspended",
+                    subject=node_id,
+                    detail={
+                        "kind": kind,
+                        "strike_count": strikes,
+                        "strike_weight": round(weight, 3),
+                        "threshold": settings.verification_strike_suspend_threshold,
+                    },
+                )
+            return weight
+        except Exception:
+            logger.exception(
+                "verification penalty for %s could not be recorded", node_id
+            )
+            return 0.0
 
     # ── coordinator keys ───────────────────────────────────────────────────
 

@@ -19,6 +19,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -86,6 +87,9 @@ CREATE TABLE IF NOT EXISTS ai_nodes (
     suspended BOOLEAN NOT NULL DEFAULT FALSE,
     software_version VARCHAR(32),
     endpoint TEXT,
+    -- How the coordinator reaches the node: 'push' (dial the endpoint) or
+    -- 'pull' (the node parks a request; C3). Default keeps old rows push.
+    transport VARCHAR(16) NOT NULL DEFAULT 'push',
     last_heartbeat BIGINT,
     settled_jobs INTEGER NOT NULL DEFAULT 0,
     overclaim_events INTEGER NOT NULL DEFAULT 0,
@@ -127,6 +131,25 @@ CREATE TABLE IF NOT EXISTS ai_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_ai_jobs_account ON ai_jobs(account_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ai_jobs_status ON ai_jobs(status);
+-- Canonical tokenizer shadow measurements (Phase B2). Nullable on purpose: a
+-- job placed before these columns existed, or for a model with no verified
+-- profile, has no canonical count, and "unknown" must never read as zero.
+-- They are recorded next to the billing numbers and never feed back into them.
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS tokenizer_id TEXT;
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS profile_hash TEXT;
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_prompt_tokens INTEGER;
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_output_tokens INTEGER;
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_delta_prompt INTEGER;
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS shadow_delta_output INTEGER;
+CREATE INDEX IF NOT EXISTS idx_ai_jobs_tokenizer ON ai_jobs(tokenizer_id, profile_hash);
+-- K2: the authoritative record that a job left the coordinator. NULL means the
+-- job never reached a worker and may be abandoned; set once, atomically, before
+-- the first byte is sent (gateway) or before the ticket is returned (direct).
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMP WITH TIME ZONE;
+-- C10/R9: whether this job's plaintext passed through the coordinator's own
+-- gateway, and so whether the gateway's measurement is the output authority.
+-- A direct/SDK placement has no such measurement and keeps the receipt.
+ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS via_gateway BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS ai_holds (
     job_id VARCHAR(64) PRIMARY KEY,
@@ -284,6 +307,22 @@ CREATE TABLE IF NOT EXISTS ai_verifications (
 -- (idempotent, and cheap enough to run on every start).
 ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS ticket JSONB;
 ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS shadow_output_sha256 CHAR(64);
+-- V2: a disagreement between the primary and the verifier escalates to a third
+-- execution on a node distinct by node id AND owner. Kept beside the second
+-- run so the comparison reads one row, and nullable because a job that agrees
+-- (or has no eligible third node) never has one.
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS tertiary_job_id VARCHAR(64);
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS tertiary_node_id VARCHAR(64);
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS tertiary_ticket JSONB;
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS tertiary_output_sha256 CHAR(64);
+--: Why the record ended the way it did (inconclusive reason, or the skip
+--: reason for a non-deterministic request). NULL on the ordinary paths.
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS reason VARCHAR(48);
+--: True when pairing had to exclude by node id only because a chosen node has
+--: no owner_id. Recorded rather than assumed away.
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS owner_unknown BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_verifications_tertiary
+    ON ai_verifications (tertiary_job_id) WHERE tertiary_job_id IS NOT NULL;
 
 -- Billing-integrity columns on ai_nodes (node overclaim review). A database
 -- created before them keeps its rows and gains the columns empty.
@@ -291,6 +330,11 @@ ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS settled_jobs INTEGER NOT NULL DEFA
 ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS overclaim_events INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS mismatch_events INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS review_reason TEXT;
+-- Transport is a new registration field (C2/P1). Old rows are push nodes,
+-- which is exactly what they behaved as before the column existed.
+ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS transport VARCHAR(16) NOT NULL DEFAULT 'push';
+--: C10/D1: persisted canary schedule, so a restart does not reset it.
+ALTER TABLE ai_nodes ADD COLUMN IF NOT EXISTS canary_next_due BIGINT;
 
 -- The receipt table gained the 'gateway' kind. An older database has the
 -- two-value CHECK, so it is replaced (the constraint is named, not implicit).
@@ -337,6 +381,83 @@ CREATE TABLE IF NOT EXISTS ai_checkouts (
 );
 CREATE INDEX IF NOT EXISTS ai_checkouts_account_idx
     ON ai_checkouts (account_id, created_at DESC);
+
+-- C8/V2: executions beyond the tertiary tie-breaker. One JSON array so the
+-- comparison reads every run of a sampled job together; entries are
+-- {job_id, node_id, ticket, output_sha256}.
+ALTER TABLE ai_verifications ADD COLUMN IF NOT EXISTS extra_runs JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+-- C8/V2b: known-answer canaries. ``hashes`` maps an accepted output SHA-256 to
+-- the independent trusted engine ids that produced it; a probe is confirmed
+-- only when one hash has two distinct sources.
+CREATE TABLE IF NOT EXISTS ai_canary_probes (
+    model_id VARCHAR(128) NOT NULL,
+    probe_id VARCHAR(32) NOT NULL,
+    messages JSONB NOT NULL,
+    max_tokens INTEGER NOT NULL,
+    hashes JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    PRIMARY KEY (model_id, probe_id)
+);
+CREATE TABLE IF NOT EXISTS ai_canary_runs (
+    job_id VARCHAR(64) PRIMARY KEY,
+    node_id VARCHAR(64) NOT NULL,
+    model_id VARCHAR(128) NOT NULL,
+    probe_id VARCHAR(32) NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    parent_job_id VARCHAR(64),
+    status VARCHAR(24) NOT NULL,
+    ticket JSONB,
+    output_sha256 CHAR(64),
+    reason VARCHAR(64),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    completed_at TIMESTAMP WITH TIME ZONE
+);
+CREATE INDEX IF NOT EXISTS idx_ai_canary_runs_node
+    ON ai_canary_runs(node_id, created_at DESC);
+
+-- C10/C-PRIV: rotation. A retired probe stays in the registry (historical runs
+-- still resolve) but is never selected again; ``use_count`` makes reuse visible.
+ALTER TABLE ai_canary_probes ADD COLUMN IF NOT EXISTS retired BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ai_canary_probes ADD COLUMN IF NOT EXISTS use_count INTEGER NOT NULL DEFAULT 0;
+-- One row per (probe, node, use). Selection reads the recent window to enforce
+-- a per-node cooldown, so the same probe is not asked twice in a row.
+CREATE TABLE IF NOT EXISTS ai_canary_probe_uses (
+    id BIGSERIAL PRIMARY KEY,
+    model_id VARCHAR(128) NOT NULL,
+    probe_id VARCHAR(32) NOT NULL,
+    node_id VARCHAR(64) NOT NULL,
+    used_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+-- The table may exist from an earlier C-PRIV build without its key.
+ALTER TABLE ai_canary_probe_uses ADD COLUMN IF NOT EXISTS id BIGSERIAL;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'ai_canary_probe_uses'::regclass AND contype = 'p'
+    ) THEN
+        ALTER TABLE ai_canary_probe_uses ADD PRIMARY KEY (id);
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_ai_canary_probe_uses_node
+    ON ai_canary_probe_uses(model_id, node_id, used_at DESC);
+
+-- C8/V2c: one row per confirmed failure (a strike). A strike's weight decays
+-- with age, so the suspension decision reads timestamps instead of a counter;
+-- the daily reputation cap is the sum of ``reputation_delta`` for today.
+CREATE TABLE IF NOT EXISTS ai_verification_penalties (
+    id BIGSERIAL PRIMARY KEY,
+    node_id VARCHAR(64) NOT NULL,
+    kind VARCHAR(24) NOT NULL,
+    model_id VARCHAR(128),
+    job_id VARCHAR(64),
+    reason VARCHAR(64) NOT NULL,
+    reputation_delta INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ai_verification_penalties_node
+    ON ai_verification_penalties(node_id, created_at DESC);
 """
 
 
@@ -385,6 +506,8 @@ class NodeRecord:
     suspended: bool = False
     software_version: str = "0.1.0"
     endpoint: str = ""
+    #: `push` or `pull`; see models.WorkerRegistrationPayload.transport.
+    transport: str = "push"
     last_heartbeat: int | None = None
     # Billing-integrity counters. ``settled_jobs`` is the denominator, so one
     # bad job on a busy node cannot trip the review threshold on its own.
@@ -393,6 +516,9 @@ class NodeRecord:
     mismatch_events: int = 0
     #: Set when the node is under review: pending payouts are held, not paid.
     review_reason: str | None = None
+    #: Epoch seconds when the deterministic sweep next probes this node
+    #: (C10/D1). ``None`` means never scheduled yet: probe it first.
+    canary_next_due: int | None = None
 
     @property
     def overclaim_rate_pct(self) -> int:
@@ -408,6 +534,21 @@ class NodeRecord:
     @property
     def key_attestation_ref(self) -> str | None:
         return self.attestation_ref
+
+
+@dataclass
+class ClaimTarget:
+    """Which record a pull claim names, and who it was handed to (C10/X4).
+
+    ``kind`` is ``job`` (a customer job), ``verification`` (a sampled run) or
+    ``canary`` (a known-answer probe). The node is the one the claim was handed
+    to, already resolved for the tertiary and extra verification runs, so the
+    caller never has to know which record had to be read to answer.
+    """
+
+    kind: str
+    node_id: str
+    status: str
 
 
 @dataclass
@@ -438,6 +579,13 @@ class JobRecord:
     created_at: int = 0
     settled_at: int | None = None
     dispute_reason: str | None = None
+    #: Epoch seconds at first dispatch; ``None`` until the job leaves the
+    #: coordinator. Abandonment is refused once this is set.
+    dispatched_at: int | None = None
+    #: True when the coordinator's gateway held this job's plaintext, so the
+    #: gateway's own count of the delivered output bounds what may be billed
+    #: (C10/R9). A direct/SDK placement is billed from the worker receipt.
+    via_gateway: bool = False
     receipt: dict[str, Any] | None = None
     ack: dict[str, Any] | None = None
 
@@ -471,6 +619,19 @@ class VerificationRecord:
     #: Output hash the verification node reported. Stored as soon as it arrives
     #: so the comparison does not depend on which of the two runs finishes first.
     shadow_output_sha256: str | None = None
+    #: The third execution, scheduled only when the first two disagree.
+    tertiary_job_id: str | None = None
+    tertiary_node_id: str | None = None
+    tertiary_ticket: dict[str, Any] | None = None
+    tertiary_output_sha256: str | None = None
+    #: Why this record is inconclusive, or why a sampled job was not run.
+    reason: str | None = None
+    #: Pairing fell back to node-id-only exclusion because a node had no owner.
+    owner_unknown: bool = False
+    #: Executions after the tertiary tie-breaker (C8/V2a). Each entry is
+    #: ``{job_id, node_id, ticket, output_sha256}``; the owner majority may need
+    #: up to five executions when the first three split 2-1.
+    extra_runs: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -489,6 +650,72 @@ class ModelRecord:
     effective_from: int = 0
     launch_pricing: bool = True
     history: list[tuple[int, int, int]] = field(default_factory=list)
+
+
+@dataclass
+class CanaryProbeRecord:
+    """A known-answer probe and the output hashes trusted engines accepted.
+
+    ``hashes`` maps an output SHA-256 to the ids of the independent trusted
+    engines that produced it. A probe is *confirmed* only when one accepted
+    hash has at least two distinct sources; until then a failure is recorded
+    but never penalised (C8/V2b).
+    """
+
+    model_id: str
+    probe_id: str
+    messages: list[dict[str, str]]
+    max_tokens: int = 16
+    hashes: dict[str, list[str]] = field(default_factory=dict)
+    created_at: int = 0
+    #: C10/C-PRIV rotation: a retired probe stays in the registry for history
+    #: but is never selected again. ``use_count`` is how often it was issued.
+    retired: bool = False
+    use_count: int = 0
+
+    @property
+    def sources(self) -> int:
+        return max((len(ids) for ids in self.hashes.values()), default=0)
+
+    @property
+    def confirmed(self) -> bool:
+        return self.sources >= 2
+
+
+@dataclass
+class CanaryRunRecord:
+    """One canary execution on one node (C8/V2b).
+
+    ``attempt`` counts repeated probes after a failure. A first failure only
+    schedules a re-probe with a *different* canary; only a repeated failure on
+    a confirmed probe becomes a strike.
+    """
+
+    job_id: str
+    node_id: str
+    model_id: str
+    probe_id: str
+    attempt: int = 1
+    parent_job_id: str | None = None
+    status: str = "scheduled"
+    ticket: dict[str, Any] | None = None
+    output_sha256: str | None = None
+    reason: str | None = None
+    created_at: int = 0
+    completed_at: int | None = None
+
+
+@dataclass
+class VerificationPenaltyRecord:
+    """A confirmed failure (strike) and the reputation it actually took."""
+
+    node_id: str
+    kind: str
+    reason: str
+    reputation_delta: int = 0
+    model_id: str | None = None
+    job_id: str | None = None
+    created_at: int = 0
 
 
 class Store(Protocol):
@@ -535,11 +762,21 @@ class Store(Protocol):
     async def hold_node_for_review(self, node_id: str, reason: str) -> NodeRecord:
         """Suspend the node and hold its pending payouts until an operator clears it."""
 
+    async def set_canary_due(self, node_id: str, due: int | None) -> None:
+        """Persist when the next scheduled known-answer probe is due (C10/D1).
+
+        Without this the sweep picked nodes at random each interval, so a
+        cheater could go many intervals unprobed; with it every node has its
+        own due time that survives a coordinator restart.
+        """
+
     async def get_gateway_measurement(self, job_id: str) -> dict | None: ...
 
     async def create_job(self, job: JobRecord) -> None: ...
 
     async def get_job(self, job_id: str) -> JobRecord | None: ...
+
+    async def resolve_claim_target(self, job_id: str) -> ClaimTarget | None: ...
 
     async def list_jobs(self, account_id: str, limit: int = 100) -> list[JobRecord]: ...
 
@@ -578,7 +815,48 @@ class Store(Protocol):
         self, verification_job_id: str
     ) -> VerificationRecord | None: ...
 
+    async def verification_coverage(self) -> dict[str, Any]: ...
+
     async def update_verification(self, job_id: str, **fields: Any) -> None: ...
+
+    async def save_canary_probe(self, probe: CanaryProbeRecord) -> None: ...
+
+    async def get_canary_probe(
+        self, model_id: str, probe_id: str
+    ) -> CanaryProbeRecord | None: ...
+
+    async def list_canary_probes(self, model_id: str) -> list[CanaryProbeRecord]: ...
+
+    async def add_canary_observation(
+        self, model_id: str, probe_id: str, output_sha256: str, source: str
+    ) -> int: ...
+    async def canary_probe_uses_since(
+        self, model_id: str, node_id: str, since: int
+    ) -> set[str]: ...
+    async def set_canary_probe_retired(
+        self, model_id: str, probe_id: str, retired: bool
+    ) -> None: ...
+    async def save_canary_run(self, run: CanaryRunRecord) -> None: ...
+
+    async def get_canary_run(self, job_id: str) -> CanaryRunRecord | None: ...
+
+    async def update_canary_run(self, job_id: str, **fields: Any) -> None: ...
+
+    async def list_canary_runs(
+        self,
+        *,
+        status: str | None = None,
+        node_id: str | None = None,
+        limit: int = 100,
+    ) -> list[CanaryRunRecord]: ...
+
+    async def record_verification_penalty(
+        self, penalty: VerificationPenaltyRecord
+    ) -> VerificationPenaltyRecord: ...
+
+    async def list_verification_penalties(
+        self, node_id: str, *, since: int = 0, limit: int = 1000
+    ) -> list[VerificationPenaltyRecord]: ...
 
     async def save_receipt(
         self, job_id: str, kind: str, node_id: str, body: dict
@@ -599,6 +877,24 @@ class Store(Protocol):
     ) -> JobRecord: ...
 
     async def mark_job(self, job_id: str, **fields: Any) -> None: ...
+
+    async def mark_dispatched(self, job_id: str, at: int) -> bool: ...
+
+    async def record_shadow_prompt(
+        self,
+        job_id: str,
+        *,
+        tokenizer_id: str,
+        profile_hash: str,
+        prompt_tokens: int,
+        delta_prompt: int,
+    ) -> None: ...
+
+    async def record_shadow_output(
+        self, job_id: str, *, output_tokens: int, delta_output: int
+    ) -> None: ...
+
+    async def shadow_tokenizer_report(self) -> dict[str, Any]: ...
 
     async def flag_job_for_review(self, job_id: str, reason: str) -> None: ...
 
@@ -724,6 +1020,10 @@ class Store(Protocol):
         """
         ...
 
+    async def owner_verification_eligible(
+        self, owner_id: str, *, min_age_seconds: int, at: int
+    ) -> tuple[bool, str]: ...
+
     async def save_transfer_receipt(self, record: dict[str, Any]) -> None: ...
 
     async def transfer_receipts(self, since: int) -> list[dict[str, Any]]: ...
@@ -767,7 +1067,14 @@ class MemoryStore:
         self.signup_grants: dict[str, dict[str, Any]] = {}
         self.verified_accounts: set[str] = set()
         self.account_emails: dict[str, str] = {}
+        #: C8/V4: owner ids the Sybil tests declare ineligible to vote.
+        self.unverified_owners: set[str] = set()
         self.verifications: dict[str, VerificationRecord] = {}
+        self.canary_probes: dict[tuple[str, str], CanaryProbeRecord] = {}
+        self.canary_runs: dict[str, CanaryRunRecord] = {}
+        #: (model_id, probe_id, node_id, used_at) for cooldown selection.
+        self.canary_probe_uses: list[tuple[str, str, str, int]] = []
+        self.verification_penalties: list[VerificationPenaltyRecord] = []
         self.transfers: list[dict] = []
         self.payouts: list[dict] = []
         self.controls: dict[str, dict[str, Any]] = {}
@@ -775,6 +1082,7 @@ class MemoryStore:
         self.audit_log: list[dict] = []
         self.attestations: list[dict] = []
         self.price_locks: dict[str, int] = {}
+        self.shadow: dict[str, dict[str, Any]] = {}
 
     async def init(self) -> None:
         return None
@@ -884,11 +1192,44 @@ class MemoryStore:
         node.review_reason = reason
         return node
 
+    async def set_canary_due(self, node_id: str, due: int | None) -> None:
+        node = self.nodes.get(node_id)
+        if node is None:
+            raise NotFoundError("unknown node")
+        node.canary_next_due = due
+
     async def create_job(self, job: JobRecord) -> None:
         self.jobs[job.job_id] = job
 
     async def get_job(self, job_id: str) -> JobRecord | None:
         return self.jobs.get(job_id)
+
+    async def resolve_claim_target(self, job_id: str) -> ClaimTarget | None:
+        job = self.jobs.get(job_id)
+        if job is not None:
+            return ClaimTarget(kind="job", node_id=job.node_id, status=job.status)
+        for record in self.verifications.values():
+            if job_id in (record.verification_job_id, record.tertiary_job_id):
+                node_id = (
+                    record.tertiary_node_id
+                    if job_id == record.tertiary_job_id
+                    else record.verification_node_id
+                )
+                return ClaimTarget(
+                    kind="verification",
+                    node_id=str(node_id or ""),
+                    status=record.status,
+                )
+            if any(run.get("job_id") == job_id for run in record.extra_runs):
+                return ClaimTarget(
+                    kind="verification",
+                    node_id=str(record.verification_node_id or ""),
+                    status=record.status,
+                )
+        run = self.canary_runs.get(job_id)
+        if run is not None:
+            return ClaimTarget(kind="canary", node_id=run.node_id, status=run.status)
+        return None
 
     async def list_jobs(self, account_id: str, limit: int = 100) -> list[JobRecord]:
         jobs = [j for j in self.jobs.values() if j.account_id == account_id]
@@ -949,7 +1290,14 @@ class MemoryStore:
         self, verification_job_id: str
     ) -> VerificationRecord | None:
         for record in self.verifications.values():
-            if record.verification_job_id == verification_job_id:
+            if verification_job_id in (
+                record.verification_job_id,
+                record.tertiary_job_id,
+            ):
+                return record
+            if any(
+                run.get("job_id") == verification_job_id for run in record.extra_runs
+            ):
                 return record
         return None
 
@@ -961,6 +1309,108 @@ class MemoryStore:
             if not hasattr(record, name):
                 raise ValidationError(f"unknown verification field {name!r}")
             setattr(record, name, value)
+
+    # ── canaries and verification penalties (C8/V2) ────────────────────
+
+    async def save_canary_probe(self, probe: CanaryProbeRecord) -> None:
+        self.canary_probes.setdefault((probe.model_id, probe.probe_id), probe)
+
+    async def get_canary_probe(
+        self, model_id: str, probe_id: str
+    ) -> CanaryProbeRecord | None:
+        return self.canary_probes.get((model_id, probe_id))
+
+    async def list_canary_probes(self, model_id: str) -> list[CanaryProbeRecord]:
+        return [
+            probe
+            for (probe_model, _probe_id), probe in self.canary_probes.items()
+            if probe_model == model_id
+        ]
+
+    async def add_canary_observation(
+        self, model_id: str, probe_id: str, output_sha256: str, source: str
+    ) -> int:
+        probe = self.canary_probes.get((model_id, probe_id))
+        if probe is None:
+            raise NotFoundError("unknown canary probe")
+        sources = probe.hashes.setdefault(output_sha256, [])
+        if source not in sources:
+            sources.append(source)
+        return len(sources)
+
+    async def canary_probe_uses_since(
+        self, model_id: str, node_id: str, since: int
+    ) -> set[str]:
+        return {
+            probe_id
+            for (use_model, probe_id, use_node, used_at) in self.canary_probe_uses
+            if use_model == model_id and use_node == node_id and used_at >= since
+        }
+
+    async def set_canary_probe_retired(
+        self, model_id: str, probe_id: str, retired: bool
+    ) -> None:
+        probe = self.canary_probes.get((model_id, probe_id))
+        if probe is None:
+            raise NotFoundError("unknown canary probe")
+        probe.retired = retired
+
+    async def save_canary_run(self, run: CanaryRunRecord) -> None:
+        self.canary_runs[run.job_id] = run
+        probe = self.canary_probes.get((run.model_id, run.probe_id))
+        if probe is not None:
+            probe.use_count += 1
+            self.canary_probe_uses.append(
+                (run.model_id, run.probe_id, run.node_id, run.created_at)
+            )
+
+    async def get_canary_run(self, job_id: str) -> CanaryRunRecord | None:
+        return self.canary_runs.get(job_id)
+
+    async def update_canary_run(self, job_id: str, **fields: Any) -> None:
+        run = self.canary_runs.get(job_id)
+        if run is None:
+            raise NotFoundError("unknown canary run")
+        for name, value in fields.items():
+            if not hasattr(run, name):
+                raise ValidationError(f"unknown canary run field {name!r}")
+            setattr(run, name, value)
+
+    async def list_canary_runs(
+        self,
+        *,
+        status: str | None = None,
+        node_id: str | None = None,
+        limit: int = 100,
+    ) -> list[CanaryRunRecord]:
+        runs = [
+            run
+            for run in self.canary_runs.values()
+            if (status is None or run.status == status)
+            and (node_id is None or run.node_id == node_id)
+        ]
+        runs.sort(key=lambda run: run.created_at, reverse=True)
+        return runs[:limit]
+
+    async def record_verification_penalty(
+        self, penalty: VerificationPenaltyRecord
+    ) -> VerificationPenaltyRecord:
+        self.verification_penalties.append(penalty)
+        return penalty
+
+    async def list_verification_penalties(
+        self, node_id: str, *, since: int = 0, limit: int = 1000
+    ) -> list[VerificationPenaltyRecord]:
+        rows = [
+            row
+            for row in self.verification_penalties
+            if row.node_id == node_id and row.created_at >= since
+        ]
+        rows.sort(key=lambda row: row.created_at, reverse=True)
+        return rows[:limit]
+
+    async def verification_coverage(self) -> dict[str, Any]:
+        return _coverage_from_records(list(self.verifications.values()))
 
     async def expire_stale_jobs(self, ttl_seconds: int) -> list[str]:
         cutoff = int(self._clock()) - ttl_seconds
@@ -1043,6 +1493,74 @@ class MemoryStore:
             if not hasattr(job, key):
                 raise ValidationError(f"unknown job field: {key}")
             setattr(job, key, value)
+
+    async def mark_dispatched(self, job_id: str, at: int) -> bool:
+        """Set the dispatch marker once. Returns False if it was already set."""
+        job = self.jobs.get(job_id)
+        if job is None:
+            return False
+        if job.dispatched_at is not None:
+            return False
+        job.dispatched_at = at
+        return True
+
+    async def record_shadow_prompt(
+        self,
+        job_id: str,
+        *,
+        tokenizer_id: str,
+        profile_hash: str,
+        prompt_tokens: int,
+        delta_prompt: int,
+    ) -> None:
+        """Shadow measurement only: it never touches a hold, a charge or a status."""
+        if job_id not in self.jobs:
+            raise NotFoundError("unknown job")
+        self.shadow.setdefault(job_id, {}).update(
+            {
+                "tokenizer_id": tokenizer_id,
+                "profile_hash": profile_hash,
+                "shadow_prompt_tokens": prompt_tokens,
+                "shadow_delta_prompt": delta_prompt,
+            }
+        )
+
+    async def record_shadow_output(
+        self, job_id: str, *, output_tokens: int, delta_output: int
+    ) -> None:
+        if job_id not in self.jobs:
+            raise NotFoundError("unknown job")
+        self.shadow.setdefault(job_id, {}).update(
+            {
+                "shadow_output_tokens": output_tokens,
+                "shadow_delta_output": delta_output,
+            }
+        )
+
+    async def shadow_tokenizer_report(self) -> dict[str, Any]:
+        rows = [
+            {
+                "job_id": job_id,
+                "tokenizer_id": values.get("tokenizer_id"),
+                "profile_hash": values.get("profile_hash"),
+                "shadow_prompt_tokens": values.get("shadow_prompt_tokens"),
+                "shadow_output_tokens": values.get("shadow_output_tokens"),
+                "shadow_delta_prompt": values.get("shadow_delta_prompt"),
+                "shadow_delta_output": values.get("shadow_delta_output"),
+            }
+            for job_id, values in self.shadow.items()
+        ]
+        errors = [
+            entry
+            for entry in self.audit_log
+            if entry["event"] == "tokenizer.shadow_error"
+        ]
+        skipped = [
+            entry
+            for entry in self.audit_log
+            if entry["event"] == "tokenizer.shadow_skipped"
+        ]
+        return _shadow_report(rows, errors, skipped)
 
     async def flag_job_for_review(self, job_id: str, reason: str) -> None:
         """Mark a *billed* job for human review without changing its status.
@@ -1225,6 +1743,19 @@ class MemoryStore:
             self.account_emails.get(account_id, ""),
         )
 
+    async def owner_verification_eligible(
+        self, owner_id: str, *, min_age_seconds: int, at: int
+    ) -> tuple[bool, str]:
+        """C8/V4 gate for tests: eligible unless the test marks it ineligible.
+
+        A memory store has no signup flow, so the default is the useful one for
+        the thousands of tests that build owners directly. Sybil tests add the
+        id to ``unverified_owners`` (or use a real Postgres store).
+        """
+        if owner_id in self.unverified_owners:
+            return (False, "email_not_verified")
+        return (True, "memory_store")
+
     async def save_transfer_receipt(self, record: dict[str, Any]) -> None:
         self.transfers.append(record)
 
@@ -1283,11 +1814,75 @@ def _row_to_node(row: Any) -> NodeRecord:
         suspended=bool(row["suspended"]),
         software_version=row["software_version"] or "0.1.0",
         endpoint=row["endpoint"] or "",
+        transport=row["transport"] or "push",
         last_heartbeat=row["last_heartbeat"],
         settled_jobs=int(row["settled_jobs"] or 0),
         overclaim_events=int(row["overclaim_events"] or 0),
         mismatch_events=int(row["mismatch_events"] or 0),
         review_reason=row["review_reason"],
+        canary_next_due=row["canary_next_due"],
+    )
+
+
+#: A verification status that will never produce a comparison. ``completed`` is
+#: the only success; ``scheduled``/``dispatched``/``awaiting_primary`` and
+#: ``third_scheduled`` are still in flight.
+VERIFICATION_LOST_STATUSES = frozenset(
+    {
+        "dispatch_failed",
+        "no_alternate_node",
+        "no_alternate_endpoint",
+        "daily_cap_reached",
+        "skipped_nondeterministic",
+        # C9/L1: the sample could not hold the verifier's pull slot. It was
+        # never offered to anyone, so it is a lost sample with a reason, not a
+        # transport failure.
+        "lost_sample",
+    }
+)
+
+
+def _coverage_summary(rows: list[tuple[str, str | None, int]]) -> dict[str, Any]:
+    """Turn (status, reason, count) rows into the operator's coverage figures."""
+    by_status: dict[str, int] = {}
+    lost_by_reason: dict[str, int] = {}
+    sampled = 0
+    completed = 0
+    for status, reason, count in rows:
+        sampled += count
+        by_status[status] = by_status.get(status, 0) + count
+        if status == "completed":
+            completed += count
+        elif status in VERIFICATION_LOST_STATUSES:
+            key = reason or status
+            lost_by_reason[key] = lost_by_reason.get(key, 0) + count
+    lost = sum(lost_by_reason.values())
+    in_flight = sampled - completed - lost
+    return {
+        "sampled": sampled,
+        "completed": completed,
+        "lost_samples": lost,
+        "in_flight": max(0, in_flight),
+        "coverage": round(completed / sampled, 4) if sampled else None,
+        "lost_sample_rate": round(lost / sampled, 4) if sampled else None,
+        "by_status": dict(sorted(by_status.items())),
+        "lost_by_reason": dict(sorted(lost_by_reason.items())),
+    }
+
+
+def _coverage_from_rows(rows: list[Any]) -> dict[str, Any]:
+    return _coverage_summary(
+        [(row["status"], row["reason"], int(row["n"])) for row in rows]
+    )
+
+
+def _coverage_from_records(records: list[VerificationRecord]) -> dict[str, Any]:
+    counts: dict[tuple[str, str | None], int] = {}
+    for record in records:
+        key = (record.status, record.reason)
+        counts[key] = counts.get(key, 0) + 1
+    return _coverage_summary(
+        [(status, reason, count) for (status, reason), count in counts.items()]
     )
 
 
@@ -1307,6 +1902,21 @@ def _row_to_verification(row: Any) -> VerificationRecord:
             else row["ticket"]
         ),
         shadow_output_sha256=row["shadow_output_sha256"],
+        tertiary_job_id=row["tertiary_job_id"],
+        tertiary_node_id=row["tertiary_node_id"],
+        tertiary_ticket=(
+            json.loads(row["tertiary_ticket"])
+            if isinstance(row["tertiary_ticket"], str)
+            else row["tertiary_ticket"]
+        ),
+        tertiary_output_sha256=row["tertiary_output_sha256"],
+        reason=row["reason"],
+        owner_unknown=bool(row["owner_unknown"]),
+        extra_runs=(
+            json.loads(row["extra_runs"])
+            if isinstance(row["extra_runs"], str)
+            else list(row["extra_runs"] or [])
+        ),
         created_at=(
             int(row["created_at"].timestamp()) if row["created_at"] is not None else 0
         ),
@@ -1314,6 +1924,61 @@ def _row_to_verification(row: Any) -> VerificationRecord:
             int(row["completed_at"].timestamp())
             if row["completed_at"] is not None
             else None
+        ),
+    )
+
+
+def _row_to_canary_probe(row: Any) -> CanaryProbeRecord:
+    messages = row["messages"]
+    hashes = row["hashes"]
+    return CanaryProbeRecord(
+        model_id=row["model_id"],
+        probe_id=row["probe_id"],
+        messages=json.loads(messages) if isinstance(messages, str) else list(messages),
+        max_tokens=int(row["max_tokens"]),
+        hashes=json.loads(hashes) if isinstance(hashes, str) else dict(hashes or {}),
+        created_at=(
+            int(row["created_at"].timestamp()) if row["created_at"] is not None else 0
+        ),
+        retired=bool(row["retired"]),
+        use_count=int(row["use_count"]),
+    )
+
+
+def _row_to_canary_run(row: Any) -> CanaryRunRecord:
+    ticket = row["ticket"]
+    return CanaryRunRecord(
+        job_id=row["job_id"],
+        node_id=row["node_id"],
+        model_id=row["model_id"],
+        probe_id=row["probe_id"],
+        attempt=int(row["attempt"]),
+        parent_job_id=row["parent_job_id"],
+        status=row["status"],
+        ticket=json.loads(ticket) if isinstance(ticket, str) else ticket,
+        output_sha256=row["output_sha256"],
+        reason=row["reason"],
+        created_at=(
+            int(row["created_at"].timestamp()) if row["created_at"] is not None else 0
+        ),
+        completed_at=(
+            int(row["completed_at"].timestamp())
+            if row["completed_at"] is not None
+            else None
+        ),
+    )
+
+
+def _row_to_verification_penalty(row: Any) -> VerificationPenaltyRecord:
+    return VerificationPenaltyRecord(
+        node_id=row["node_id"],
+        kind=row["kind"],
+        reason=row["reason"],
+        reputation_delta=int(row["reputation_delta"]),
+        model_id=row["model_id"],
+        job_id=row["job_id"],
+        created_at=(
+            int(row["created_at"].timestamp()) if row["created_at"] is not None else 0
         ),
     )
 
@@ -1357,12 +2022,18 @@ def _row_to_job(row: Any) -> JobRecord:
         # Same conversion as created_at, and for the same reason: the dataclass
         # says epoch seconds, so a raw timestamptz here leaks a datetime into
         # every consumer (the console rendered it as an invalid date).
+        dispatched_at=(
+            int(row["dispatched_at"].timestamp())
+            if row["dispatched_at"] is not None
+            else None
+        ),
         settled_at=(
             int(row["settled_at"].timestamp())
             if row["settled_at"] is not None
             else None
         ),
         dispute_reason=row["dispute_reason"],
+        via_gateway=bool(row["via_gateway"]),
     )
 
 
@@ -1478,8 +2149,8 @@ class PostgresStore:
                     node_id, owner_id, identity_public_key, identity_key_id,
                     session_public_key, node_type, models, gpu_model, vram_gb, region,
                     price_micro_per_mtok, confidentiality, software_version, endpoint,
-                    last_heartbeat
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
+                    transport, last_heartbeat
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,
                           EXTRACT(EPOCH FROM NOW())::BIGINT)
                 ON CONFLICT (node_id) DO UPDATE SET
                     identity_public_key = EXCLUDED.identity_public_key,
@@ -1494,6 +2165,7 @@ class PostgresStore:
                     confidentiality = EXCLUDED.confidentiality,
                     software_version = EXCLUDED.software_version,
                     endpoint = EXCLUDED.endpoint,
+                    transport = EXCLUDED.transport,
                     -- Registering is proof of life: a node with no heartbeat yet
                     -- must still be schedulable for its first job.
                     last_heartbeat = EXCLUDED.last_heartbeat
@@ -1512,6 +2184,7 @@ class PostgresStore:
                 node.confidentiality,
                 node.software_version,
                 node.endpoint,
+                node.transport,
             )
         return node
 
@@ -1605,6 +2278,16 @@ class PostgresStore:
             raise NotFoundError("unknown node")
         return _row_to_node(row)
 
+    async def set_canary_due(self, node_id: str, due: int | None) -> None:
+        async with self.pool.acquire() as conn:
+            status = await conn.execute(
+                "UPDATE ai_nodes SET canary_next_due = $2 WHERE node_id = $1",
+                node_id,
+                due,
+            )
+        if status == "UPDATE 0":
+            raise NotFoundError("unknown node")
+
     async def save_attestation(self, node_id: str, **kwargs: Any) -> None:
         async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute(
@@ -1645,8 +2328,9 @@ class PostgresStore:
                     confidentiality, max_tokens, max_price_micro, prompt_tokens_estimate,
                     ticket_hash, hold_micro, price_effective_from,
                     input_micro_per_mtok, output_micro_per_mtok,
-                    split_compute_pct, split_seeder_pct, split_platform_pct
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+                    split_compute_pct, split_seeder_pct, split_platform_pct,
+                    via_gateway
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
                 """,
                 job.job_id,
                 _uuid(job.account_id),
@@ -1667,12 +2351,57 @@ class PostgresStore:
                 job.split.compute_pct,
                 job.split.seeder_pct,
                 job.split.platform_pct,
+                job.via_gateway,
             )
 
     async def get_job(self, job_id: str) -> JobRecord | None:
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow("SELECT * FROM ai_jobs WHERE job_id = $1", job_id)
         return _row_to_job(row) if row else None
+
+    async def resolve_claim_target(self, job_id: str) -> ClaimTarget | None:
+        """Which record a pull claim names, in one round trip (C10/X4).
+
+        A claim is a customer job, a verification run or a canary. Resolving
+        them one after another made the start-ack and the frame-upload proof
+        cost one round trip for a job, two for a verification and three for a
+        canary -- a measured timing channel (2/3/4 store calls, ack p50
+        4.5/5.4/7.3 ms, KS p<0.001) that let a worker classify every handoff.
+        One UNION over three indexed lookups answers for all three classes at
+        the same cost, and costs a canary two round trips fewer than before.
+        """
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT kind, node_id, status FROM (
+                       SELECT 'job'::text AS kind, node_id, status
+                         FROM ai_jobs WHERE job_id = $1
+                       UNION ALL
+                       SELECT 'verification'::text AS kind,
+                              CASE WHEN tertiary_job_id = $1
+                                   THEN COALESCE(tertiary_node_id, '')
+                                   ELSE COALESCE(verification_node_id, '')
+                              END AS node_id,
+                              status
+                         FROM ai_verifications
+                        WHERE verification_job_id = $1 OR tertiary_job_id = $1
+                           OR EXISTS (
+                               SELECT 1 FROM jsonb_array_elements(extra_runs) run
+                               WHERE run->>'job_id' = $1
+                           )
+                       UNION ALL
+                       SELECT 'canary'::text AS kind, node_id, status
+                         FROM ai_canary_runs WHERE job_id = $1
+                   ) resolved
+                   LIMIT 1""",
+                job_id,
+            )
+        if row is None:
+            return None
+        return ClaimTarget(
+            kind=str(row["kind"]),
+            node_id=str(row["node_id"] or ""),
+            status=str(row["status"] or ""),
+        )
 
     async def list_jobs(self, account_id: str, limit: int = 100) -> list[JobRecord]:
         async with self.pool.acquire() as conn:
@@ -1814,8 +2543,13 @@ class PostgresStore:
                 INSERT INTO ai_verifications (
                     job_id, account_id, primary_node_id, verification_job_id,
                     verification_node_id, status, outcome, faulty_node_id,
-                    ticket, shadow_output_sha256, created_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,to_timestamp($11))
+                    ticket, shadow_output_sha256, created_at,
+                    tertiary_job_id, tertiary_node_id, tertiary_ticket,
+                    tertiary_output_sha256, reason, owner_unknown, extra_runs
+                ) VALUES (
+                    $1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,to_timestamp($11),
+                    $12,$13,$14::jsonb,$15,$16,$17,$18::jsonb
+                )
                 """,
                 record.job_id,
                 _uuid(record.account_id),
@@ -1828,6 +2562,17 @@ class PostgresStore:
                 (json.dumps(record.ticket) if record.ticket is not None else None),
                 record.shadow_output_sha256,
                 record.created_at,
+                record.tertiary_job_id,
+                record.tertiary_node_id,
+                (
+                    json.dumps(record.tertiary_ticket)
+                    if record.tertiary_ticket is not None
+                    else None
+                ),
+                record.tertiary_output_sha256,
+                record.reason,
+                record.owner_unknown,
+                json.dumps(record.extra_runs),
             )
 
     async def get_verification(self, job_id: str) -> VerificationRecord | None:
@@ -1842,10 +2587,30 @@ class PostgresStore:
     ) -> VerificationRecord | None:
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM ai_verifications WHERE verification_job_id = $1",
+                """SELECT * FROM ai_verifications
+                   WHERE verification_job_id = $1 OR tertiary_job_id = $1
+                      OR EXISTS (
+                          SELECT 1 FROM jsonb_array_elements(extra_runs) run
+                          WHERE run->>'job_id' = $1
+                      )""",
                 verification_job_id,
             )
         return _row_to_verification(row) if row else None
+
+    async def verification_coverage(self) -> dict[str, Any]:
+        """Sampled jobs, completed comparisons, lost samples and coverage.
+
+        C6b/Part 3: the operator question is not "how many verifications
+        exist" but "what share of samples produced a comparison", and the
+        complement is a lost sample with a reason. Nothing here retries or
+        penalizes: the rows are the record.
+        """
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT status, reason, count(*) AS n
+                   FROM ai_verifications GROUP BY status, reason"""
+            )
+        return _coverage_from_rows(rows)
 
     async def update_verification(self, job_id: str, **fields: Any) -> None:
         allowed = {
@@ -1854,6 +2619,14 @@ class PostgresStore:
             "faulty_node_id",
             "completed_at",
             "shadow_output_sha256",
+            "ticket",
+            "tertiary_job_id",
+            "tertiary_node_id",
+            "tertiary_ticket",
+            "tertiary_output_sha256",
+            "reason",
+            "owner_unknown",
+            "extra_runs",
         }
         unknown = set(fields) - allowed
         if unknown:
@@ -1874,7 +2647,14 @@ class PostgresStore:
                     outcome = COALESCE($3, outcome),
                     faulty_node_id = COALESCE($4, faulty_node_id),
                     completed_at = COALESCE(to_timestamp($5), completed_at),
-                    shadow_output_sha256 = COALESCE($6, shadow_output_sha256)
+                    shadow_output_sha256 = COALESCE($6, shadow_output_sha256),
+                    tertiary_job_id = COALESCE($7, tertiary_job_id),
+                    tertiary_node_id = COALESCE($8, tertiary_node_id),
+                    tertiary_ticket = COALESCE($9::jsonb, tertiary_ticket),
+                    tertiary_output_sha256 = COALESCE($10, tertiary_output_sha256),
+                    reason = COALESCE($11, reason),
+                    owner_unknown = COALESCE($12, owner_unknown),
+                    extra_runs = COALESCE($13::jsonb, extra_runs)
                 WHERE job_id = $1
                 """,
                 job_id,
@@ -1883,7 +2663,279 @@ class PostgresStore:
                 fields.get("faulty_node_id"),
                 fields.get("completed_at"),
                 fields.get("shadow_output_sha256"),
+                fields.get("tertiary_job_id"),
+                fields.get("tertiary_node_id"),
+                (
+                    json.dumps(fields["tertiary_ticket"])
+                    if fields.get("tertiary_ticket") is not None
+                    else None
+                ),
+                fields.get("tertiary_output_sha256"),
+                fields.get("reason"),
+                fields.get("owner_unknown"),
+                (
+                    json.dumps(fields["extra_runs"])
+                    if fields.get("extra_runs") is not None
+                    else None
+                ),
             )
+
+    # ── canaries and verification penalties (C8/V2) ────────────────────
+
+    async def save_canary_probe(self, probe: CanaryProbeRecord) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO ai_canary_probes
+                    (model_id, probe_id, messages, max_tokens, hashes, created_at)
+                VALUES ($1, $2, $3::jsonb, $4, $5::jsonb, to_timestamp($6))
+                ON CONFLICT (model_id, probe_id) DO UPDATE
+                    SET messages = EXCLUDED.messages,
+                        max_tokens = EXCLUDED.max_tokens
+                """,
+                probe.model_id,
+                probe.probe_id,
+                json.dumps(probe.messages),
+                probe.max_tokens,
+                json.dumps(probe.hashes),
+                probe.created_at,
+            )
+
+    async def get_canary_probe(
+        self, model_id: str, probe_id: str
+    ) -> CanaryProbeRecord | None:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT * FROM ai_canary_probes
+                   WHERE model_id = $1 AND probe_id = $2""",
+                model_id,
+                probe_id,
+            )
+        return _row_to_canary_probe(row) if row else None
+
+    async def list_canary_probes(self, model_id: str) -> list[CanaryProbeRecord]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM ai_canary_probes WHERE model_id = $1 ORDER BY probe_id",
+                model_id,
+            )
+        return [_row_to_canary_probe(row) for row in rows]
+
+    async def add_canary_observation(
+        self, model_id: str, probe_id: str, output_sha256: str, source: str
+    ) -> int:
+        """Add one trusted source for a hash and return its source count.
+
+        The JSON is rewritten inside one statement so two registrations cannot
+        lose each other's source.
+        """
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE ai_canary_probes SET hashes = jsonb_set(
+                    hashes,
+                    ARRAY[$3],
+                    (
+                        SELECT to_jsonb(array_agg(DISTINCT value))
+                        FROM jsonb_array_elements_text(
+                            COALESCE(hashes->$3, '[]'::jsonb)
+                            || to_jsonb(ARRAY[$4]::text[])
+                        ) AS value
+                    )
+                )
+                WHERE model_id = $1 AND probe_id = $2
+                RETURNING hashes->$3 AS sources
+                """,
+                model_id,
+                probe_id,
+                output_sha256,
+                source,
+            )
+        if row is None:
+            raise NotFoundError("unknown canary probe")
+        sources = row["sources"]
+        if isinstance(sources, str):
+            sources = json.loads(sources)
+        return len(sources or [])
+
+    async def canary_probe_uses_since(
+        self, model_id: str, node_id: str, since: int
+    ) -> set[str]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT DISTINCT probe_id FROM ai_canary_probe_uses
+                    WHERE model_id = $1 AND node_id = $2
+                      AND used_at >= to_timestamp($3)""",
+                model_id,
+                node_id,
+                since,
+            )
+        return {row["probe_id"] for row in rows}
+
+    async def set_canary_probe_retired(
+        self, model_id: str, probe_id: str, retired: bool
+    ) -> None:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """UPDATE ai_canary_probes SET retired = $3
+                    WHERE model_id = $1 AND probe_id = $2
+                    RETURNING probe_id""",
+                model_id,
+                probe_id,
+                retired,
+            )
+        if row is None:
+            raise NotFoundError("unknown canary probe")
+
+    async def save_canary_run(self, run: CanaryRunRecord) -> None:
+        """Save one issued run and account for its probe use in the same trip.
+
+        The use counter and cooldown row belong to the issue, not to the
+        receipt: doing them in one statement keeps the hot dispatch path's
+        round-trip count unchanged (a receipt is never delayed by bookkeeping).
+        """
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                WITH inserted AS (
+                    INSERT INTO ai_canary_runs (
+                        job_id, node_id, model_id, probe_id, attempt,
+                        parent_job_id, status, ticket, output_sha256, reason,
+                        created_at, completed_at
+                    ) VALUES (
+                        $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,to_timestamp($11),
+                        to_timestamp($12)
+                    )
+                    RETURNING job_id
+                ), used AS (
+                    INSERT INTO ai_canary_probe_uses
+                        (model_id, probe_id, node_id, used_at)
+                    SELECT $3, $4, $2, to_timestamp($11)
+                ), counted AS (
+                    UPDATE ai_canary_probes SET use_count = use_count + 1
+                     WHERE model_id = $3 AND probe_id = $4
+                )
+                SELECT job_id FROM inserted
+                """,
+                run.job_id,
+                run.node_id,
+                run.model_id,
+                run.probe_id,
+                run.attempt,
+                run.parent_job_id,
+                run.status,
+                json.dumps(run.ticket) if run.ticket is not None else None,
+                run.output_sha256,
+                run.reason,
+                run.created_at,
+                run.completed_at,
+            )
+
+    async def get_canary_run(self, job_id: str) -> CanaryRunRecord | None:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM ai_canary_runs WHERE job_id = $1", job_id
+            )
+        return _row_to_canary_run(row) if row else None
+
+    async def update_canary_run(self, job_id: str, **fields: Any) -> None:
+        allowed = {
+            "status",
+            "ticket",
+            "output_sha256",
+            "reason",
+            "completed_at",
+            "probe_id",
+            "attempt",
+            "parent_job_id",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValidationError(f"unknown canary run field(s) {sorted(unknown)}")
+        if not fields:
+            return
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE ai_canary_runs SET
+                    status = COALESCE($2, status),
+                    ticket = COALESCE($3::jsonb, ticket),
+                    output_sha256 = COALESCE($4, output_sha256),
+                    reason = COALESCE($5, reason),
+                    completed_at = COALESCE(to_timestamp($6), completed_at),
+                    probe_id = COALESCE($7, probe_id),
+                    attempt = COALESCE($8, attempt),
+                    parent_job_id = COALESCE($9, parent_job_id)
+                WHERE job_id = $1
+                """,
+                job_id,
+                fields.get("status"),
+                (
+                    json.dumps(fields["ticket"])
+                    if fields.get("ticket") is not None
+                    else None
+                ),
+                fields.get("output_sha256"),
+                fields.get("reason"),
+                fields.get("completed_at"),
+                fields.get("probe_id"),
+                fields.get("attempt"),
+                fields.get("parent_job_id"),
+            )
+
+    async def list_canary_runs(
+        self,
+        *,
+        status: str | None = None,
+        node_id: str | None = None,
+        limit: int = 100,
+    ) -> list[CanaryRunRecord]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM ai_canary_runs
+                   WHERE ($1::text IS NULL OR status = $1)
+                     AND ($2::text IS NULL OR node_id = $2)
+                   ORDER BY created_at DESC LIMIT $3""",
+                status,
+                node_id,
+                limit,
+            )
+        return [_row_to_canary_run(row) for row in rows]
+
+    async def record_verification_penalty(
+        self, penalty: VerificationPenaltyRecord
+    ) -> VerificationPenaltyRecord:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO ai_verification_penalties (
+                    node_id, kind, model_id, job_id, reason,
+                    reputation_delta, created_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,to_timestamp($7))
+                """,
+                penalty.node_id,
+                penalty.kind,
+                penalty.model_id,
+                penalty.job_id,
+                penalty.reason,
+                penalty.reputation_delta,
+                penalty.created_at,
+            )
+        return penalty
+
+    async def list_verification_penalties(
+        self, node_id: str, *, since: int = 0, limit: int = 1000
+    ) -> list[VerificationPenaltyRecord]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM ai_verification_penalties
+                   WHERE node_id = $1 AND created_at >= to_timestamp($2)
+                   ORDER BY created_at DESC LIMIT $3""",
+                node_id,
+                since,
+                limit,
+            )
+        return [_row_to_verification_penalty(row) for row in rows]
 
     async def expire_stale_jobs(self, ttl_seconds: int) -> list[str]:
         """Expire jobs whose worker never reported, and free their holds.
@@ -2112,6 +3164,98 @@ class PostgresStore:
                 fields.get("node_id"),
                 fields.get("ticket_hash"),
             )
+
+    async def mark_dispatched(self, job_id: str, at: int) -> bool:
+        """Set the dispatch marker once, atomically, in one statement.
+
+        The ``WHERE dispatched_at IS NULL`` is the single-use guarantee: two
+        concurrent gateway requests both trying to dispatch the same job cannot
+        both succeed, and no read-then-write window exists between replicas.
+        """
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE ai_jobs SET dispatched_at = to_timestamp($2), updated_at = NOW()
+                WHERE job_id = $1 AND dispatched_at IS NULL
+                RETURNING job_id
+                """,
+                job_id,
+                float(at),
+            )
+        return row is not None
+
+    async def record_shadow_prompt(
+        self,
+        job_id: str,
+        *,
+        tokenizer_id: str,
+        profile_hash: str,
+        prompt_tokens: int,
+        delta_prompt: int,
+    ) -> None:
+        """Record the canonical prompt count beside the billing numbers.
+
+        Nothing reads these columns back into a price, a hold or a settlement;
+        they exist so enforcement can be decided from data instead of belief.
+        """
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE ai_jobs SET
+                    tokenizer_id = $2,
+                    profile_hash = $3,
+                    shadow_prompt_tokens = $4,
+                    shadow_delta_prompt = $5,
+                    updated_at = NOW()
+                WHERE job_id = $1
+                """,
+                job_id,
+                tokenizer_id,
+                profile_hash,
+                prompt_tokens,
+                delta_prompt,
+            )
+
+    async def record_shadow_output(
+        self, job_id: str, *, output_tokens: int, delta_output: int
+    ) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE ai_jobs SET
+                    shadow_output_tokens = $2,
+                    shadow_delta_output = $3,
+                    updated_at = NOW()
+                WHERE job_id = $1
+                """,
+                job_id,
+                output_tokens,
+                delta_output,
+            )
+
+    async def shadow_tokenizer_report(self) -> dict[str, Any]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT job_id, tokenizer_id, profile_hash,
+                       shadow_prompt_tokens, shadow_output_tokens,
+                       shadow_delta_prompt, shadow_delta_output
+                FROM ai_jobs
+                WHERE shadow_prompt_tokens IS NOT NULL
+                   OR shadow_output_tokens IS NOT NULL
+                """
+            )
+            errors = await conn.fetch(
+                "SELECT detail FROM ai_audit_log WHERE event = 'tokenizer.shadow_error'"
+            )
+            skipped = await conn.fetch(
+                "SELECT detail FROM ai_audit_log WHERE event = 'tokenizer.shadow_skipped'"
+            )
+        return _shadow_report(
+            [dict(row) for row in rows],
+            [{"detail": json.loads(row["detail"] or "{}")} for row in errors],
+            [{"detail": json.loads(row["detail"] or "{}")} for row in skipped],
+        )
 
     async def flag_job_for_review(self, job_id: str, reason: str) -> None:
         """Set the review flag on a billed job; status is left alone."""
@@ -2431,6 +3575,37 @@ class PostgresStore:
             return (False, "")
         return (bool(row["verified"]), str(row["email"] or ""))
 
+    async def owner_verification_eligible(
+        self, owner_id: str, *, min_age_seconds: int, at: int
+    ) -> tuple[bool, str]:
+        """C8/V4: may this owner's nodes vote in a verification verdict?
+
+        Requires a verified email and an account at least ``min_age_seconds``
+        old. The age is read from ``ai_accounts.created_at``, which exists even
+        for accounts that never bought anything (it is written when the AI key
+        is first minted), so a fresh inbox farm has no way to backdate it.
+        """
+        try:
+            account = _uuid(owner_id)
+        except Exception:
+            return (False, "unknown_account")
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT u.verified, a.created_at
+                   FROM ai_accounts a LEFT JOIN users u ON u.id = a.account_id
+                   WHERE a.account_id = $1""",
+                account,
+            )
+        if row is None:
+            return (False, "unknown_account")
+        if not bool(row["verified"]):
+            return (False, "email_not_verified")
+        created = row["created_at"]
+        age = int(at) - int(created.timestamp()) if created is not None else 0
+        if age < min_age_seconds:
+            return (False, "account_too_new")
+        return (True, "verified")
+
     async def save_transfer_receipt(self, record: dict[str, Any]) -> None:
         async with self.pool.acquire() as conn:
             await conn.execute(
@@ -2519,6 +3694,143 @@ class PostgresStore:
                 subject,
                 json.dumps(detail or {}),
             )
+
+
+#: The decided shadow tolerance for completions: the engine counts one extra
+#: token per response (EOS), so prompts must be exact and outputs may be +1.
+OUTPUT_TOLERANCE_TOKENS = 1
+
+
+def _shadow_report(
+    rows: list[dict[str, Any]],
+    errors: list[dict[str, Any]],
+    skipped: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Aggregate shadow rows into the distribution an operator reviews.
+
+    Deliberately counts, not averages alone: the go/no-go bar is "99 % of
+    requests within +1 token, and none off by more than 1 %", which a mean
+    cannot answer. ``None`` values mean "not measured", never zero.
+    """
+
+    def numbers(key: str) -> list[int]:
+        return [int(row[key]) for row in rows if row.get(key) is not None]
+
+    prompt_deltas = numbers("shadow_delta_prompt")
+    output_deltas = numbers("shadow_delta_output")
+    prompt_tokens = numbers("shadow_prompt_tokens")
+    output_tokens = numbers("shadow_output_tokens")
+
+    distribution: dict[str, int] = {}
+    for delta in output_deltas:
+        distribution[str(delta)] = distribution.get(str(delta), 0) + 1
+
+    # The bar has two parts: within an absolute +1 token, and never off by more
+    # than 1 % of the canonical count *beyond* that tolerance. A +1 token on a
+    # ten-token answer is 10 % but inside the tolerance, so it is not a failure.
+    beyond_one_percent = [
+        (delta, total)
+        for delta, total in zip(output_deltas, output_tokens, strict=True)
+        if abs(delta) > OUTPUT_TOLERANCE_TOKENS
+        and total > 0
+        and abs(delta) * 100 > total
+    ]
+
+    by_profile: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (
+            str(row.get("tokenizer_id") or "unknown"),
+            str(row.get("profile_hash") or ""),
+        )
+        bucket = by_profile.setdefault(
+            key,
+            {
+                "tokenizer_id": key[0],
+                "profile_hash": key[1],
+                "jobs": 0,
+                "prompt_exact": 0,
+                "output_exact": 0,
+            },
+        )
+        bucket["jobs"] += 1
+        bucket["prompt_exact"] += 1 if row.get("shadow_delta_prompt") == 0 else 0
+        bucket["output_exact"] += 1 if row.get("shadow_delta_output") == 0 else 0
+
+    error_codes: dict[str, int] = {}
+    for error in errors:
+        code = str((error.get("detail") or {}).get("code") or "unknown")
+        error_codes[code] = error_codes.get(code, 0) + 1
+
+    skipped_codes: dict[str, int] = {}
+    for entry in skipped:
+        code = str((entry.get("detail") or {}).get("code") or "unknown")
+        skipped_codes[code] = skipped_codes.get(code, 0) + 1
+
+    return {
+        "jobs": len({row.get("job_id") for row in rows}),
+        "jobs_with_prompt": len(prompt_tokens),
+        "jobs_with_output": len(output_tokens),
+        "prompt": {
+            "exact": sum(1 for delta in prompt_deltas if delta == 0),
+            "nonzero": sum(1 for delta in prompt_deltas if delta != 0),
+            "max_abs_delta": max((abs(delta) for delta in prompt_deltas), default=None),
+            "mean_abs_delta": (
+                round(
+                    sum(abs(delta) for delta in prompt_deltas) / len(prompt_deltas), 3
+                )
+                if prompt_deltas
+                else None
+            ),
+        },
+        "output": {
+            "exact": sum(1 for delta in output_deltas if delta == 0),
+            "within_abs_1": sum(1 for delta in output_deltas if abs(delta) <= 1),
+            "beyond_one_percent": len(beyond_one_percent),
+            "max_abs_delta": max((abs(delta) for delta in output_deltas), default=None),
+            "mean_abs_delta": (
+                round(
+                    sum(abs(delta) for delta in output_deltas) / len(output_deltas), 3
+                )
+                if output_deltas
+                else None
+            ),
+            "distribution": dict(
+                sorted(distribution.items(), key=lambda item: abs(int(item[0])))[:40]
+            ),
+        },
+        "by_profile": sorted(
+            by_profile.values(), key=lambda item: item["tokenizer_id"]
+        ),
+        "shadow_errors": len(errors),
+        # K6: the same counts, in the shape an operator reads — reason, count
+        # and share of all shadow errors, biggest first. ``shadow_error_codes``
+        # stays for the exact-map consumers (tests, dashboards).
+        "shadow_error_codes": error_codes,
+        "shadow_error_by_reason": [
+            {
+                "reason": reason,
+                "count": count,
+                "share": round(count / len(errors), 4),
+            }
+            for reason, count in sorted(
+                error_codes.items(), key=lambda item: (-item[1], item[0])
+            )
+        ],
+        # K3b: capacity refusals no longer fail the request, so they are not
+        # errors. They are counted separately, by reason, so "fewer shadow rows"
+        # can be explained from the report alone.
+        "shadow_skipped": len(skipped),
+        "shadow_skipped_by_reason": [
+            {
+                "reason": reason,
+                "count": count,
+                "share": round(count / len(skipped), 4),
+            }
+            for reason, count in sorted(
+                skipped_codes.items(), key=lambda item: (-item[1], item[0])
+            )
+        ],
+    }
 
 
 def _uuid(value: str) -> uuid.UUID:

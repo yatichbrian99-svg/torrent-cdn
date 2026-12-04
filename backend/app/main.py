@@ -18,9 +18,9 @@ import os
 import threading
 
 from .ai import routes as ai_routes
-from .ai.config import get_ai_settings
 from .ai.errors import AIError, PayloadTooLarge
-from .ai.routes import ai_error_handler
+from .ai.mount import decide_ai_mount
+from .ai.routes import ai_error_handler, ai_redis_error_handler
 from .ai.store import AI_TABLES_DDL
 from .config import check_clock_skew
 from .config import get_settings as get_host_settings
@@ -58,14 +58,13 @@ settings = get_host_settings()
 # the backend without any AI configuration present. Default is OFF. When off the
 # app does not mount /api/ai/v1, does not run AI_TABLES_DDL, and does not start
 # the AI background sweep.
-_ai_settings = None
-try:
-    _ai_settings = get_ai_settings()
-except Exception as e:
-    logger.debug("TCDN-AI settings unavailable: %s", e)
-_ai_enabled = bool(_ai_settings) and _ai_settings.is_ai_enabled_for_host(
-    settings.app_env
-)
+#
+# The decision itself lives in app/ai/mount.py: it reads the flag before it
+# touches AI settings, so a flag-off CDN never validates (or logs about) an
+# AI-only configuration, and a flag-on refusal is an ERROR that names the
+# setting to fix instead of a silent absence of routes.
+_ai_mount = decide_ai_mount(settings.app_env)
+_ai_enabled = _ai_mount.enabled
 
 
 #: How long one migration statement may wait for a lock, and how many times the
@@ -91,7 +90,10 @@ def _is_lock_timeout(exc: BaseException) -> bool:
     """A lock wait that timed out (55P03) or a cancelled statement (57014)."""
     return isinstance(
         exc,
-        (asyncpg.exceptions.LockNotAvailableError, asyncpg.exceptions.QueryCanceledError),
+        (
+            asyncpg.exceptions.LockNotAvailableError,
+            asyncpg.exceptions.QueryCanceledError,
+        ),
     )
 
 
@@ -261,7 +263,6 @@ async def run_startup_migrations() -> None:
             last_error,
         )
 
-
     # TCDN-AI: additive, idempotent schema for the coordinator. Kept in its own
     # try block so a failure in the CDN migrations can never leave the AI
     # feature enabled but schema-less — and gated on the flag, because the
@@ -277,6 +278,24 @@ async def run_startup_migrations() -> None:
                 logger.info("TCDN-AI startup migrations completed")
         except Exception as e:
             logger.error("TCDN-AI schema migration failed: %s", e)
+
+        # C5/L2: the pull store holds live work, not cache. Refuse to boot when
+        # its eviction policy would let Redis discard a park, claim or frame
+        # stream — the failure mode is a job that silently disappears, which is
+        # worse than a deployment that does not start. This runs at startup, so
+        # it is checked once, before the first park, not on a request path.
+        from .ai.config import get_ai_settings
+        from .ai.pull_redis import PullRedisPolicyError, probe_pull_redis
+
+        ai_settings = get_ai_settings()
+        if ai_settings.pull_transport_enabled:
+            try:
+                await probe_pull_redis(ai_settings)
+            except PullRedisPolicyError as exc:
+                logger.error("TCDN-AI pull store refused: %s", exc)
+                raise RuntimeError(
+                    f"TCDN-AI pull store refused to mount: {exc}"
+                ) from exc
 
 
 # Keep shared secrets out of the access log. Installed at import, before the
@@ -359,8 +378,13 @@ async def lifespan(app: FastAPI):
     # hangs the suite). The receipt path still releases the hold when a late
     # receipt arrives.
     ai_expiry_task = None
+    ai_canary_task = None
     if _ai_enabled:
         ai_expiry_task = asyncio.create_task(ai_routes.expire_jobs_loop())
+        # C8/V2b: known-answer canaries, dispatched through the same gateway
+        # path as customer traffic. Schedules nothing until the operator has
+        # registered probe ground truth (scripts/canary_register.py).
+        ai_canary_task = asyncio.create_task(ai_routes.canary_loop())
 
     # Live state monitor: drives OFFLINE→STARTING→LIVE transitions from the
     # actual MediaMTX/stream activity, expires stale peer/segment state, and
@@ -382,6 +406,12 @@ async def lifespan(app: FastAPI):
         ai_expiry_task.cancel()
         try:
             await ai_expiry_task
+        except asyncio.CancelledError:
+            pass
+    if ai_canary_task is not None:
+        ai_canary_task.cancel()
+        try:
+            await ai_canary_task
         except asyncio.CancelledError:
             pass
     await close_db()
@@ -840,9 +870,7 @@ class MaxBodySizeMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
 
-        limit = _body_limit_for(
-            scope.get("path", ""), scope.get("method", "").upper()
-        )
+        limit = _body_limit_for(scope.get("path", ""), scope.get("method", "").upper())
         state = {"received": 0, "started": False, "rejected": False}
 
         async def send_wrapper(message):
@@ -901,7 +929,9 @@ class MaxBodySizeMiddleware:
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["Cache-Control"] = "no-store"
-        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; frame-ancestors 'none'"
+        )
         await response(scope, receive, send)
 
 
@@ -1042,6 +1072,9 @@ if _ai_enabled:
     # run the CDN backend.
     app.include_router(ai_routes.router)
     app.include_router(ai_routes.admin_router)
+    # Pull transport (C3) is a separate router so flag-off means the paths are
+    # absent from the route table, not merely refusing requests.
+    ai_routes.include_pull_routes(app, ai_routes.get_ai_settings())
     # Account-scoped console API (JWT, not API key) behind the same flag: the
     # dashboard is a browser, and the gateway's routes are key-authenticated on
     # purpose. Flag off ⇒ none of these paths exist.
@@ -1060,6 +1093,11 @@ if _ai_enabled:
 
     app.include_router(ai_openai_routes.router)
     app.add_exception_handler(AIError, ai_error_handler)
+    # A Redis pool/socket failure is capacity, not a defect: 503 with a stable
+    # code and Retry-After, never the generic 500 (C6b/A3).
+    from redis.exceptions import RedisError as _RedisError
+
+    app.add_exception_handler(_RedisError, ai_redis_error_handler)
 
 
 SECURITY_TXT = """Contact: https://www.torrentcdn.store
