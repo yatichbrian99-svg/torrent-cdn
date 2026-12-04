@@ -131,3 +131,42 @@ class TestCanaryAttacks:
             )
 
         assert await _state(ai_env, agent.identity.node_id) == (50, False, 0)
+
+
+class TestTheSuspendThresholdIsReachable:
+    @pytest.mark.asyncio
+    async def test_three_confirmed_failures_spread_over_seconds_suspend(
+        self, ai_env, ai_worker_factory
+    ):
+        """A cheater confirmed three times is suspended, whatever the clock.
+
+        Found by the C10 lane: three confirmed canary failures one second
+        apart left the node serving traffic, because the suspension gate summed
+        *decayed* strike weights and compared them to exactly 3.0. Each second
+        of age costs a strike 1 - 0.5**(1/86400) ~= 1.2e-5, so the sum was
+        2.99998: three confirmed failures only suspend when they all land in
+        the same wall-clock second. The threshold is a count of confirmed
+        failures inside the clean-history window; the decayed weight stays in
+        the audit as the measure of how stale they are.
+        """
+        agent, _assignment = await _assigned(ai_env, ai_worker_factory)
+        node_id = agent.identity.node_id
+        base = 1_700_000_000
+        weights = []
+        for offset in (0, 1, 2):
+            ai_env.coordinator.clock = lambda offset=offset: base + offset
+            weights.append(
+                await ai_env.coordinator._record_verification_failure(
+                    node_id,
+                    kind="canary",
+                    reason="canary_mismatch",
+                    job_id=None,
+                    model_id=MODEL,
+                )
+            )
+        print("decayed weights:", weights)
+        node = await ai_env.store.get_node(node_id)
+        assert node is not None
+        assert node.suspended is True, (
+            f"three confirmed failures (weights {weights}) did not suspend"
+        )
