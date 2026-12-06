@@ -1075,6 +1075,144 @@ applies to probes *started*, not nodes examined (`batch` successes per tick),
 so a between-parks worker cannot hide the nodes behind it. Both canary suites
 pass together (`8 passed in 71.90s`).
 
+## 4a. C10 — canary conviction was timing-lucky
+
+### The finding
+
+The 50-canary burst failed 9 of 20 isolated runs. A cheater's first mismatch
+schedules a confirmation re-probe with a *different* confirmed probe, and only
+a repeated mismatch is a strike. The re-probe was issued with
+``_issue_canary_run(..., require_park=True)``: if the worker happened to be
+between parks at that instant -- the normal case right after it posts a receipt
+-- the issue returned ``None`` and the re-probe was gone. The audit recorded
+``canary.deferred`` reason ``not_parked`` (38 of them in one burst) and the node
+sat at one or two confirmed failures instead of the three the burst asserts.
+Detection depended on the cheater being parked at a particular millisecond.
+
+Failing test first (`tests/test_ai_canary_confirmation.py`). On the old code the
+re-probe produced no run row at all:
+
+```
+E   AssertionError: [{'reason': 'not_parked', 'probe_id': 'canary-2'}]
+E   AssertionError: [(1, 'scheduled'), (1, 'failed')]
+E   assert 2 in {1: CanaryRunRecord(... status='scheduled' ...), 1: ... 'failed'}
+```
+
+The first line is the old drop path's audit; the second is the whole run table
+for the node: no attempt 2 exists, so the second mismatch can never be asked.
+
+### The fix
+
+A confirmation re-probe is now a **persisted obligation**, not a best-effort
+handoff:
+
+* A mismatch while the node is between parks writes the attempt-2 run row with
+  ``status='scheduled'``, ``due_at=now``, ``expires_at=now+window``, the other
+  confirmed probe, and **no ticket** (a ticket issued now would expire while the
+  node is away).
+* ``canary_confirmation_window_seconds`` is the window; ``0`` derives three
+  canary intervals (default 1800 s).
+* The periodic sweep lists scheduled runs; ``take_canary_assignment`` issues a
+  fresh ticket and takes the park slot at the node's next park.
+* If the window elapses first, ``expire_canary_obligations`` closes the row as
+  ``expired`` / ``confirmation_window_elapsed`` and audits
+  ``canary.unverifiable_for_confirmation``. That is no penalty and no credit
+  toward trust: only a *confirmed* repeated mismatch convicts.
+* The obligation is never silently dropped: it is either dispatched, expired
+  with an audit record, or still visible as a scheduled row.
+
+While running the 20-run burst on the fixed tree, one honest canary was still
+lost (2 of 20 runs, ``canary_transport_failed``; the worker's pull-start then
+404'd). Cause: two coordinator processes run the sweep, both read the same
+``scheduled`` row and both pushed the handoff into the park; the loser's gateway
+idled out and failed the run, after which the worker's start-ack was refused as
+an unknown job. ``take_canary_assignment`` now takes the run with an atomic
+``UPDATE ... WHERE status='scheduled'`` (``mark_canary_dispatched``), and a
+re-probe test takes 8 concurrent dispatchers and asserts exactly one wins
+(`tests/test_ai_postgres.py::test_only_one_dispatcher_takes_a_scheduled_canary`).
+
+### The tests
+
+* `tests/test_ai_canary_confirmation.py` (5 tests): a deferred confirmation is
+  persisted with due/expiry and the other probe; the next park confirms the
+  cheater; an honest re-probe passes and penalises nobody; an expired
+  obligation penalises nobody and is never resurrected; the window defaults to
+  three intervals.
+* `tests/test_ai_canary_live.py`: the `UnboundLocalError` is fixed (the assert
+  had been placed in the `finally` block, so a timeout raised `NameError`
+  instead of showing the timeout). The 50-canary burst now drains owed
+  obligations at the altered worker's next park and asserts three *confirmed*
+  strikes, not three first failures.
+* `tests/test_ai_postgres.py::test_only_one_dispatcher_takes_a_scheduled_canary`:
+  8 concurrent takes, exactly one wins.
+
+### Results
+
+| Set | Tree | Result |
+|---|---|---|
+| 50-canary burst, 20 isolated runs | before (18/20) | **18 passed, 2 failed** -- both `canary_transport_failed` after a double dispatch |
+| 50-canary burst, 20 isolated runs | final | **20 passed, 0 failed** |
+| single canary-conviction live test | final | passed (the three live canary tests: `3 passed in 48.32s`) |
+
+While chasing the burst, two test-level races were removed rather than papered
+over. The live-file fixture now clears leftover `ai_canary_*` rows and probes
+for other models from the shared Postgres lane; without that, earlier runs'
+scheduled rows and probes filled the D1 sweep's batch and the fresh node was
+never probed (`canary for node_... never reached {'passed'}: []`). And the burst
+now drains to quiescence and judges the run table, because the app's own sweep
+is a second dispatcher and a run whose park slot is taken is **rescheduled**
+(`canary.deferred` reason `slot_busy`), not failed: a canary that never reached
+a worker is not a transport failure.
+
+### Redis restart at park TTL: a delivered handoff must not be failed
+
+The C8/W1 test (`test_redis_restart_past_park_ttl_recovers_every_phase`) passed
+19 of 20 isolated runs in the previous session and 39 of 40 in this one. The
+failing run's app log, captured from the container:
+
+```
+WARNING app.ai.pull:pull.py draining 1 orphaned handoff(s) from
+        ai:pull:queue:node_dc4556a75309db3daa62e124:b90a40fc6fc5431e5e8b98af574a3e45
+WARNING app.ai.service:pull job 95019984cf99461ca9488cfbb42dd064 failed early
+        (pull_park_cancelled)
+WARNING app.ai.routes:pull-start rejected
+        /api/ai/v1/jobs/95019984cf99461ca9488cfbb42dd064/pull-start job_failed
+```
+
+then the caller's `503 worker_stream_incomplete` after the gateway's 5 s start
+window. The worker had **received** the job (it posted pull-start), but
+`_clear_inflight` (which deliberately swallows store errors) failed on the
+just-restarted store, so the delivered copy stayed in the park's inflight list.
+The park's cleanup then drained it as an orphan and failed the job the worker
+already held; its start-ack was refused `job_failed` and no frames ever came.
+
+Failing test first (`tests/test_ai_pull.py::test_a_delivered_handoff_is_not_failed_by_its_park_cleanup`):
+
+```
+E   AssertionError: assert ['7ca199bc71f...84c3f11dc2f0'] == []
+WARNING app.ai.pull:pull.py draining 1 orphaned handoff(s) from
+        ai:pull:queue:node_a80ac59395c22cd181e9defd:e36d63df3343e474cf7ae4e09dd7d6b7
+```
+
+Fix: `_drain_orphans(..., delivered=raw)` skips the one handoff this park
+actually delivered. The delivered copy is dropped, never failed; genuine
+orphans (never handed over) still fail early with their hold released.
+
+A second, independent exposure in the same path was closed at the same time: a
+park key restored from the Redis shutdown snapshot can outlive the blocking pop
+that wrote it, so placement can push a job into a queue nobody reads. A park
+document now carries a `lease` refreshed between BLMOVE slices by the request
+that is actually waiting (code answer = alive); `current_park` ignores a lease
+older than 5 s, which also keeps a superseded (zombie) park from clobbering a
+newer key. Test: `tests/test_ai_pull.py::test_a_park_restored_with_a_stale_lease_is_not_live`.
+
+Both pull paths now also log at warning level when a start-ack is rejected
+(`pull-start rejected <code>`) and when a park drains orphans, so this class of
+failure is diagnosable from the app log instead of being a bare 400.
+
+Result on the final tree: **40 passed, 0 failed** in 40 isolated runs, and the
+full live canary file `3 passed in 48.32s`.
+
 ## 5. F — proofs at the final commit
 
 Not started.
