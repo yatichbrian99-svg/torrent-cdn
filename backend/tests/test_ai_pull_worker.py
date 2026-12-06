@@ -12,6 +12,7 @@ this test starts a worker listener.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import pathlib
 import time
@@ -29,6 +30,7 @@ from app.ai.models import (
     SignedEnvelope,
     WorkerRegistrationPayload,
 )
+from app.ai.pull import park_is_live
 from app.ai.pull_worker import PullWorker
 from app.ai.worker import EchoBackend, WorkerAgent, WorkerConfig, WorkerIdentity
 from tests.test_ai_pull_real_app import (
@@ -115,9 +117,17 @@ async def _wait_parked(env, node_id: str, timeout=10.0) -> None:
     last_error = "none"
     while time.monotonic() < deadline:
         try:
-            if await client.exists(f"ai:pull:park:{node_id}"):
-                return
-            last_error = "key absent"
+            raw = await client.get(f"ai:pull:park:{node_id}")
+            if raw:
+                try:
+                    data = json.loads(raw)
+                except (TypeError, ValueError):
+                    data = None
+                if park_is_live(data, time.time()):
+                    return
+                last_error = "stale lease"
+            else:
+                last_error = "key absent"
         except Exception as exc:
             # A client whose pool still holds a connection to a Redis that was
             # just restarted raises here; that is "not parked yet", not a

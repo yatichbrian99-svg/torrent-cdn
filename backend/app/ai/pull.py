@@ -72,8 +72,13 @@ SHARED_POOL_WAIT_SECONDS = 10.0
 
 #: Delete the park key only if it still belongs to this park. Without the
 #: compare, a disconnecting zombie park could delete the *new* park's key.
+#: A park value is refreshed while its reader waits, so the raw string is not
+#: stable across slices: delete by the park id it names, never by byte equality.
 _DELETE_IF_VALUE = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
+local current = redis.call('get', KEYS[1])
+if not current then return 0 end
+local ok, data = pcall(cjson.decode, current)
+if ok and data['park_id'] == ARGV[2] then
   return redis.call('del', KEYS[1])
 end
 return 0
@@ -93,6 +98,36 @@ redis.call('rpush', KEYS[2], ARGV[2])
 redis.call('expire', KEYS[2], ARGV[3])
 return 1
 """
+
+#: A park key alone cannot prove a reader is waiting: after a Redis restart the
+#: shutdown snapshot can restore a key whose blocking pop is already dead, and
+#: placement would push a customer job into a queue nobody reads. The waiting
+#: request refreshes ``lease`` between pop slices; a lease older than this bound
+#: means no one is there (C10).
+PARK_LEASE_SECONDS = 5.0
+#: BLMOVE slice. Long enough not to spin, short enough that a dead connection is
+#: detected -- and a live one's lease refreshed -- well inside the lease bound.
+PARK_SLICE_SECONDS = 1.0
+
+
+def park_is_live(data: Any, now: float) -> bool:
+    """Is this park document a reader that is still waiting (C10)?
+
+    A document written before this field existed has no lease and is treated
+    as live, so an in-flight park across an upgrade still works. A number is
+    authoritative: older than the bound means the blocking pop that wrote it
+    is gone, whatever the key still says.
+    """
+    if not isinstance(data, dict):
+        return False
+    lease = data.get("lease")
+    if isinstance(lease, (int, float)):
+        try:
+            return float(now) - float(lease) <= PARK_LEASE_SECONDS
+        except (TypeError, ValueError):  # pragma: no cover - NaN lease
+            return False
+    return True
+
 
 #: Collect and delete both the queue and the inflight list in one step, so a
 #: concurrently completing BLMOVE cannot move an item between the read and the
@@ -430,6 +465,11 @@ class PullStore:
             return None
         if not isinstance(data, dict) or not isinstance(data.get("park_id"), str):
             return None
+        # C10: a park is live only while its reader proves it. The lease is
+        # refreshed between pop slices by the request that is actually waiting;
+        # a restored snapshot value has an old one and must not be selectable.
+        if not park_is_live(data, self._clock()):
+            return None
         data["node_id"] = node_id
         return data
 
@@ -581,35 +621,52 @@ class PullStore:
         cleanup cannot delete the newer park key.
         """
         park_id = secrets.token_hex(16)
-        value = json.dumps(
-            {
-                "park_id": park_id,
-                "instance_id": self.instance_id,
-                "parked_at": int(self._clock()),
-            }
-        )
+        value = self._park_value(park_id)
         park_key = PARK_KEY.format(node_id=node_id)
         queue_key = QUEUE_KEY.format(node_id=node_id, park_id=park_id)
         inflight_key = INFLIGHT_KEY.format(node_id=node_id, park_id=park_id)
         raw: bytes | None = None
+        delivered: bytes | None = None
         try:
             # Shielded: a cancel can otherwise land after the SET was sent but
             # before its reply was read, leaving a park key with no owner.
             await _finish_cleanup(self._set_park(park_key, value))
-            try:
-                raw = await self._blocking_pop(queue_key, inflight_key, wait_seconds)
-            except UnavailableError:
-                raise
-            except Exception as exc:
-                # A blocking pop can fail after the park key was written. That
-                # is a store outage, not a timeout: answer 503, never 204.
-                raise UnavailableError(
-                    "the pull park store is unavailable",
-                    code="pull_store_unavailable",
-                    details={"retry_after": 2},
-                ) from exc
-            if raw is None:
-                return None
+            deadline = self._clock() + max(0.0, float(wait_seconds))
+            while True:
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    return None
+                slice_seconds = max(0.1, min(PARK_SLICE_SECONDS, remaining))
+                try:
+                    raw = await self._blocking_pop(
+                        queue_key, inflight_key, slice_seconds
+                    )
+                except UnavailableError:
+                    raise
+                except Exception as exc:
+                    # A blocking pop can fail after the park key was written.
+                    # That is a store outage, not a timeout: answer 503, never
+                    # 204.
+                    raise UnavailableError(
+                        "the pull park store is unavailable",
+                        code="pull_store_unavailable",
+                        details={"retry_after": 2},
+                    ) from exc
+                if raw is not None:
+                    break
+                # The slice timed out on a connection that is alive, so this
+                # reader really is waiting: refresh the lease (and the key's
+                # TTL) before the next slice. A park restored from a snapshot
+                # after a store restart never gets here, so its stale lease
+                # keeps it out of every claim (C10).
+                value = self._park_value(park_id)
+                touched = await _finish_cleanup(
+                    self._touch_park(park_key, park_id, value)
+                )
+                if not touched:
+                    # A newer park owns the key now: this one is a zombie and
+                    # must not refresh (and clobber) the replacement's value.
+                    return None
             # A cancel arriving here would otherwise discard an item that was
             # already read; the cleanup below finishes under a shield instead.
             await _finish_cleanup(self._clear_inflight(inflight_key, raw))
@@ -625,6 +682,10 @@ class PullStore:
                 await self.mark_delivered(
                     payload["job_id"], node_id, payload["claim_id"]
                 )
+            # This handoff is now the worker's. A transient failure to clear it
+            # from the inflight list (a just-restarted store) must never let
+            # this park's cleanup fail it as an orphan (C10).
+            delivered = raw
             return payload
         except asyncio.CancelledError:
             # The server may already have moved the item, a push may have
@@ -649,11 +710,17 @@ class PullStore:
             cancelled_here = False
             try:
                 await _finish_cleanup(self._delete_if_value(park_key, value))
-                await _finish_cleanup(self._drain_orphans(queue_key, inflight_key))
+                await _finish_cleanup(
+                    self._drain_orphans(queue_key, inflight_key, delivered=delivered)
+                )
             except asyncio.CancelledError:
                 cancelled_here = True
                 try:
-                    await _finish_cleanup(self._drain_orphans(queue_key, inflight_key))
+                    await _finish_cleanup(
+                        self._drain_orphans(
+                            queue_key, inflight_key, delivered=delivered
+                        )
+                    )
                 except Exception:
                     pass
             except Exception:
@@ -684,7 +751,13 @@ class PullStore:
         pool = self._pool
         if pool is None:
             # Small test doubles: no pool to manage, and cancellation safety is
-            # covered by the live-Redis lane above.
+            # covered by the live-Redis lane above. A double that implements
+            # BLMOVE gets the real move-to-inflight semantics (the cleanup
+            # regression test depends on it).
+            if hasattr(self.redis, "blmove"):
+                return await self.redis.blmove(
+                    queue_key, inflight_key, timeout=wait_seconds
+                )
             pair = await self.redis.blpop(queue_key, timeout=wait_seconds)
             return None if pair is None else pair[1]
         connection = await pool.get_connection()
@@ -708,12 +781,20 @@ class PullStore:
         except Exception:
             pass
 
-    async def _drain_orphans(self, queue_key: str, inflight_key: str) -> None:
+    async def _drain_orphans(
+        self, queue_key: str, inflight_key: str, *, delivered: bytes | None = None
+    ) -> None:
         """Atomically take both lists, then fail every job in them.
 
         Only a park that has ended drains: normal delivery removes its own item
         from the inflight list before returning, and a queue is per park, so
         anything left belongs to a handoff that will never be read.
+
+        ``delivered`` is the one item this park *did* hand to its worker. A
+        failed inflight clear (a transient error on a just-restarted store)
+        leaves a copy behind; failing it would revoke a job the worker already
+        holds, and its start-ack would then be refused as ``job_failed`` (C10:
+        measured 1 in 20 Redis-restart runs). The copy is dropped, never failed.
         """
         try:
             items = await self.shared.eval(_DRAIN_ORPHANS, 2, queue_key, inflight_key)
@@ -725,7 +806,14 @@ class PullStore:
                 await self.shared.delete(key)
         except Exception:
             return
-        for raw in items or []:
+        orphans = [
+            raw for raw in (items or []) if delivered is None or raw != delivered
+        ]
+        if orphans:
+            logger.warning(
+                "draining %d orphaned handoff(s) from %s", len(orphans), queue_key
+            )
+        for raw in orphans:
             await self._fail_orphan(raw)
 
     async def _fail_orphan(self, raw: Any) -> None:
@@ -737,6 +825,39 @@ class PullStore:
             self.metrics.record_recovered_handoff()
         except Exception:
             logger.warning("could not fail orphaned pull job %s", job_id)
+
+    def _park_value(self, park_id: str) -> str:
+        return json.dumps(
+            {
+                "park_id": park_id,
+                "instance_id": self.instance_id,
+                "parked_at": int(self._clock()),
+                "lease": self._clock(),
+            }
+        )
+
+    async def _touch_park(self, key: str, park_id: str, value: str) -> bool:
+        """Refresh a waiting park's lease, only while it still owns the key."""
+        try:
+            current = await self.shared.get(key)
+        except Exception as exc:
+            raise UnavailableError(
+                "the pull park store is unavailable",
+                code="pull_store_unavailable",
+                details={"retry_after": 2},
+            ) from exc
+        if current is None:
+            return False
+        try:
+            data = json.loads(
+                current.decode() if isinstance(current, bytes) else current
+            )
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(data, dict) or data.get("park_id") != park_id:
+            return False
+        await self._set_park(key, value)
+        return True
 
     async def _set_park(self, key: str, value: str) -> None:
         try:
@@ -754,10 +875,14 @@ class PullStore:
         # is the only thing standing between a dead park key and a claim that
         # pushes into a queue nobody reads, so it is retried (TTL is the last
         # resort, not the cleanup).
+        try:
+            park_id = json.loads(value).get("park_id")
+        except (TypeError, ValueError):
+            park_id = None
         last_error: Exception | None = None
         for attempt in range(3):
             try:
-                await self.shared.eval(_DELETE_IF_VALUE, 1, key, value)
+                await self.shared.eval(_DELETE_IF_VALUE, 1, key, value, str(park_id))
                 return
             except (AttributeError, NotImplementedError):
                 # Small test doubles need not implement Lua; this is still
@@ -767,7 +892,11 @@ class PullStore:
                     decoded = (
                         current.decode() if isinstance(current, bytes) else current
                     )
-                    if decoded == value:
+                    try:
+                        names = json.loads(decoded).get("park_id")
+                    except (TypeError, ValueError):
+                        names = None
+                    if names is not None and names == park_id:
                         await self.shared.delete(key)
                 return
             except Exception as exc:
@@ -976,7 +1105,7 @@ def _text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-async def _finish_cleanup(coro: Awaitable[Any]) -> None:
+async def _finish_cleanup(coro: Awaitable[Any]) -> Any:
     """Run ``coro`` to completion, then report whether a cancel arrived.
 
     ``finally`` blocks still run when a task is cancelled; awaiting there can
@@ -997,6 +1126,7 @@ async def _finish_cleanup(coro: Awaitable[Any]) -> None:
         raise task.exception()  # type: ignore[misc]
     if interrupted:
         raise asyncio.CancelledError
+    return task.result()
 
 
 def _job_from_payload(raw: Any) -> str | None:

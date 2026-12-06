@@ -88,6 +88,14 @@ class FakeRedis:
     async def expire(self, key, seconds):
         return 1
 
+    async def lrem(self, key, count, value):
+        items = self.lists.get(key) or []
+        removed = 0
+        while value in items:
+            items.remove(value)
+            removed += 1
+        return removed
+
     async def blpop(self, key, timeout=0):
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
@@ -103,9 +111,49 @@ class FakeRedis:
                 return None
             event.clear()
 
-    async def eval(self, script, numkeys, key, value):
+    async def blmove(self, queue_key, inflight_key, timeout=0):
+        """BLMOVE: move the next item to the inflight list, as Redis does."""
+        pair = await self.blpop(queue_key, timeout=timeout)
+        if pair is None:
+            return None
+        item = pair[1]
+        self.lists.setdefault(inflight_key, []).append(item)
+        return item
+
+    async def eval(self, script, numkeys, *args):
+        if "rpush" in script:
+            # _PUSH_IF_PARK: enqueue only while this exact park owns the key.
+            park_key, queue_key, park_id, payload, ttl = args[:5]
+            current = self.values.get(park_key)
+            if current is None:
+                return 0
+            try:
+                data = json.loads(current.decode())
+            except (TypeError, ValueError):
+                return 0
+            if data.get("park_id") != park_id:
+                return 0
+            await self.rpush(queue_key, payload)
+            self.expiry[queue_key] = int(ttl)
+            return 1
+        if "lrange" in script:
+            # _DRAIN_ORPHANS: take both lists and delete them atomically.
+            items: list[bytes] = []
+            for key in args[:numkeys]:
+                items.extend(self.lists.get(key) or [])
+                self.lists.pop(key, None)
+            return items
+        # _DELETE_IF_VALUE compares the park id the document names, not the raw
+        # bytes (the value is refreshed while its reader waits).
+        key, _value, park_id = args
         current = self.values.get(key)
-        if current is not None and current.decode() == value:
+        if current is None:
+            return 0
+        try:
+            names = json.loads(current.decode()).get("park_id")
+        except (TypeError, ValueError):
+            names = None
+        if names is not None and names == park_id:
             self.values.pop(key, None)
             return 1
         return 0
@@ -445,3 +493,85 @@ def test_mount_refuses_pull_without_shared_redis():
     assert decision.enabled is False
     assert "TCDN_AI_PULL_TRANSPORT" in decision.settings
     assert "REDIS_URL" in decision.settings
+
+
+@pytest.mark.asyncio
+async def test_a_park_restored_with_a_stale_lease_is_not_live(pull_env):
+    """C10: a park key restored from a Redis snapshot is not a live reader.
+
+    The Redis-restart consume test failed 1 in 20: the container's shutdown
+    snapshot restored a park key whose blocking pop had already died. Placement
+    selected it, pushed the job into a queue nobody read, the dead request's
+    cleanup drained it as ``pull_park_cancelled``, and the caller saw a 5 s
+    ``worker_stream_incomplete``. The key alone cannot prove a reader is
+    waiting; the reader refreshes its lease between pop slices, and a lease
+    older than the bound means no one is there.
+    """
+    from app.ai.pull import PARK_LEASE_SECONDS
+
+    env = pull_env
+    stale = time.time() - (PARK_LEASE_SECONDS + 5)
+    await env.pull._set_park(
+        PARK_KEY.format(node_id=env.node_id),
+        json.dumps(
+            {
+                "park_id": "restored",
+                "instance_id": "test",
+                "parked_at": int(stale),
+                "lease": stale,
+            }
+        ),
+    )
+    assert await env.pull.current_park(env.node_id) is None
+    assert await env.pull.is_parked(env.node_id) is False
+
+    # A reader that is actually waiting refreshes its lease; that park is live
+    # even though the two documents look identical to a key-only check.
+    await env.pull._set_park(
+        PARK_KEY.format(node_id=env.node_id),
+        json.dumps(
+            {
+                "park_id": "live",
+                "instance_id": "test",
+                "parked_at": int(time.time()),
+                "lease": time.time(),
+            }
+        ),
+    )
+    park = await env.pull.current_park(env.node_id)
+    assert park is not None and park["park_id"] == "live"
+
+
+@pytest.mark.asyncio
+async def test_a_delivered_handoff_is_not_failed_by_its_park_cleanup(pull_env):
+    """C10: a transient inflight-clear failure must not fail a delivered job.
+
+    The Redis-restart test failed about 1 in 20 with this sequence in the app
+    log: ``draining 1 orphaned handoff(s)`` -> ``pull job ... failed early
+    (pull_park_cancelled)`` -> ``pull-start rejected ... job_failed``. The
+    worker had received the job, but ``_clear_inflight`` (which silently
+    swallows errors) failed on the just-restarted store, the delivered copy
+    stayed in the inflight list, and the park's own cleanup drained it as an
+    orphan. A park must never fail the one handoff it actually delivered.
+    """
+    env = pull_env
+    failed: list[str] = []
+    env.pull.on_lost_handoff = lambda job_id: failed.append(job_id) or None
+    task = asyncio.create_task(env.pull.open_park(env.node_id, 1.0))
+    await _wait(lambda: env.pull.is_parked(env.node_id))
+
+    # What a Redis restart does to the next command on a pooled connection.
+    broken = env.pull.shared.lrem
+
+    async def failing_lrem(key, count, value):
+        raise ConnectionError("Connection closed by server")
+
+    env.pull.shared.lrem = failing_lrem
+    try:
+        placement = await _place(env)
+        assert await _claim(env, placement.job_id) is True
+        received = await asyncio.wait_for(task, 3)
+    finally:
+        env.pull.shared.lrem = broken
+    assert received is not None and received["job_id"] == placement.job_id
+    assert failed == []
