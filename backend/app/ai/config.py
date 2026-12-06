@@ -436,6 +436,13 @@ class AISettings(BaseSettings):
     #: ``interval // 6`` (at most 60 s): 660 s + 60 s = 720 s at the defaults.
     canary_jitter_fraction: float = Field(default=0.1, ge=0.0, le=0.5)
     canary_reprobe_attempts: int = Field(default=2, ge=2, le=3)
+    #: How long a confirmation re-probe stays owed when the worker is between
+    #: parks. The obligation is a persisted run row with ``due_at`` and
+    #: ``expires_at`` and is handed over at the node's next park; if the window
+    #: elapses first, the node is recorded ``unverifiable_for_confirmation`` and
+    #: penalised nothing. 0 derives three canary intervals (the default 1800 s),
+    #: so a window always spans several scheduled probes.
+    canary_confirmation_window_seconds: int = Field(default=0, ge=0, le=86_400)
     canary_max_tokens: int = Field(default=16, ge=1, le=256)
     #: C10/C-PRIV: the same node is not asked the same probe within this window.
     #: 24 h keeps the default 600 s schedule from cycling one small bank brick
@@ -533,6 +540,10 @@ class AISettings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate(self) -> AISettings:
+        if self.canary_confirmation_window_seconds == 0:
+            self.canary_confirmation_window_seconds = 3 * max(
+                30, int(self.canary_interval_seconds)
+            )
         total = self.compute_share_pct + self.seeder_share_pct + self.platform_share_pct
         if total != 100:
             raise ValueError(

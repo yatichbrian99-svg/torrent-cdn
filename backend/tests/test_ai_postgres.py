@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import uuid
 
 import asyncpg
@@ -768,3 +769,45 @@ async def test_mark_dispatched_is_single_use_on_postgres(store):
                 "DELETE FROM ai_accounts WHERE account_id = $1", uuid.UUID(account)
             )
             await conn.execute("DELETE FROM users WHERE id = $1", uuid.UUID(account))
+
+
+@pytest.mark.asyncio
+async def test_only_one_dispatcher_takes_a_scheduled_canary(store):
+    """C10: two sweeps must not hand the same canary to the same worker twice.
+
+    The 50-canary burst lost an honest canary in 1 of 20 runs this way: two
+    coordinator processes read the same ``scheduled`` row, each pushed the
+    handoff into the park, the loser's gateway idled out and failed the run as
+    ``canary_transport_failed``, and the worker's pull-start then 404'd because
+    the run was no longer live. The scheduled -> dispatched transition must be
+    the thing that decides, not a prior read.
+    """
+    from app.ai.store import CanaryRunRecord
+
+    job_id = "canary_" + uuid.uuid4().hex[:12]
+    node_id = "node_canary_dispatch_" + uuid.uuid4().hex[:8]
+    await store.save_canary_run(
+        CanaryRunRecord(
+            job_id=job_id,
+            node_id=node_id,
+            model_id="dispatch-test-model",
+            probe_id="canary-1",
+            status="scheduled",
+            created_at=int(time.time()),
+        )
+    )
+    try:
+        results = await asyncio.gather(
+            *(store.mark_canary_dispatched(job_id) for _ in range(8))
+        )
+        assert results.count(True) == 1, results
+        run = await store.get_canary_run(job_id)
+        assert run is not None and run.status == "dispatched"
+        # A dispatched run is never taken again.
+        assert await store.mark_canary_dispatched(job_id) is False
+    finally:
+        async with store.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM ai_canary_probe_uses WHERE node_id = $1", node_id
+            )
+            await conn.execute("DELETE FROM ai_canary_runs WHERE job_id = $1", job_id)

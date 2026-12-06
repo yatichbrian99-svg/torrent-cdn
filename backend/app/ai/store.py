@@ -411,10 +411,20 @@ CREATE TABLE IF NOT EXISTS ai_canary_runs (
     output_sha256 CHAR(64),
     reason VARCHAR(64),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    completed_at TIMESTAMP WITH TIME ZONE
+    completed_at TIMESTAMP WITH TIME ZONE,
+    due_at TIMESTAMP WITH TIME ZONE,
+    expires_at TIMESTAMP WITH TIME ZONE
 );
+-- C10: a confirmation re-probe is an obligation, not a best-effort handoff.
+-- ``due_at`` is when it became owed (its next park) and ``expires_at`` bounds
+-- how long it may wait for one; a scheduled run with an expiry is an obligation.
+ALTER TABLE ai_canary_runs ADD COLUMN IF NOT EXISTS due_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE ai_canary_runs ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE;
 CREATE INDEX IF NOT EXISTS idx_ai_canary_runs_node
     ON ai_canary_runs(node_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_canary_runs_expiry
+    ON ai_canary_runs(expires_at)
+    WHERE status = 'scheduled' AND expires_at IS NOT NULL;
 
 -- C10/C-PRIV: rotation. A retired probe stays in the registry (historical runs
 -- still resolve) but is never selected again; ``use_count`` makes reuse visible.
@@ -703,6 +713,11 @@ class CanaryRunRecord:
     reason: str | None = None
     created_at: int = 0
     completed_at: int | None = None
+    #: C10: present only on a persisted confirmation obligation. ``due_at`` is
+    #: when the re-probe became owed; ``expires_at`` closes the window and the
+    #: row is then recorded ``expired`` without a penalty.
+    due_at: int = 0
+    expires_at: int | None = None
 
 
 @dataclass
@@ -849,6 +864,12 @@ class Store(Protocol):
         node_id: str | None = None,
         limit: int = 100,
     ) -> list[CanaryRunRecord]: ...
+
+    async def list_expired_canary_obligations(
+        self, now: int, *, limit: int = 100
+    ) -> list[CanaryRunRecord]: ...
+
+    async def mark_canary_dispatched(self, job_id: str) -> bool: ...
 
     async def record_verification_penalty(
         self, penalty: VerificationPenaltyRecord
@@ -1391,6 +1412,34 @@ class MemoryStore:
         ]
         runs.sort(key=lambda run: run.created_at, reverse=True)
         return runs[:limit]
+
+    async def list_expired_canary_obligations(
+        self, now: int, *, limit: int = 100
+    ) -> list[CanaryRunRecord]:
+        runs = [
+            run
+            for run in self.canary_runs.values()
+            if run.status == "scheduled"
+            and run.expires_at is not None
+            and run.expires_at <= now
+        ]
+        runs.sort(key=lambda run: run.expires_at or 0)
+        return runs[:limit]
+
+    async def mark_canary_dispatched(self, job_id: str) -> bool:
+        """Atomically take a scheduled run for dispatch (C10).
+
+        Two coordinator processes run the canary sweep. Both used to read the
+        same ``scheduled`` row and push the same handoff into the park; the
+        loser's gateway then idled out and failed the run as
+        ``canary_transport_failed``, and the worker's pull-start 404'd. Only the
+        process that wins this transition may dispatch.
+        """
+        run = self.canary_runs.get(job_id)
+        if run is None or run.status != "scheduled":
+            return False
+        run.status = "dispatched"
+        return True
 
     async def record_verification_penalty(
         self, penalty: VerificationPenaltyRecord
@@ -1964,6 +2013,12 @@ def _row_to_canary_run(row: Any) -> CanaryRunRecord:
         completed_at=(
             int(row["completed_at"].timestamp())
             if row["completed_at"] is not None
+            else None
+        ),
+        due_at=(int(row["due_at"].timestamp()) if row["due_at"] is not None else 0),
+        expires_at=(
+            int(row["expires_at"].timestamp())
+            if row["expires_at"] is not None
             else None
         ),
     )
@@ -2801,10 +2856,10 @@ class PostgresStore:
                     INSERT INTO ai_canary_runs (
                         job_id, node_id, model_id, probe_id, attempt,
                         parent_job_id, status, ticket, output_sha256, reason,
-                        created_at, completed_at
+                        created_at, completed_at, due_at, expires_at
                     ) VALUES (
                         $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,to_timestamp($11),
-                        to_timestamp($12)
+                        to_timestamp($12),to_timestamp($13),to_timestamp($14)
                     )
                     RETURNING job_id
                 ), used AS (
@@ -2829,6 +2884,8 @@ class PostgresStore:
                 run.reason,
                 run.created_at,
                 run.completed_at,
+                run.due_at or None,
+                run.expires_at,
             )
 
     async def get_canary_run(self, job_id: str) -> CanaryRunRecord | None:
@@ -2848,6 +2905,8 @@ class PostgresStore:
             "probe_id",
             "attempt",
             "parent_job_id",
+            "due_at",
+            "expires_at",
         }
         unknown = set(fields) - allowed
         if unknown:
@@ -2865,7 +2924,9 @@ class PostgresStore:
                     completed_at = COALESCE(to_timestamp($6), completed_at),
                     probe_id = COALESCE($7, probe_id),
                     attempt = COALESCE($8, attempt),
-                    parent_job_id = COALESCE($9, parent_job_id)
+                    parent_job_id = COALESCE($9, parent_job_id),
+                    due_at = COALESCE(to_timestamp($10), due_at),
+                    expires_at = COALESCE(to_timestamp($11), expires_at)
                 WHERE job_id = $1
                 """,
                 job_id,
@@ -2881,6 +2942,8 @@ class PostgresStore:
                 fields.get("probe_id"),
                 fields.get("attempt"),
                 fields.get("parent_job_id"),
+                fields.get("due_at"),
+                fields.get("expires_at"),
             )
 
     async def list_canary_runs(
@@ -2901,6 +2964,32 @@ class PostgresStore:
                 limit,
             )
         return [_row_to_canary_run(row) for row in rows]
+
+    async def list_expired_canary_obligations(
+        self, now: int, *, limit: int = 100
+    ) -> list[CanaryRunRecord]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM ai_canary_runs
+                   WHERE status = 'scheduled'
+                     AND expires_at IS NOT NULL
+                     AND expires_at <= to_timestamp($1)
+                   ORDER BY expires_at LIMIT $2""",
+                now,
+                limit,
+            )
+        return [_row_to_canary_run(row) for row in rows]
+
+    async def mark_canary_dispatched(self, job_id: str) -> bool:
+        """Atomically take a scheduled run for dispatch (C10)."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """UPDATE ai_canary_runs SET status = 'dispatched'
+                    WHERE job_id = $1 AND status = 'scheduled'
+                    RETURNING job_id""",
+                job_id,
+            )
+        return row is not None
 
     async def record_verification_penalty(
         self, penalty: VerificationPenaltyRecord

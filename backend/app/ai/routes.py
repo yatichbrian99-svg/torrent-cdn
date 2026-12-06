@@ -917,6 +917,10 @@ async def dispatch_canaries(coordinator: Coordinator) -> int:
     batch = settings.canary_dispatch_batch
     if batch <= 0:
         return 0
+    # A confirmation re-probe whose window elapsed is closed before anything is
+    # dispatched: an expired obligation is evidence of nothing and must not
+    # resurrect on a later park.
+    await coordinator.expire_canary_obligations()
     runs = await coordinator.store.list_canary_runs(status="scheduled", limit=batch)
     if not runs:
         now = int(coordinator.clock())
@@ -1055,6 +1059,12 @@ async def ai_error_handler(request: Request, exc: AIError) -> JSONResponse:
     # logged (no-retention invariant). Without this line a rejected receipt is
     # a bare 400 in the access log with no way to tell why.
     logger.info("ai error %s %s %s", request.method, request.url.path, exc.code)
+    if request.url.path.endswith("/pull-start"):
+        # A refused start-ack is how a handoff is lost; the code (job_failed,
+        # pull_claim_expired, stale_pull_request, ...) is the only way to tell
+        # a client bug from a coordinator race, and warning level is what the
+        # app runs at (C10: a 1-in-40 restart failure was a bare 400 here).
+        logger.warning("pull-start rejected %s %s", request.url.path, exc.code)
     headers = {}
     retry_after = exc.details.get("retry_after") or _RETRY_AFTER_FOR_CODE.get(exc.code)
     if retry_after:

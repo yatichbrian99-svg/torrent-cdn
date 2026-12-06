@@ -2411,6 +2411,28 @@ class Coordinator:
         )
         return True
 
+    async def _canary_ticket(
+        self, node: NodeRecord, probe: CanaryProbeRecord, job_id: str, now: int
+    ) -> dict[str, Any]:
+        """Build a ticket the worker cannot tell apart from a customer's.
+
+        The account id is a real account (the node's owner) and every other
+        field matches a customer/verification ticket: no field says "canary".
+        """
+        account_id = str(node.owner_id or "00000000-0000-4000-8000-000000000000")
+        ticket_document, _ticket = self.tickets.issue(
+            job_id=job_id,
+            account_id=account_id,
+            node_id=node.node_id,
+            model=probe.model_id,
+            worker_public_key=node.session_public_key,
+            confidentiality=Confidentiality(node.confidentiality),
+            max_tokens=probe.max_tokens,
+            max_price_micro=0,
+            now=now,
+        )
+        return ticket_document
+
     async def _issue_canary_run(
         self,
         node: NodeRecord,
@@ -2420,14 +2442,22 @@ class Coordinator:
         parent_job_id: str | None,
         reason: str,
         require_park: bool = True,
+        expires_at: int | None = None,
     ) -> dict[str, Any] | None:
         """Save one canary run, reserving its slot when the node is parked.
 
         ``require_park=False`` (C9/L2) is for a conviction probe: the verdict
         that queued it is already in, so the run is saved as ``scheduled`` and
         the periodic dispatch hands it over as soon as the node has a slot.
+
+        ``expires_at`` (C10) makes the row a *confirmation obligation*: a
+        re-probe that could not take a park right now is persisted anyway, with
+        ``due_at``/``expires_at`` and no ticket. The periodic dispatch issues a
+        fresh ticket when the node next parks, so the handoff is never silently
+        dropped and the ticket never goes stale while it waits.
         """
         now = int(self.clock())
+        obligation = expires_at is not None
         # K1: a canary takes the same atomic park reservation as a customer
         # job. Without it the window between "this node is parked" and "push
         # the handoff" is open, and a worker cycling its park (the normal case
@@ -2436,13 +2466,17 @@ class Coordinator:
         if self.pull is not None and node.transport == "pull":
             park = await self.pull.current_park(node.node_id, raise_on_error=True)
             if park is None:
-                await self.store.audit(
-                    "canary.deferred",
-                    subject=node.node_id,
-                    detail={"reason": "not_parked", "probe_id": probe.probe_id},
-                )
-                if require_park:
-                    return None
+                if not obligation:
+                    await self.store.audit(
+                        "canary.deferred",
+                        subject=node.node_id,
+                        detail={
+                            "reason": "not_parked",
+                            "probe_id": probe.probe_id,
+                        },
+                    )
+                    if require_park:
+                        return None
             else:
                 reserved_park_id = str(park["park_id"])
         job_id = uuid.uuid4().hex
@@ -2461,23 +2495,25 @@ class Coordinator:
                 await self.store.audit(
                     "canary.deferred",
                     subject=node.node_id,
-                    detail={"reason": "reservation_miss", "probe_id": probe.probe_id},
+                    detail={
+                        "reason": "reservation_miss",
+                        "probe_id": probe.probe_id,
+                    },
                 )
-                return None
-        # The ticket's account id is a real account (the node's owner) and every
-        # other field matches a customer/verification ticket: the worker has no
-        # field that says "canary".
-        account_id = str(node.owner_id or "00000000-0000-4000-8000-000000000000")
-        ticket_document, _ticket = self.tickets.issue(
-            job_id=job_id,
-            account_id=account_id,
-            node_id=node.node_id,
-            model=probe.model_id,
-            worker_public_key=node.session_public_key,
-            confidentiality=Confidentiality(node.confidentiality),
-            max_tokens=probe.max_tokens,
-            max_price_micro=0,
-            now=now,
+                if not obligation:
+                    return None
+                reserved_park_id = None
+        # An obligation that could not take a park is saved without a ticket:
+        # issuing one now would hand the worker a ticket that expires while it
+        # is not parked, and the retry at the next park issues a fresh one.
+        deferred = (
+            obligation
+            and self.pull is not None
+            and node.transport == "pull"
+            and reserved_park_id is None
+        )
+        ticket_document = (
+            None if deferred else await self._canary_ticket(node, probe, job_id, now)
         )
         run = CanaryRunRecord(
             job_id=job_id,
@@ -2489,6 +2525,8 @@ class Coordinator:
             status="scheduled",
             ticket=ticket_document,
             created_at=now,
+            due_at=now if obligation else 0,
+            expires_at=expires_at,
         )
         try:
             await self.store.save_canary_run(run)
@@ -2504,8 +2542,22 @@ class Coordinator:
                 "probe_id": probe.probe_id,
                 "attempt": attempt,
                 "reason": reason,
+                "deferred": deferred,
             },
         )
+        if deferred:
+            await self.store.audit(
+                "canary.confirmation_pending",
+                subject=node.node_id,
+                detail={
+                    "job_id": job_id,
+                    "probe_id": probe.probe_id,
+                    "attempt": attempt,
+                    "reason": "not_parked",
+                    "due_at": run.due_at,
+                    "expires_at": run.expires_at,
+                },
+            )
         return self._canary_assignment(run, node, probe)
 
     def _canary_assignment(
@@ -2544,6 +2596,19 @@ class Coordinator:
         run = await self.store.get_canary_run(job_id)
         if run is None or run.status != "scheduled":
             return None
+        now = int(self.clock())
+        # C10: exactly one dispatcher may hand a run over. Two coordinator
+        # processes running the sweep both used to read this ``scheduled`` row
+        # and push the same handoff into the park: the loser's gateway idled
+        # out and failed the run as ``canary_transport_failed``, after which
+        # the worker's pull-start 404'd. The transition, not the read, decides.
+        if not await self.store.mark_canary_dispatched(job_id):
+            return None
+        if run.expires_at is not None and int(run.expires_at) <= now:
+            # The window closed before the node parked: record it as
+            # unverifiable and give the slot back. Never a penalty.
+            await self._expire_canary_obligation(run, now)
+            return None
         node = await self.store.get_node(run.node_id)
         probe = await self.store.get_canary_probe(run.model_id, run.probe_id)
         if node is None or probe is None:
@@ -2560,12 +2625,22 @@ class Coordinator:
             # sweep. Never dispatch into a queue nobody reads (C9/L1).
             lost = await self._ensure_verification_slot(node, job_id)
             if lost:
+                # Nothing was handed over, so the run is not dispatched: put
+                # it back for the next sweep (and its obligation can expire).
+                await self.store.update_canary_run(job_id, status="scheduled")
                 await self.store.audit(
                     "canary.deferred",
                     subject=node.node_id,
                     detail={"reason": lost, "job_id": job_id},
                 )
                 return None
+        if run.ticket is None:
+            # A confirmation obligation persisted while the node was between
+            # parks: the node is parked now, so issue its ticket at dispatch
+            # time rather than leaving a stale one on the row.
+            ticket_document = await self._canary_ticket(node, probe, job_id, now)
+            await self.store.update_canary_run(job_id, ticket=ticket_document)
+            run.ticket = ticket_document
         await self.store.update_canary_run(job_id, status="dispatched")
         await self.store.audit(
             "canary.dispatched",
@@ -2579,6 +2654,60 @@ class Coordinator:
             },
         )
         return self._canary_assignment(run, node, probe)
+
+    async def reschedule_canary(self, job_id: str, reason: str) -> None:
+        """Put a canary back in the queue when it never reached a worker.
+
+        Losing the park slot between take and claim is a lifetime race, not a
+        transport failure: nobody was handed the run, so failing it would
+        report a lost probe that never happened. The next sweep tries again
+        (bounded for an obligation by its ``expires_at``).
+        """
+        run = await self.store.get_canary_run(job_id)
+        if run is None or run.status != "dispatched":
+            return
+        await self.store.update_canary_run(job_id, status="scheduled")
+        await self.store.audit(
+            "canary.deferred",
+            subject=run.node_id,
+            detail={"reason": reason, "job_id": job_id},
+        )
+
+    async def expire_canary_obligations(self) -> int:
+        """Close confirmation re-probes whose window elapsed without a park.
+
+        C10: an obligation that cannot be handed over is never silently
+        dropped and never becomes evidence. It is recorded as
+        ``unverifiable_for_confirmation`` (no penalty, no credit toward trust)
+        so the detection gap is visible instead of hidden behind a cheater that
+        happens to stay between parks.
+        """
+        now = int(self.clock())
+        expired = await self.store.list_expired_canary_obligations(now)
+        for run in expired:
+            await self._expire_canary_obligation(run, now)
+        return len(expired)
+
+    async def _expire_canary_obligation(self, run: CanaryRunRecord, now: int) -> None:
+        await self.store.update_canary_run(
+            run.job_id,
+            status="expired",
+            reason="confirmation_window_elapsed",
+            completed_at=now,
+        )
+        if self.pull is not None:
+            await self.pull.release_park_reservation(run.job_id)
+        await self.store.audit(
+            "canary.unverifiable_for_confirmation",
+            subject=run.node_id,
+            detail={
+                "job_id": run.job_id,
+                "probe_id": run.probe_id,
+                "attempt": run.attempt,
+                "due_at": run.due_at,
+                "expires_at": run.expires_at,
+            },
+        )
 
     async def submit_canary_receipt(self, envelope: SignedEnvelope) -> dict[str, Any]:
         """Compare a canary receipt with the registry's accepted hash.
@@ -2680,16 +2809,26 @@ class Coordinator:
                 if candidate.confirmed and candidate.probe_id != run.probe_id
             ]
             if replays:
+                window = max(1, int(self.settings.canary_confirmation_window_seconds))
                 assignment = await self._issue_canary_run(
                     node,
                     random.choice(replays),
                     attempt=run.attempt + 1,
                     parent_job_id=run.job_id,
                     reason="reprobe",
+                    expires_at=now + window,
                 )
-                if assignment is None:
-                    # Not parked right now: the periodic loop probes again.
+                if assignment is None:  # pragma: no cover - obligations persist
                     return {"status": "deferred", "node_id": node.node_id}
+                if assignment.get("ticket") is None:
+                    # Persisted as an obligation: handed over at the next park.
+                    return {
+                        "status": "deferred",
+                        "node_id": node.node_id,
+                        "job_id": assignment["job_id"],
+                        "due_at": now,
+                        "expires_at": now + window,
+                    }
                 return {
                     "status": "reprobe",
                     "node_id": node.node_id,

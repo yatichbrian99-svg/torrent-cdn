@@ -951,7 +951,12 @@ class Gateway:
                         sig=receipt.get("sig", ""),
                     )
                 )
-            except Exception:
+            except Exception as exc:
+                # A claim that lost the park slot never reached a worker: put
+                # the run back instead of reporting a lost probe (C10).
+                if getattr(exc, "code", "") == "pull_handoff_failed":
+                    await self.coordinator.reschedule_canary(job_id, "slot_busy")
+                    return
                 logger.warning("canary %s did not complete", job_id, exc_info=True)
                 await self.coordinator.fail_canary(job_id, "canary_transport_failed")
                 return
