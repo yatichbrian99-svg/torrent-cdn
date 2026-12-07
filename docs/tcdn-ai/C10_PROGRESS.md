@@ -53,9 +53,32 @@ stop a container that is not serving the lane's Redis and fail with
 "Redis is still answering after docker stop". That failure is a lane-setup
 error, not a product defect (pasted in report §7).
 
+## CI on 9b2fbf5 (watched to completion, this session)
+
+`gh pr checks 89` on the tip `9b2fbf5`: **19 pass, 0 fail, 0 pending,
+4 skipping** (api-key-live, dedup-live, import-live, upload-live — the lanes
+that need deployed hosts). `tests` pass (2m46s), **ZAP pass (19m28s)**. No check
+is still running. This closes the run that was pushed but not watched at the
+end of the X5 session.
+
+## BLOCKER (this session): Docker daemon is down
+
+`docker info` → `Cannot connect to the Docker daemon at
+unix:///var/run/docker.sock`. `systemctl is-active docker` → `inactive`;
+`/var/run/docker.sock` does not exist. The isolated lane containers (`c10-pg`
+on 55432, `c10-redis` on 56379) are containers, so they are gone with the
+daemon.
+
+F1, F2, F3 and F4 all require real Postgres and Redis on isolated ports, and
+the standing rule is to run the full AI lane after every code change — none of
+that can run. Per the owner's host rule ("if Docker is down, STOP and say so;
+do not use sudo"), no F-item was started and nothing was changed in the tree.
+**Needed to unblock:** the owner restarts the Docker daemon and brings up
+`c10-pg` / `c10-redis`. Nothing else is required.
+
 ## Next item
 
-**F1** — fresh worktree at the FINAL commit (46fa31e), isolated containers:
+**F1** — fresh worktree at the FINAL commit (9b2fbf5), isolated containers:
 S-a (30 min, 15 clients, full chaos) and S-b (10 min, 50 clients), verification
 on at 8%, canaries on the default schedule. F1 also carries D2's 50-client
 saturation coverage number and the R9 deferral statistics (deferred receipts,
@@ -70,6 +93,19 @@ route table (OpenAPI omits only `/.well-known/security.txt`), 1,562 cases and
 a path parameter reached asyncpg and produced a 500) fixed by an outermost
 middleware, ledger invariants clean on the fuzz database, full lane 1114
 passed / 13 skipped / 0 failed.
+
+### F1 preparation note (not yet done)
+
+`backend/scripts/pull_soak.py` already reports the four duplicate counters
+(`customer_duplicate_executions`, `customer_split_paid_jobs`,
+`duplicate_receipts`, `verification_reexecutions`) and takes
+`--verification-sample-pct`, `--cheaters`, `--colluding-pairs`, the owner gate
+and the chaos knobs, so S-a/S-b are runnable as-is. It does **not** yet
+aggregate the R9 deferral statistics (deferred receipts,
+`gateway_output_unmeasured` zero-output closures,
+`gateway_measured_after_settlement` late flags, deferral-to-measurement
+p50/p95/p99) or the D2 50-client coverage-with-loss-reasons number; those have
+to be added to the soak report before F1's evidence can be pasted.
 
 ## Lane results so far
 
