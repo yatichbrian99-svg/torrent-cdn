@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import re
 from contextlib import asynccontextmanager
@@ -959,6 +960,49 @@ app.add_middleware(MaxBodySizeMiddleware)
 SERVER_HEADER = "torrentcdn"
 
 
+class _NulPathMiddleware:
+    """Refuse a NUL byte in the request path before anything routes.
+
+    asyncpg's text codec raises ``ValueError("A string literal cannot contain
+    NUL (0x00) characters")`` for a bound value with a NUL. Any route that
+    passed a path parameter straight into SQL therefore answered
+    ``a%00b`` with a 500: ``POST /api/ai/v1/nodes/a%00b/attestation-nonce`` and
+    ``GET /api/live/play/a%00b`` were the two the X5 corpus found. A NUL can
+    never be part of a node id, job id or channel slug, so it is rejected at
+    the edge with the same stable 400 the surface uses for invalid input.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if "\x00" not in path and b"%00" not in scope.get("raw_path", b""):
+            await self.app(scope, receive, send)
+            return
+        if path.startswith(("/api/ai/", "/v1/")):
+            body: dict = {
+                "error": {"code": "invalid_request", "message": "Invalid request"}
+            }
+        else:
+            body = {"detail": "Invalid request"}
+        payload = json.dumps(body).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 400,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload})
+
+
 class _ServerHeaderMiddleware:
     """Pure ASGI: set the Server header without BaseHTTPMiddleware.
 
@@ -995,6 +1039,8 @@ class _ServerHeaderMiddleware:
 # Added after CSPMiddleware, and add_middleware prepends, so this is outermost:
 # the short-circuiting 429/413 rejections carry it too.
 app.add_middleware(_ServerHeaderMiddleware)
+# Outermost of all: a NUL in the path is refused before routing, auth or SQL.
+app.add_middleware(_NulPathMiddleware)
 
 
 @app.exception_handler(RequestValidationError)
