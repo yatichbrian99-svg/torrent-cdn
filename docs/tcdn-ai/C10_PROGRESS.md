@@ -21,7 +21,9 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | Lane finding — suspend threshold unreachable | DONE | d963b74 | report §4; `tests/test_ai_adversary_c8.py::TestTheSuspendThresholdIsReachable` (failed on 2.99998, passes after) |
 | Lane finding — canary conviction was timing-lucky | DONE | 486fb75 | report §4a; `tests/test_ai_canary_confirmation.py` (5 tests), `tests/test_ai_postgres.py::test_only_one_dispatcher_takes_a_scheduled_canary`; burst 18/20 → **20/20** |
 | Lane finding — delivered pull handoff failed after a store restart | DONE | eede4a5 | report §4a; `tests/test_ai_pull.py` (2 new tests); restart test 19/20 → **40/40** |
-| X5 — fuzz report | PARTIAL | no commit (artifact only) | report §3d: 7 parser targets, 6,899,587 cases, 0 findings; per-route HTTP table not produced |
+| X5 — HTTP fuzz of every route | DONE | d689198, 20aed3a | report §3d; `scripts/http_fuzz.py`, `tests/test_ai_http_fuzz.py`; 142 routes, 1,562 cases/seed, 3 seeds, 0 5xx/0 hangs; 1 finding (NUL path 500) fixed |
+| Lane finding — claim-theft early-fail window (test artefact) | DONE | e96cc3b | report §3d; idle window 0.2 s → 2 s; before 18/20, after **20/20** |
+| Lane finding — real-Ollama cold-load timeout (test artefact) | DONE | e96cc3b | report §3d; engine warmed, client timeout 120 s; 1 passed in 9.53 s |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
 | F1 — soak S-a / S-b at final commit | NOT DONE | — | — |
@@ -116,6 +118,8 @@ C-PRIV starting points for whoever resumes:
 | X4 first attempt (gather) | 1097 passed, **2 failed**, 13 skipped (912.68 s) — claim-theft 5/20 flake + dispatch-delay |
 | X4 final (d963b74) | 1099 passed, **1 failed**, 13 skipped (921.56 s) — `test_a_canary_convicts_a_worker_whose_output_changed` (deferred re-probe, see below) |
 | Canary obligations + pull restart fixes (eede4a5) | **1108 passed, 13 skipped, 0 failed** (976.82 s) |
+| X5 HTTP fuzz + NUL fix (20aed3a) | first run: 1112 passed, **2 failed**, 13 skipped (1261.72 s) — both timing, root-caused (below) |
+| X5 final (e96cc3b) | **1114 passed, 13 skipped, 0 failed** (1258.07 s) |
 
 ### C-PRIV lane detail
 

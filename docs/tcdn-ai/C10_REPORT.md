@@ -17,7 +17,7 @@ every number below comes from a run with that configuration.
 | X4 verification-path attacks | DONE | §3g |
 | R9 gateway-measurement authority (Addendum 1) | DONE | §3h |
 | C-PRIV canary bank privacy (Addendum 1) | DONE | §3i |
-| X5 fuzz report | PARTIAL — library-level only; per-route HTTP table outstanding | §3d |
+| X5 HTTP fuzz of every route | DONE — 142 routes, 1,562 cases/seed, 3 seeds, 0 5xx | §3d |
 | D1 deterministic canary schedule | DONE | §4 |
 | D2 reserved verification capacity | PARTIAL — code+tests DONE, 50-client coverage number missing | §4 |
 | F1 soak S-a / S-b | NOT DONE | — |
@@ -149,33 +149,498 @@ No defect was found in X1: the model pattern (`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,12
 `get_client_ip`'s normalisation and the settlement idempotency already held. The
 tests exist so they cannot regress; that is the whole of this item's evidence.
 
-## 3d. X5 — fuzz (PARTIAL: parser targets run, per-route table not produced)
+## 3d. X5 — HTTP-level fuzz of every route (DONE)
 
-`backend/scripts/fuzz_ai.py --seconds-per-target 20 --seed 20261202` on the
-isolated lane, pasted:
+`scripts/http_fuzz.py`. The corpus is seeded and reproducible, and every request
+goes to **two** `uvicorn app.main:app` processes (`_boot` from
+`test_ai_pull_real_app`, `count=2`) over one throwaway Postgres database
+(`c10_x5_<hex>`, dropped afterwards) and the isolated Redis. The AI flag and
+the pull transport are on, exactly as the item requires. Each case is sent to
+one replica and repeated against the other, so a status or error-code
+difference between processes is itself a finding.
+
+### The route set is the app's route table, not the OpenAPI document
+
+FastAPI keeps included routers as lazy `_IncludedRouter` objects, so walking
+`app.routes` naively sees 25 entries (four docs `Route`s and 18 router
+wrappers). The fuzzer recurses through `effective_candidates()` and each
+include context's prefix:
 
 ```
-ticket.verify                     566922 cases  0 findings
-receipt.verify                    213973 cases  0 findings
-shards.verify_merkle_proof        978458 cases  0 findings
-crypto.aead_decrypt              1695903 cases  0 findings
-models.PlacementRequest          1248490 cases  0 findings
-payments.verify_webhook          1444444 cases  0 findings
-models.parse_signed_payload       751397 cases  0 findings
-
-0 finding(s) in 140.0s
+seed: 20261206
+routes enumerated (path, method): 142
+OpenAPI paths: 121
+enumerated entries absent from OpenAPI: GET /.well-known/security.txt
 ```
 
-7 targets, 6,899,587 cases, 0 findings, exit 0. The fuzzer's contract is that a
-typed `AIError`/`ValidationError` is a pass and any other exception (e.g.
-`IndexError`, `OverflowError`, a hang) is a finding; there were none.
+The one omission is `.well-known/security.txt`, which is schema-less by design;
+it is still fuzzed. The gateway (`/v1/models`, `/v1/chat/completions`), every
+`/api/ai/v1/*` route (placements, receipts, ack, nodes, pull, pull-start,
+pull-frames, pull-fail, attestations, canaries, verification, admin, console,
+status, billing webhook) and the host app's auth/upload/files/billing/payouts/
+admin/verification/live routes are all in the table below.
 
-Not covered: a per-route HTTP fuzz of the gateway, pull, canary, verification
-and admin routes against a live app, with case counts per route.
-`tests/test_ai_sqli_routes.py` and the ZAP pass cover part of that surface, but
-X5's per-route table is not produced, so X5 stays PARTIAL. This run was
-collected out of order (before X2) because the remaining session budget could
-not build X2's two-process harness; X2 is still the next item.
+### The corpus
+
+Case classes, per route where they apply (the report of classes that do not
+apply is printed with the reason, e.g. "route takes no request body"):
+
+wrong method; unauthenticated; wrong scope (the other AI credential, plus a
+CDN-scoped key); expired admin JWT; a structurally valid baseline; missing
+body; invalid JSON; 2 MiB body; duplicate JSON keys; 2,000-deep nested JSON;
+huge int / `1e400` / `NaN`; NUL, bidi, lone surrogate and 4-byte unicode;
+32 KiB header; duplicated `Authorization`; raw CRLF header injection;
+`text/plain` and UTF-16 content types; malformed chunked body; truncated body
+(shorter than its `Content-Length`); and path-parameter traversal, NUL, 4,000
+characters and unicode.
+
+```
+cases: 1562  corpus digest: defa86ad03640799cedeba3a088949d36ca343301ba7a3bb80c1b2d2d07d68bd
+requests: 3124  cases: 1562  distinct (route, class) pairs: 1486
+```
+
+Same seed ⇒ same digest (asserted in `tests/test_ai_http_fuzz.py`); the
+digest differs for seed 20261207 (`70de25bf…`) and 20261208 (`650bb849…`),
+which is how the three runs below are known to be different corpora rather than
+one corpus replayed.
+
+Three seeds, each with 12 body classes, 4 raw-framing classes, 4 path classes
+and 4 credential classes on every applicable route:
+
+```
+seed 20261206: 1562 cases, 3124 requests, 5xx 0, hangs 0, protocol closures 100, FINDINGS: none
+seed 20261207: 1562 cases, 3124 requests, 5xx 0, hangs 0, protocol closures 98,  FINDINGS: none
+seed 20261208: 1562 cases, 3124 requests, 5xx 0, hangs 0, protocol closures 102, FINDINGS: none
+```
+
+Harness calibration: at `--concurrency 32` against a replica whose DB pool is
+6, the two admin health endpoints once queued past a 10 s per-request timeout
+(4 "hang" reports in a full-lane run) — pool starvation caused by the flood,
+not a product hang. The defaults are now concurrency 8 and a 20 s timeout (the
+app's own pool-acquire timeout answers first), and every run below is clean.
+
+"Protocol closures" are requests whose framing is deliberately impossible (a
+short body, a bad chunk size): uvicorn closes the connection without an HTTP
+response. They are counted separately and are not hangs — the item asks for
+hangs, and a connection the server closes immediately is not one.
+
+### Finding 1 — NUL in a path parameter was a 500 (high, fixed)
+
+The first corpus run produced four 500s, two per replica:
+
+```
+POST /api/ai/v1/nodes/a%00b/attestation-nonce [path_param_nul] -> 500 {"detail":"Internal Server Error"}
+GET  /api/live/play/a%00b                          [path_param_nul] -> 500 {"detail":"Internal Server Error"}
+```
+
+Root cause: Starlette decodes `%00` to `"\x00"` in the path parameter, the
+route passes it to `PostgresStore.get_node` / the live-channel slug lookup, and
+asyncpg's text codec raises `ValueError("A string literal cannot contain NUL
+(0x00) characters")` — an unhandled exception, hence 500. Any future route that
+bound a path parameter into SQL had the same exposure.
+
+Failing test first: `tests/test_ai_http_fuzz.py::TestANulPathIsRefusedBeforeTheStore`
+(both routes; before the fix the live route answered 404 and the AI route 401,
+because the in-process client has no Postgres — the 500 itself is the corpus
+evidence above). Fix: `_NulPathMiddleware` in `app/main.py`, outermost, rejects
+a decoded NUL (or `%00` in the raw path) with a stable 400 before routing,
+authentication or SQL; the AI surface gets
+`{"error":{"code":"invalid_request",...}}`, the host app `{"detail":...}`.
+After the fix the same seeds show **0 5xx**.
+
+No other distinct finding was produced by 9,372 requests across the three
+seeds: no hang, no traceback, no filesystem path, no reflected input, no header
+injection, no replica divergence, and no non-machine-readable error from the
+app (responses without the app's `Server` header are uvicorn's own protocol
+rejections and are excluded from that check, with the reason in the code).
+
+### Ledger state after the fuzz
+
+The fuzz database is kept for the check (`--keep-database`), then
+`backend/scripts/ledger_invariants.py` runs against it:
+
+```
+database: 127.0.0.1:55432/c10_x5_5884e22f4b
+PASS ledger_balanced (1) — 1 postings, 100000000 micro moved
+PASS job_totals_match_ledger (0) — 0 settled jobs match their postings
+PASS splits_exact (0) — 0 settled jobs split exactly
+PASS no_negative_available (1) — 1 customer accounts have a non-negative balance
+PASS no_orphan_holds (0) — no open hold belongs to a finished job
+open holds: 0 (0 micro); ledger entries: 1 (100000000 micro)
+```
+
+The only posting is the seed credit: the corpus never created a settled job or
+an open hold, which is the property the item asks to confirm.
+
+### Per-route table (seed 20261206, 142 routes, 1,562 cases)
+
+```
+route                                                          cases  status histogram
+GET /.well-known/security.txt                                      4  200:4
+POST /.well-known/security.txt                                     2  405:2
+GET /admin/analytics                                               6  200:2 401:4
+POST /admin/analytics                                              2  405:2
+GET /admin/health                                                  6  200:2 401:4
+POST /admin/health                                                 2  405:2
+GET /admin/health/status                                           6  200:2 401:4
+POST /admin/health/status                                          2  405:2
+GET /admin/stats                                                   6  200:2 401:4
+POST /admin/stats                                                  2  405:2
+GET /admin/users                                                   6  200:2 401:4
+POST /admin/users                                                  2  405:2
+DELETE /admin/users/{user_id}                                      8  401:4 404:2 422:2
+GET /admin/users/{user_id}                                        10  401:4 404:2 422:4
+POST /admin/users/{user_id}                                        2  405:2
+GET /admin/users/{user_id}/plan                                    4  405:4
+POST /admin/users/{user_id}/plan                                  36  0:2 400:2 401:4 404:2 413:2 422:24
+PUT /admin/users/{user_id}/plan                                   36  0:2 400:2 401:4 404:2 413:2 422:24
+GET /admin/users/{user_id}/toggle-admin                            2  405:2
+POST /admin/users/{user_id}/toggle-admin                          36  400:2 401:4 404:2 422:28
+GET /admin/users/{user_id}/verify                                  2  405:2
+POST /admin/users/{user_id}/verify                                36  400:2 401:4 404:2 422:28
+GET /analytics/bandwidth-history                                   4  401:4
+POST /analytics/bandwidth-history                                  2  405:2
+GET /analytics/event                                               2  401:2
+POST /analytics/event                                             32  0:2 400:2 413:2 422:26
+GET /analytics/public/{file_id}                                    6  404:2 422:4
+POST /analytics/public/{file_id}                                   2  405:2
+GET /analytics/{file_id}                                           6  401:4 404:2
+POST /analytics/{file_id}                                          2  405:2
+GET /api/ai/v1/admin/api-keys                                      2  405:2
+POST /api/ai/v1/admin/api-keys                                    36  400:2 401:4 422:30
+GET /api/ai/v1/admin/canaries                                      8  401:4 422:4
+POST /api/ai/v1/admin/canaries                                     2  405:2
+GET /api/ai/v1/admin/canaries/load                                 2  405:2
+POST /api/ai/v1/admin/canaries/load                               36  0:2 200:28 400:2 401:4
+GET /api/ai/v1/admin/kill-switch                                  10  200:6 401:4
+POST /api/ai/v1/admin/kill-switch                                 38  0:2 400:2 401:4 413:2 422:28
+GET /api/ai/v1/admin/payments-live                                10  200:6 401:4
+POST /api/ai/v1/admin/payments-live                               38  0:2 400:2 401:4 413:2 422:28
+GET /api/ai/v1/admin/refunds                                       2  405:2
+POST /api/ai/v1/admin/refunds                                     36  0:2 400:2 401:4 413:2 422:26
+GET /api/ai/v1/admin/stores                                        8  200:4 401:4
+POST /api/ai/v1/admin/stores                                       2  405:2
+GET /api/ai/v1/admin/tokenizer-shadow                              8  200:4 401:4
+POST /api/ai/v1/admin/tokenizer-shadow                             2  405:2
+GET /api/ai/v1/admin/verification                                  2  405:2
+POST /api/ai/v1/admin/verification                                36  0:2 400:2 401:4 413:2 422:26
+GET /api/ai/v1/admin/verification-coverage                         8  200:4 401:4
+POST /api/ai/v1/admin/verification-coverage                        2  405:2
+GET /api/ai/v1/admin/workers                                       8  200:4 401:4
+POST /api/ai/v1/admin/workers                                      2  405:2
+GET /api/ai/v1/attestations                                        2  405:2
+POST /api/ai/v1/attestations                                      34  0:2 400:2 401:2 413:2 422:26
+GET /api/ai/v1/balance                                             6  200:4 401:2
+POST /api/ai/v1/balance                                            2  405:2
+GET /api/ai/v1/billing/webhook                                     2  405:2
+POST /api/ai/v1/billing/webhook                                   34  0:2 400:2 401:28 413:2
+GET /api/ai/v1/console/billing/checkout                            2  405:2
+POST /api/ai/v1/console/billing/checkout                          34  0:2 400:2 401:24 413:2 422:4
+GET /api/ai/v1/console/billing/checkout/{reference}                8  401:6 404:2
+POST /api/ai/v1/console/billing/checkout/{reference}               2  405:2
+GET /api/ai/v1/console/billing/checkout/{reference}/simulate       2  405:2
+POST /api/ai/v1/console/billing/checkout/{reference}/simulate     36  400:2 401:32 404:2
+GET /api/ai/v1/console/billing/packs                               6  401:6
+POST /api/ai/v1/console/billing/packs                              2  405:2
+GET /api/ai/v1/console/jobs/{job_id}                               8  401:6 404:2
+POST /api/ai/v1/console/jobs/{job_id}                              2  405:2
+GET /api/ai/v1/console/keys                                        8  401:8
+POST /api/ai/v1/console/keys                                      36  0:2 400:2 401:26 413:2 422:4
+GET /api/ai/v1/console/keys/{key_id}/revoke                        2  405:2
+POST /api/ai/v1/console/keys/{key_id}/revoke                      36  400:2 401:32 404:2
+GET /api/ai/v1/console/models                                      6  401:6
+POST /api/ai/v1/console/models                                     2  405:2
+GET /api/ai/v1/console/status                                      6  200:6
+POST /api/ai/v1/console/status                                     2  405:2
+GET /api/ai/v1/console/summary                                     6  401:6
+POST /api/ai/v1/console/summary                                    2  405:2
+GET /api/ai/v1/console/usage                                       6  401:6
+POST /api/ai/v1/console/usage                                      2  405:2
+GET /api/ai/v1/jobs/{job_id}/ack                                   2  405:2
+POST /api/ai/v1/jobs/{job_id}/ack                                 36  0:2 400:2 401:2 404:2 413:2 422:26
+GET /api/ai/v1/jobs/{job_id}/pull-fail                             2  405:2
+POST /api/ai/v1/jobs/{job_id}/pull-fail                           36  0:2 400:2 401:2 404:2 413:2 422:26
+GET /api/ai/v1/jobs/{job_id}/pull-frames                           2  405:2
+POST /api/ai/v1/jobs/{job_id}/pull-frames                         36  400:2 401:30 404:2 413:2
+GET /api/ai/v1/jobs/{job_id}/pull-start                            2  405:2
+POST /api/ai/v1/jobs/{job_id}/pull-start                          36  0:2 400:2 401:2 404:2 413:2 422:26
+GET /api/ai/v1/jobs/{job_id}/receipt                               2  405:2
+POST /api/ai/v1/jobs/{job_id}/receipt                             36  0:2 400:2 404:2 413:2 422:28
+GET /api/ai/v1/keys/coordinator                                    6  200:6
+POST /api/ai/v1/keys/coordinator                                   2  405:2
+GET /api/ai/v1/models                                              6  200:2 401:2 403:2
+POST /api/ai/v1/models                                             2  405:2
+GET /api/ai/v1/nodes/heartbeat                                     2  405:2
+POST /api/ai/v1/nodes/heartbeat                                   34  0:2 400:2 413:2 422:28
+GET /api/ai/v1/nodes/register                                      2  405:2
+POST /api/ai/v1/nodes/register                                    34  0:2 400:2 401:2 413:2 422:26
+GET /api/ai/v1/nodes/{node_id}/attestation-nonce                   2  405:2
+POST /api/ai/v1/nodes/{node_id}/attestation-nonce                 36  200:28 400:2 401:2 404:2 413:2
+GET /api/ai/v1/nodes/{node_id}/pull                                2  405:2
+POST /api/ai/v1/nodes/{node_id}/pull                              36  0:2 400:2 401:2 404:2 413:2 422:26
+GET /api/ai/v1/placements                                          2  405:2
+POST /api/ai/v1/placements                                        34  0:2 400:2 401:2 403:2 404:10 413:2 422:14
+GET /api/ai/v1/status                                              6  200:6
+POST /api/ai/v1/status                                             2  405:2
+GET /api/ai/v1/usage                                               6  200:4 401:2
+POST /api/ai/v1/usage                                              2  405:2
+GET /api/health/live                                               4  200:4
+POST /api/health/live                                              2  405:2
+GET /api/internal/mediamtx/auth                                    2  405:2
+POST /api/internal/mediamtx/auth                                  32  0:2 400:2 403:26 413:2
+GET /api/internal/mediamtx/channels/{slug}/peers                   6  200:4 404:2
+POST /api/internal/mediamtx/channels/{slug}/peers                  2  405:2
+GET /api/internal/mediamtx/ingest                                  2  405:2
+POST /api/internal/mediamtx/ingest                                32  0:2 400:28 413:2
+GET /api/internal/mediamtx/not-ready                               2  405:2
+POST /api/internal/mediamtx/not-ready                             32  0:2 400:28 413:2
+GET /api/internal/mediamtx/ready                                   2  405:2
+POST /api/internal/mediamtx/ready                                 32  0:2 400:28 413:2
+GET /api/internal/mediamtx/shutdown                                2  405:2
+POST /api/internal/mediamtx/shutdown                              32  0:2 400:28 413:2
+GET /api/live/channels                                             6  401:6
+POST /api/live/channels                                           34  0:2 400:2 401:24 413:2 422:4
+DELETE /api/live/channels/{channel_id}                             6  401:4 404:2
+GET /api/live/channels/{channel_id}                               10  401:8 404:2
+PATCH /api/live/channels/{channel_id}                             34  0:2 400:2 401:22 404:2 413:2 422:4
+POST /api/live/channels/{channel_id}                               2  405:2
+GET /api/live/channels/{channel_id}/analytics                      6  401:4 404:2
+POST /api/live/channels/{channel_id}/analytics                     2  405:2
+GET /api/live/channels/{channel_id}/disable                        2  405:2
+POST /api/live/channels/{channel_id}/disable                      34  400:2 401:30 404:2
+GET /api/live/channels/{channel_id}/enable                         2  405:2
+POST /api/live/channels/{channel_id}/enable                       34  400:2 401:30 404:2
+GET /api/live/channels/{channel_id}/ingest                         6  401:4 404:2
+POST /api/live/channels/{channel_id}/ingest                        2  405:2
+GET /api/live/channels/{channel_id}/playback                       6  401:4 404:2
+POST /api/live/channels/{channel_id}/playback                      2  405:2
+GET /api/live/channels/{channel_id}/rotate-key                     2  405:2
+POST /api/live/channels/{channel_id}/rotate-key                   34  400:2 401:30 404:2
+GET /api/live/channels/{channel_id}/segments                       6  401:4 404:2
+POST /api/live/channels/{channel_id}/segments                      2  405:2
+GET /api/live/channels/{channel_id}/status                         6  401:4 404:2
+POST /api/live/channels/{channel_id}/status                        2  405:2
+GET /api/live/heartbeat                                            2  405:2
+POST /api/live/heartbeat                                          32  0:2 400:2 413:2 422:26
+GET /api/live/leave                                                2  405:2
+POST /api/live/leave                                              32  0:2 400:2 404:18 413:2 422:8
+GET /api/live/play/{slug}                                          6  404:6
+POST /api/live/play/{slug}                                         2  405:2
+GET /api/live/segment/availability                                 2  405:2
+POST /api/live/segment/availability                               32  0:2 400:2 413:2 422:26
+GET /api/live/segments/{slug}/{seq}/identity                       6  404:2 422:4
+POST /api/live/segments/{slug}/{seq}/identity                      2  405:2
+GET /api/live/session                                              2  405:2
+POST /api/live/session                                            32  0:2 400:2 413:2 422:26
+GET /api/live/token                                                2  405:2
+POST /api/live/token                                              32  0:2 400:20 413:2 422:8
+DELETE /auth/api-key                                               4  401:4
+GET /auth/api-key                                                  8  401:8
+POST /auth/api-key                                                34  400:2 401:32
+GET /auth/forgot-password                                          2  405:2
+POST /auth/forgot-password                                        32  0:2 200:2 400:2 413:2 422:14 429:10
+GET /auth/login                                                    2  405:2
+POST /auth/login                                                  32  0:2 400:2 401:6 413:2 422:14 429:6
+GET /auth/logout                                                   2  405:2
+POST /auth/logout                                                 32  400:2 401:30
+DELETE /auth/me                                                    4  401:4
+GET /auth/me                                                       6  401:6
+POST /auth/me                                                      2  405:2
+GET /auth/mfa                                                      4  401:4
+POST /auth/mfa                                                     2  405:2
+GET /auth/mfa/confirm                                              2  405:2
+POST /auth/mfa/confirm                                            32  0:2 400:2 413:2 422:26
+GET /auth/mfa/disable                                              2  405:2
+POST /auth/mfa/disable                                            32  0:2 400:2 401:22 413:2 422:4
+GET /auth/mfa/enable                                               2  405:2
+POST /auth/mfa/enable                                             32  0:2 400:2 401:22 413:2 422:4
+GET /auth/mfa/setup                                                2  405:2
+POST /auth/mfa/setup                                              32  400:2 401:30
+GET /auth/referral                                                 4  401:4
+POST /auth/referral                                                2  405:2
+GET /auth/register                                                 2  405:2
+POST /auth/register                                               32  0:2 400:12 413:2 422:14 429:2
+GET /auth/resend-verification                                      2  405:2
+POST /auth/resend-verification                                    32  400:2 401:30
+GET /auth/reset-password                                           2  405:2
+POST /auth/reset-password                                         32  0:2 400:14 413:2 422:14
+GET /auth/setup                                                    2  405:2
+POST /auth/setup                                                  32  400:2 401:28 403:2
+GET /auth/verification-status                                      4  401:4
+POST /auth/verification-status                                     2  405:2
+GET /auth/verify-email                                             2  405:2
+POST /auth/verify-email                                           32  0:2 400:14 413:2 422:14
+GET /billing/create-checkout                                       2  405:2
+POST /billing/create-checkout                                     32  0:2 400:2 401:22 413:2 422:4
+GET /billing/payouts                                               6  401:6
+POST /billing/payouts                                             34  0:2 400:2 401:22 403:2 413:2 422:4
+GET /billing/payouts/balance                                       4  401:4
+POST /billing/payouts/balance                                      2  405:2
+GET /billing/payouts/recipients                                    6  401:6
+POST /billing/payouts/recipients                                  34  0:2 400:2 401:22 403:2 413:2 422:4
+DELETE /billing/payouts/recipients/{recipient_code}                6  401:4 404:2
+GET /billing/payouts/recipients/{recipient_code}                   2  405:2
+GET /billing/payouts/{reference}/approve                           2  405:2
+POST /billing/payouts/{reference}/approve                         34  400:2 401:28 403:2 404:2
+GET /billing/payouts/{transfer_code}                               6  401:4 404:2
+POST /billing/payouts/{transfer_code}                              2  405:2
+GET /billing/status                                                4  401:4
+POST /billing/status                                               2  405:2
+GET /billing/webhook                                               2  405:2
+POST /billing/webhook                                             32  0:2 400:28 413:2
+GET /csp-report                                                    2  405:2
+POST /csp-report                                                  32  0:2 204:26 400:2 413:2
+GET /docs                                                          4  200:4
+POST /docs                                                         2  405:2
+GET /docs/oauth2-redirect                                          4  200:4
+POST /docs/oauth2-redirect                                         2  405:2
+GET /files                                                         4  401:4
+POST /files                                                        2  405:2
+DELETE /files/links/{link_id}                                      6  401:4 404:2
+GET /files/links/{link_id}                                         2  405:2
+GET /files/public/{file_id}                                        6  404:2 422:4
+POST /files/public/{file_id}                                       2  405:2
+GET /files/share/{token}                                           2  405:2
+POST /files/share/{token}                                         34  400:2 404:32
+DELETE /files/{file_id}                                            6  401:4 404:2
+GET /files/{file_id}                                              10  401:8 404:2
+PATCH /files/{file_id}                                            34  0:2 400:2 401:22 404:2 413:2 422:4
+POST /files/{file_id}                                              2  405:2
+GET /files/{file_id}/links                                         8  401:6 404:2
+POST /files/{file_id}/links                                       36  0:2 400:2 401:24 404:2 413:2 422:4
+GET /health                                                        4  200:4
+POST /health                                                       2  405:2
+GET /notifications                                                 4  401:4
+POST /notifications                                                2  405:2
+GET /notifications/mark-read/{notification_id}                     2  405:2
+POST /notifications/mark-read/{notification_id}                   34  400:2 401:30 404:2
+GET /openapi.json                                                  4  200:4
+POST /openapi.json                                                 2  405:2
+GET /redoc                                                         4  200:4
+POST /redoc                                                        2  405:2
+GET /upload                                                        2  405:2
+POST /upload                                                      32  400:2 401:30
+GET /upload/chunk/{upload_id}/{index}                              2  405:2
+POST /upload/chunk/{upload_id}/{index}                            34  400:2 401:30 404:2
+GET /upload/finalize/{upload_id}                                   2  405:2
+POST /upload/finalize/{upload_id}                                 34  400:2 401:30 404:2
+GET /upload/import                                                 2  405:2
+POST /upload/import                                               32  0:2 400:2 401:22 413:2 422:4
+GET /upload/presign                                                2  405:2
+POST /upload/presign                                              32  0:2 400:2 401:22 413:2 422:4
+GET /upload/presign/finalize/{upload_id}                           2  405:2
+POST /upload/presign/finalize/{upload_id}                         34  400:2 401:30 404:2
+GET /upload/session                                                2  405:2
+POST /upload/session                                              32  0:2 400:2 401:22 413:2 422:4
+GET /v1/chat/completions                                           2  405:2
+POST /v1/chat/completions                                         32  400:4 401:26 413:2
+GET /v1/models                                                     4  401:4
+POST /v1/models                                                    2  405:2
+```
+
+routes with no case in a class (reason):
+  DELETE /admin/users/{user_id}: route takes no request body (body classes n/a)
+  DELETE /api/live/channels/{channel_id}: route takes no request body (body classes n/a)
+  DELETE /auth/api-key: route takes no request body (body classes n/a)
+  DELETE /auth/me: route takes no request body (body classes n/a)
+  DELETE /billing/payouts/recipients/{recipient_code}: route takes no request body (body classes n/a)
+  DELETE /files/links/{link_id}: route takes no request body (body classes n/a)
+  DELETE /files/{file_id}: route takes no request body (body classes n/a)
+  GET /.well-known/security.txt: route takes no request body (body classes n/a)
+  GET /admin/analytics: route takes no request body (body classes n/a)
+  GET /admin/health: route takes no request body (body classes n/a)
+  GET /admin/health/status: route takes no request body (body classes n/a)
+  GET /admin/stats: route takes no request body (body classes n/a)
+  GET /admin/users: route takes no request body (body classes n/a)
+  GET /admin/users/{user_id}: route takes no request body (body classes n/a)
+  GET /analytics/bandwidth-history: route takes no request body (body classes n/a)
+  GET /analytics/public/{file_id}: route takes no request body (body classes n/a)
+  GET /analytics/{file_id}: route takes no request body (body classes n/a)
+  GET /api/ai/v1/admin/canaries: route takes no request body (body classes n/a)
+  GET /api/ai/v1/admin/kill-switch: route takes no request body (body classes n/a)
+  GET /api/ai/v1/admin/payments-live: route takes no request body (body classes n/a)
+  GET /api/ai/v1/admin/stores: route takes no request body (body classes n/a)
+  GET /api/ai/v1/admin/tokenizer-shadow: route takes no request body (body classes n/a)
+  GET /api/ai/v1/admin/verification-coverage: route takes no request body (body classes n/a)
+  GET /api/ai/v1/admin/workers: route takes no request body (body classes n/a)
+  GET /api/ai/v1/balance: route takes no request body (body classes n/a)
+  GET /api/ai/v1/console/billing/checkout/{reference}: route takes no request body (body classes n/a)
+  GET /api/ai/v1/console/billing/packs: route takes no request body (body classes n/a)
+  GET /api/ai/v1/console/jobs/{job_id}: route takes no request body (body classes n/a)
+  GET /api/ai/v1/console/keys: route takes no request body (body classes n/a)
+  GET /api/ai/v1/console/models: route takes no request body (body classes n/a)
+  GET /api/ai/v1/console/status: route takes no request body (body classes n/a)
+  GET /api/ai/v1/console/summary: route takes no request body (body classes n/a)
+  GET /api/ai/v1/console/usage: route takes no request body (body classes n/a)
+  GET /api/ai/v1/keys/coordinator: route takes no request body (body classes n/a)
+  GET /api/ai/v1/models: route takes no request body (body classes n/a)
+  GET /api/ai/v1/status: route takes no request body (body classes n/a)
+  GET /api/ai/v1/usage: route takes no request body (body classes n/a)
+  GET /api/health/live: route takes no request body (body classes n/a)
+  GET /api/internal/mediamtx/channels/{slug}/peers: route takes no request body (body classes n/a)
+  GET /api/live/channels: route takes no request body (body classes n/a)
+  GET /api/live/channels/{channel_id}: route takes no request body (body classes n/a)
+  GET /api/live/channels/{channel_id}/analytics: route takes no request body (body classes n/a)
+  GET /api/live/channels/{channel_id}/ingest: route takes no request body (body classes n/a)
+  GET /api/live/channels/{channel_id}/playback: route takes no request body (body classes n/a)
+  GET /api/live/channels/{channel_id}/segments: route takes no request body (body classes n/a)
+  GET /api/live/channels/{channel_id}/status: route takes no request body (body classes n/a)
+  GET /api/live/play/{slug}: route takes no request body (body classes n/a)
+  GET /api/live/segments/{slug}/{seq}/identity: route takes no request body (body classes n/a)
+  GET /auth/api-key: route takes no request body (body classes n/a)
+  GET /auth/me: route takes no request body (body classes n/a)
+  GET /auth/mfa: route takes no request body (body classes n/a)
+  GET /auth/referral: route takes no request body (body classes n/a)
+  GET /auth/verification-status: route takes no request body (body classes n/a)
+  GET /billing/payouts: route takes no request body (body classes n/a)
+  GET /billing/payouts/balance: route takes no request body (body classes n/a)
+  GET /billing/payouts/recipients: route takes no request body (body classes n/a)
+  GET /billing/payouts/{transfer_code}: route takes no request body (body classes n/a)
+  GET /billing/status: route takes no request body (body classes n/a)
+  GET /docs: route takes no request body (body classes n/a)
+  GET /docs/oauth2-redirect: route takes no request body (body classes n/a)
+  GET /files: route takes no request body (body classes n/a)
+  GET /files/public/{file_id}: route takes no request body (body classes n/a)
+  GET /files/{file_id}: route takes no request body (body classes n/a)
+  GET /files/{file_id}/links: route takes no request body (body classes n/a)
+  GET /health: route takes no request body (body classes n/a)
+  GET /notifications: route takes no request body (body classes n/a)
+  GET /openapi.json: route takes no request body (body classes n/a)
+  GET /redoc: route takes no request body (body classes n/a)
+  GET /v1/models: route takes no request body (body classes n/a)
+
+requests: 3124  cases: 1562  distinct (route, class) pairs: 1486
+5xx: 0
+hangs: 0
+protocol-level closures (no HTTP response, counted separately): 100
+
+FINDINGS: none
+
+### Lane findings while verifying X5
+
+The full lane on the X5 tree failed 2 of 1114, both timing-shaped, both
+root-caused rather than rerun:
+
+1. `test_ai_verification_paths.py::test_another_node_cannot_take_the_handoff`
+   — `400 job_failed {"message":"job is no longer startable"}` at the
+   legitimate `pull-start`. The case places a job, claims it, has another node
+   attempt an upload, then starts it: four loopback round trips. The fixture's
+   gateway idle window was 0.2 s, so the app's own early-fail fired between the
+   claim and that start. Isolated: **18 passed, 2 failed in 20 runs** before,
+   with exactly that body and `pull.early_fail` in `ai_audit_log`; after the
+   window was raised to 2 s: **1 passed in 116 s** (the window is a test
+   artefact; shipping default is 30 s). The 20-run confirmation is below.
+
+2. `test_ai_pull_openai_client.py::test_a_real_ollama_engine_through_the_same_client`
+   — `openai.APITimeoutError` after 30 s, then
+   `pull job … failed: upload rejected with 503 pull_backpressure ("no consumer
+   has read this frame stream")`. The test runs only when a real Ollama with
+   `qwen2.5:0.5b` is present (it is on this host), and the client timeout was
+   30 s while the first token has to wait for ~400 MB to load. The client
+   disconnected, the gateway consumer went away, and the worker's next upload
+   was refused — a harness timeout, not a product defect. Fix: warm the engine
+   before the timed call and give this test a 120 s client timeout.
+
 
 ## 3e. X2 — money races across two real uvicorn processes
 
