@@ -70,8 +70,16 @@ async def verify_env():
         seed = await real._seed()
         seed.extra = await money._extra_node(seed)
         seed.admin_headers = await money._admin_headers(seed)
+        # 2 s, not 0.2 s. The claim-theft case places a job, claims it, has
+        # another node attempt an upload, and only then sends the legitimate
+        # pull-start: four round trips. At 0.2 s the gateway's early-fail fired
+        # between the claim and that start in 2 of 20 isolated runs, and the
+        # test saw `job_failed / job is no longer startable` instead of the
+        # theft being refused. 2 s fits those loopback round trips without
+        # making each of the 50 repeats wait a whole 10 s window (shipping
+        # default is 30 s); the theft refusal is what this test is about.
         env = await real._boot(
-            seed, count=2, pool_size=6, idle_seconds=0.2, overrides=X4_OVERRIDES
+            seed, count=2, pool_size=6, idle_seconds=2, overrides=X4_OVERRIDES
         )
         env.extra = seed.extra
         env.dsn = dsn

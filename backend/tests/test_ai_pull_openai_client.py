@@ -224,9 +224,24 @@ async def test_a_real_ollama_engine_through_the_same_client(monkeypatch):
             manifest=digest,
             backend=OllamaBackend("http://127.0.0.1:11434"),
         )
+        # Warm the engine before the timed call. The first request loads
+        # ~400 MB into VRAM; on a busy host that took longer than the client's
+        # 30 s timeout in a full-lane run, the client disconnected, the gateway
+        # consumer went away and the worker's next upload was refused with
+        # pull_backpressure — a test-harness timeout, not a product defect.
+        async with httpx.AsyncClient(timeout=180) as warm:
+            await warm.post(
+                "http://127.0.0.1:11434/api/generate",
+                json={"model": model, "prompt": "hi", "stream": False},
+            )
         worker = _worker(env, worker_info)
         run = asyncio.create_task(worker.run(max_jobs=1))
-        client = _client(env)
+        client = AsyncOpenAI(
+            api_key=env.api_key,
+            base_url=f"http://127.0.0.1:{env.ports[0]}/v1",
+            max_retries=0,
+            timeout=120,
+        )
         try:
             await _wait_parked(env, worker_info.identity.node_id)
             completion = await client.chat.completions.create(
