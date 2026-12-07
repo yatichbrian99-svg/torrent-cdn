@@ -55,50 +55,21 @@ error, not a product defect (pasted in report §7).
 
 ## Next item
 
-**X5 (HTTP-level, mandatory)**: `scripts/http_fuzz.py` over every route from the
-app's OpenAPI/route table, per-route case counts and status histograms, every
-5xx/hang/traceback as a finding, failing test first, rerun to zero 5xx. After
-that F1-F4 (fresh worktree at the final commit; F1 carries D2's saturation
-coverage number and the R9 deferral statistics).
+**F1** — fresh worktree at the FINAL commit (46fa31e), isolated containers:
+S-a (30 min, 15 clients, full chaos) and S-b (10 min, 50 clients), verification
+on at 8%, canaries on the default schedule. F1 also carries D2's 50-client
+saturation coverage number and the R9 deferral statistics (deferred receipts,
+zero-output closures, late-measurement flags, deferral-to-measurement
+p50/p95/p99). After F1: F2 (five slices standalone on origin/main), F3
+(`scripts/ci_local.sh` full run), F4 (all gates, including break_tests controls
+and dark_boot_proof.sh).
 
-This session closed the two lane findings from the canary burst (report §4a):
-the confirmation re-probe is a persisted obligation with a bounded window
-(486fb75) and a delivered pull handoff is never failed by its park's cleanup
-after a store restart (eede4a5). Evidence: burst 20/20, restart test 40/40,
-full AI lane 1108 passed / 13 skipped / 0 failed.
-
-X4's dispatch-delay measurement is now closed (report §3j): the start-ack and
-upload proof cost 2/3/4 store round trips by class, now 2/2/2 through one
-indexed resolver, and 200 samples per class on a real app process give KS
-p-values of 0.06-0.96 for every pair of ack and first-frame latencies.
-
-After that: the complete HTTP-level X5 (`scripts/http_fuzz.py` enumerating every
-route from the app's OpenAPI/route table, per-route case counts and status
-histograms, zero 5xx), then F1-F4 (fresh worktree at the FINAL commit; F1
-carries D2's saturation coverage number and the R9 deferral statistics —
-deferred receipts, zero-output closures, late-measurement flags, and the
-deferral-to-measurement p50/p95/p99).
-
-C-PRIV starting points for whoever resumes:
-
-* `app/ai/canaries.py` — mechanism only: `CanaryProbeSpec`,
-  `SYNTHETIC_CANARY_PROBES`, `generate_parametric_probes`, `derive_expected`.
-  There is no `CANARY_PROBES`; do not reintroduce one.
-* `app/ai/canary_bank.py` — schema, validation, `ensure_outside_repository`,
-  `install_bank`/`install_from_path`, `measurement_prompts`.
-* `app/ai/store.py` — `retired`/`use_count` columns, `ai_canary_probe_uses`
-  (PK added in 50efd9c), use accounting inside `save_canary_run`'s CTE.
-* `app/ai/service.py` — `_select_canary_probe` (retired excluded, cooldown
-  preferred, `canary.cooldown_relaxed` audit) and `_issue_canary_run`.
-* Admin: `POST /api/ai/v1/admin/canaries/load`, `GET /api/ai/v1/admin/canaries`
-  (counts only); the route list in `tests/test_ai_admin_dependencies.py` must be
-  updated when admin routes change (it caught exactly this).
-* Private bank used for the measurement this session:
-  `/home/yatich/.tcdn-canary/canary_bank.json` (seed at
-  `/home/yatich/.tcdn-canary/seed`, both 0600, outside the repo, `--offline`
-  single-source because no engines were available). Regenerate with
-  `python scripts/canary_register.py --generate --offline --model ... --count 40`;
-  a production bank must use two real engines.
+X5 is DONE (d689198, 20aed3a, e96cc3b): 142 routes enumerated from the app's
+route table (OpenAPI omits only `/.well-known/security.txt`), 1,562 cases and
+3,124 requests per seed, three seeds at 0 5xx / 0 hangs, one finding (a NUL in
+a path parameter reached asyncpg and produced a 500) fixed by an outermost
+middleware, ledger invariants clean on the fuzz database, full lane 1114
+passed / 13 skipped / 0 failed.
 
 ## Lane results so far
 
