@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import time
 from collections import Counter
@@ -349,3 +350,37 @@ async def test_a_measurement_after_a_settlement_is_flagged_not_billed(r9):
 
     money._print_table("R9 measurement after settlement (50 runs)", counts)
     await money._batch_assertions(env, f"R9 late measurement ({REPEATS} runs)")
+
+
+# ── a deferral has to be observable ──────────────────────────────────────────
+
+
+async def test_a_deferred_receipt_is_audited_with_its_window(r9):
+    """A deferral leaves a record the soak can count and time.
+
+    The bounded window is invisible from the outside: the receipt response says
+    "awaiting the gateway measurement", but nothing said *when* the wait started,
+    so F1 could not report how often it happened or how long it took. The audit
+    row is that record -- one event, with the window and the receipt's claim, so
+    a delayed settlement can be read from the database instead of inferred.
+    """
+    env = r9
+    _body, completion, job = await money._pull_handoff(env)
+    response = await money._submit(env.a, job, env.identity)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "running"
+
+    row = await env.pool.fetchrow(
+        "SELECT detail, created_at FROM ai_audit_log "
+        "WHERE event = 'job.settlement_deferred' AND subject = $1",
+        job["job_id"],
+    )
+    assert row is not None, "a deferred settlement must be observable"
+    detail = row["detail"]
+    detail = json.loads(detail) if isinstance(detail, str) else detail
+    assert detail["window_seconds"] == 0.5, detail
+    assert detail["receipt_output_tokens"] >= 0, detail
+    assert detail["via_gateway"] is True, detail
+
+    await asyncio.wait_for(completion, 20)
+    await _wait_settled(env, job)

@@ -4273,6 +4273,21 @@ class Coordinator:
             # this task closes the window at zero output if it never does. Never
             # sleep here — a pull worker's receipt is posted inside the upload
             # that still owes the gateway its frames.
+            # The wait itself is otherwise invisible: the response only says the
+            # settlement is pending, and a soak aggregating "how long did the
+            # measurement take to arrive" has no start time to subtract from.
+            # One audit row per deferral makes the window measurable without
+            # putting anything the customer controls in the record.
+            await self.store.audit(
+                "job.settlement_deferred",
+                subject=job.job_id,
+                detail={
+                    "window_seconds": window,
+                    "via_gateway": True,
+                    "receipt_input_tokens": receipt.input_tokens,
+                    "receipt_output_tokens": receipt.output_tokens,
+                },
+            )
             self._settle_unmeasured_after_window(job.job_id, window)
             return self._deferred_settlement(job, window)
         overclaim = False

@@ -1380,8 +1380,207 @@ def duplicate_gate(counts: dict[str, int]) -> bool:
     )
 
 
+# ── carried aggregations (C10/F1) ───────────────────────────────────────────
+
+
+def _percentile_block(values: list[float]) -> dict[str, Any]:
+    return {
+        "p50": _percentile(values, 0.50),
+        "p95": _percentile(values, 0.95),
+        "p99": _percentile(values, 0.99),
+        "n": len(values),
+    }
+
+
+def deferral_summary(
+    rows: list[dict[str, Any]], *, honest_nodes: set[str] | None = None
+) -> dict[str, Any]:
+    """R9: how often a receipt waited for the gateway's count, and for how long.
+
+    ``rows`` are per-job: the first ``job.settlement_deferred`` audit row (the
+    moment the receipt arrived without a measurement), the first
+    ``job.gateway_measured`` row (when the count landed, if it ever did), the
+    receipt's claimed output and what was actually billed.
+
+    A cap below the receipt's claim is the R9 rule doing its job on a worker that
+    overclaimed, so only honest nodes count towards the loss this reports: F1
+    requires that number to be 0. ``honest_nodes=None`` means "every node is
+    honest", which is the right reading for a soak that seeded no cheaters.
+    """
+    delays: list[float] = []
+    capped: list[dict[str, Any]] = []
+    for row in rows:
+        deferred_at = row.get("deferred_at")
+        measured_at = row.get("measured_at")
+        if deferred_at is not None and measured_at is not None:
+            delay = (measured_at - deferred_at).total_seconds()
+            if delay >= 0:
+                delays.append(delay)
+        claimed = row.get("receipt_output_tokens")
+        charged = row.get("charged_output_tokens")
+        if claimed is not None and charged is not None and int(charged) < int(claimed):
+            capped.append(row)
+    honest_capped = [
+        row
+        for row in capped
+        if honest_nodes is None or str(row.get("node_id")) in honest_nodes
+    ]
+    return {
+        "jobs_deferred": len(rows),
+        "jobs_measured_after_deferral": len(delays),
+        "jobs_closed_without_measurement": len(rows) - len(delays),
+        "deferral_to_measurement_seconds": _percentile_block(delays),
+        "jobs_with_output_capped_below_receipt": len(capped),
+        "honest_jobs_with_output_capped_below_receipt": len(honest_capped),
+        "honest_capped_job_ids": [str(row.get("job_id")) for row in honest_capped][:10],
+    }
+
+
+def coverage_summary(
+    rows: list[dict[str, Any]], *, floor_fraction: float | None = None
+) -> dict[str, Any]:
+    """D2: samples taken, samples completed, and why the rest were lost.
+
+    ``floor_fraction`` is the reserved-verification-floor setting the run used
+    (``None`` = the app default was left alone), so a floor-on row and a
+    floor-off row can never be confused in the comparison.
+    """
+    sampled = 0
+    by_status: dict[str, int] = {}
+    lost: dict[str, int] = {}
+    for row in rows:
+        count = int(row["n"])
+        status = str(row.get("status") or "unknown")
+        sampled += count
+        by_status[status] = by_status.get(status, 0) + count
+        if status == "lost_sample":
+            reason = str(row.get("reason") or "unspecified")[:48]
+            lost[reason] = lost.get(reason, 0) + count
+    completed = by_status.get("completed", 0)
+    return {
+        "reserved_floor_fraction": floor_fraction,
+        "reserved_floor_enabled": (
+            None if floor_fraction is None else floor_fraction > 0
+        ),
+        "sampled": sampled,
+        "completed": completed,
+        "completed_pct": (round(100.0 * completed / sampled, 1) if sampled else None),
+        "lost": sum(lost.values()),
+        "lost_by_reason": dict(sorted(lost.items())),
+        "by_status": dict(sorted(by_status.items())),
+    }
+
+
+CHAOS_KINDS = ("worker_kill", "coordinator_restart", "redis_restart")
+
+
+def park_recovery(
+    events: list[dict[str, Any]],
+    samples: list[Sample],
+    *,
+    kinds: tuple[str, ...] = CHAOS_KINDS,
+) -> list[dict[str, Any]]:
+    """Seconds from each chaos event until the parked count is back.
+
+    The reference level is the last sample taken at or before the event, so the
+    interval is event-to-recovery and a dip that shows up late cannot shrink it.
+    A run whose parks never return says ``recovered: False`` rather than
+    measuring a level that was never reached.
+    """
+    ordered = sorted(
+        (sample for sample in samples if sample.parks is not None),
+        key=lambda sample: sample.at,
+    )
+    rows: list[dict[str, Any]] = []
+    for event in events:
+        kind = str(event.get("kind") or "")
+        if kind not in kinds:
+            continue
+        at = float(event["at"])
+        before = [sample for sample in ordered if sample.at <= at]
+        if not before:
+            continue
+        pre = int(before[-1].parks or 0)
+        after = [
+            sample
+            for sample in ordered
+            if sample.at > at and int(sample.parks or 0) >= pre
+        ]
+        rows.append(
+            {
+                "kind": kind,
+                "at": at,
+                "pre_parks": pre,
+                "recovered_at": round(after[0].at, 1) if after else None,
+                "seconds": round(after[0].at - at, 1) if after else None,
+                "recovered": bool(after),
+            }
+        )
+    return rows
+
+
+async def deferral_stats(
+    conn: Any, *, honest_nodes: set[str] | None = None
+) -> dict[str, Any]:
+    """R9 rows for one database: the deferrals, their delays and their losses."""
+    rows = await conn.fetch(
+        """WITH deferred AS (
+               SELECT subject AS job_id,
+                      MIN(created_at) AS deferred_at,
+                      MAX((detail->>'receipt_output_tokens')::int)
+                          AS receipt_output_tokens
+               FROM ai_audit_log
+               WHERE event = 'job.settlement_deferred' AND subject IS NOT NULL
+               GROUP BY subject
+           ), measured AS (
+               SELECT subject AS job_id, MIN(created_at) AS measured_at
+               FROM ai_audit_log
+               WHERE event = 'job.gateway_measured' AND subject IS NOT NULL
+               GROUP BY subject
+           )
+           SELECT d.job_id, j.node_id, d.deferred_at, m.measured_at,
+                  d.receipt_output_tokens, j.output_tokens AS charged_output_tokens
+           FROM deferred d
+           LEFT JOIN measured m ON m.job_id = d.job_id
+           LEFT JOIN ai_jobs j ON j.job_id = d.job_id"""
+    )
+    summary = deferral_summary([dict(row) for row in rows], honest_nodes=honest_nodes)
+    summary["zero_output_closures"] = int(
+        await conn.fetchval(
+            """SELECT COUNT(*) FROM ai_audit_log
+               WHERE event = 'job.billing_review'
+                 AND detail->>'reason' LIKE '%gateway_output_unmeasured%'"""
+        )
+        or 0
+    )
+    summary["late_measurement_flags"] = int(
+        await conn.fetchval(
+            """SELECT COUNT(*) FROM ai_audit_log
+               WHERE event = 'job.billing_review'
+                 AND detail->>'reason' LIKE '%gateway_measured_after_settlement%'"""
+        )
+        or 0
+    )
+    return summary
+
+
+async def verification_coverage(
+    conn: Any, *, floor_fraction: float | None = None
+) -> dict[str, Any]:
+    rows = await conn.fetch(
+        """SELECT status, COALESCE(reason, '') AS reason, COUNT(*) AS n
+           FROM ai_verifications GROUP BY 1, 2"""
+    )
+    return coverage_summary([dict(row) for row in rows], floor_fraction=floor_fraction)
+
+
 async def _db_report(
-    pool: Any, *, sweep_ttl: int, pull_redis_url: str
+    pool: Any,
+    *,
+    sweep_ttl: int,
+    pull_redis_url: str,
+    floor_fraction: float | None = None,
+    honest_nodes: set[str] | None = None,
 ) -> dict[str, Any]:
     from app.ai.config import AISettings
     from app.ai.keyring import KeyRing
@@ -1446,6 +1645,8 @@ async def _db_report(
         verification = await conn.fetch(
             "SELECT status, COUNT(*) AS n FROM ai_verifications GROUP BY status"
         )
+        deferrals = await deferral_stats(conn, honest_nodes=honest_nodes)
+        coverage = await verification_coverage(conn, floor_fraction=floor_fraction)
     return {
         "sweep": {"passes": sweeps, "expired": len(expired)},
         "jobs_by_status": dict(sorted(by_status.items())),
@@ -1467,6 +1668,8 @@ async def _db_report(
         "verifications_by_status": {
             row["status"]: int(row["n"]) for row in verification
         },
+        "deferrals": deferrals,
+        "verification_coverage": coverage,
     }
 
 
@@ -1502,15 +1705,17 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         "TCDN_AI_PULL_QUEUE_TTL_SECONDS": str(args.queue_ttl_seconds),
         "TCDN_AI_RATE_LIMIT_PER_MINUTE": "100000",
         "TCDN_AI_RATE_LIMIT_BURST": "100000",
-        # Canaries run every 30 s so a ten-minute soak still gets probes; the
-        # production default (600 s) would never fire inside it.
-        "TCDN_AI_CANARY_INTERVAL_SECONDS": "30",
-        "TCDN_AI_CANARY_DISPATCH_BATCH": "4",
-        # The host middleware's global per-IP window (300 requests / 10 s) is a
-        # CDN control; 50 AI clients on loopback would trip it and the soak
-        # would measure that instead of the pull path.
+        # Canaries every 30 s so a ten-minute soak still gets probes; F1 asks for
+        # the DEFAULT schedule instead (no override at all), so this is opt-in.
         "RATE_LIMIT_GLOBAL": "1000000",
     }
+    if args.canary_schedule == "fast":
+        overrides["TCDN_AI_CANARY_INTERVAL_SECONDS"] = "30"
+        overrides["TCDN_AI_CANARY_DISPATCH_BATCH"] = "4"
+    if args.reserved_floor_fraction is not None:
+        overrides["TCDN_AI_VERIFICATION_RESERVED_SLOTS_FRACTION"] = str(
+            args.reserved_floor_fraction
+        )
     seed = await real._seed()
     env = await real._boot(
         seed,
@@ -1693,8 +1898,20 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                 for name in (samples[0].rss_kb if samples else {})
             },
         }
+        honest_nodes = {
+            slot.node_id
+            for slot in slots
+            if slot.cheater == 0.0 and slot.colluding is None
+        }
+        report["reserved_floor_fraction"] = args.reserved_floor_fraction
+        report["canary_schedule"] = args.canary_schedule
+        report["park_recovery"] = park_recovery(events, samples)
         report["database_report"] = await _db_report(
-            seed.pool, sweep_ttl=args.sweep_ttl, pull_redis_url=pull_redis
+            seed.pool,
+            sweep_ttl=args.sweep_ttl,
+            pull_redis_url=pull_redis,
+            floor_fraction=args.reserved_floor_fraction,
+            honest_nodes=honest_nodes,
         )
         from scripts.ledger_invariants import run_checks as run_ledger_checks
 
@@ -1772,6 +1989,45 @@ def _summary(report: dict[str, Any]) -> str:
     )
     for reason, count in report.get("park_errors", {}).items():
         lines.append(f"park error x{count}: {reason}")
+    deferrals = db["deferrals"]
+    lines.append(
+        f"R9 deferrals: jobs={deferrals['jobs_deferred']} "
+        f"measured={deferrals['jobs_measured_after_deferral']} "
+        f"closed_without_measurement="
+        f"{deferrals['jobs_closed_without_measurement']} "
+        f"zero_output_closures={deferrals['zero_output_closures']} "
+        f"late_measurement_flags={deferrals['late_measurement_flags']}"
+    )
+    lines.append(
+        f"R9 deferral-to-measurement s: {deferrals['deferral_to_measurement_seconds']}"
+    )
+    lines.append(
+        "R9 output capped below receipt: "
+        f"{deferrals['jobs_with_output_capped_below_receipt']} jobs, "
+        f"honest={deferrals['honest_jobs_with_output_capped_below_receipt']} "
+        f"(must be 0) {deferrals['honest_capped_job_ids']}"
+    )
+    coverage = db["verification_coverage"]
+    lines.append(
+        f"D2 verification coverage: reserved floor="
+        f"{coverage['reserved_floor_fraction']} "
+        f"(enabled={coverage['reserved_floor_enabled']}) "
+        f"sampled={coverage['sampled']} completed={coverage['completed']} "
+        f"({coverage['completed_pct']}%) lost={coverage['lost']} "
+        f"by_reason={coverage['lost_by_reason']} "
+        f"statuses={coverage['by_status']}"
+    )
+    recuries = report.get("park_recovery") or []
+    if recuries:
+        lines.append("parks recovery per chaos event:")
+        for row in recuries:
+            lines.append(
+                f"  {row['kind']} at {row['at']}s: pre={row['pre_parks']} "
+                f"recovered_at={row['recovered_at']} "
+                f"seconds={row['seconds']} recovered={row['recovered']}"
+            )
+    else:
+        lines.append("parks recovery per chaos event: no chaos events")
     lines.append(f"clients cancelled at drain timeout: {report['drain_timeout_hit']}")
     lines.append(f"app log lines: {report['app_logs']}")
     lines.append(f"receipt submission failures: {report.get('receipt_failures', {})}")
@@ -1808,6 +2064,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sweep-ttl", type=int, default=60)
     parser.add_argument("--drain-timeout", type=float, default=180.0)
     parser.add_argument("--verification-sample-pct", type=int, default=0)
+    #: F1 wants the shipping canary schedule; ``fast`` restores the 30 s / 4-per
+    #: -tick overrides the shorter soaks use so a ten-minute run still probes.
+    parser.add_argument(
+        "--canary-schedule", choices=("default", "fast"), default="default"
+    )
+    #: D2 comparison: the same 50-client run with the reserved floor set and off.
+    #: Omitted means the app default is left alone and the report says so.
+    parser.add_argument("--reserved-floor-fraction", type=float, default=None)
     parser.add_argument("--owners", type=int, default=2)
     parser.add_argument(
         "--age-owners-seconds",
