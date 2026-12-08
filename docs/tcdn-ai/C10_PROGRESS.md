@@ -26,7 +26,12 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | Lane finding — real-Ollama cold-load timeout (test artefact) | DONE | e96cc3b | report §3d; engine warmed, client timeout 120 s; 1 passed in 9.53 s |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
-| F1 — soak S-a / S-b at final commit | NOT DONE | — | — |
+| F1 prep — soak aggregates R9 deferrals, D2 coverage, per-event parks recovery | DONE | 9e3486e | `tests/test_ai_soak_report.py` (8 tests), `tests/test_ai_gateway_measurement_authority.py::test_a_deferred_receipt_is_audited_with_its_window`; lane 1123 passed |
+| F1-a finding — an aborted handoff bills zero output for an honest worker | OPEN (fix next) | — | report §5, S-a attempt 1: 13/16189 jobs, `eef64edf…` full audit trail |
+| F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | OPEN | — | report §5 |
+| F1-c — canary stats absent without `--canaries`; detection run still owed | OPEN | — | report §5 |
+| F1-d — 3 `APIError` failures classified `unknown` | OPEN | — | report §5 |
+| F1 — soak S-a / S-b at final commit | PARTIAL | — | report §5 (S-a attempt 1 pasted: 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, parks recovery 16.3/29.6/25.5/6.4 s; not a pass: F1-a) |
 | F2 — slice standalone proof | NOT DONE | — | — |
 | F3 — ci_local.sh full run | NOT DONE | — | — |
 | F4 — all gates | NOT DONE | — | — |
@@ -78,7 +83,16 @@ do not use sudo"), no F-item was started and nothing was changed in the tree.
 
 ## Next item
 
-**F1** — fresh worktree at the FINAL commit (9b2fbf5), isolated containers:
+**F1-a** — the money-path fix the S-a run exposed: an honest worker's output is
+billed zero when the customer's request ends before `Gateway.complete()` reaches
+`_finalize()`. Failing test first (abort a live streaming request after some
+frames; assert a gateway measurement exists with the delivered frame count and
+the job settles at min(receipt, delivered) instead of 0), then the fix, the full
+lane, push, CI. After that F1-b (rerun S-a and S-b at `--temperature 0`), F1-c
+(detection run with `--canaries` + cheaters, and canary tallies in the report),
+F1-d (carry the client error text for unnamed codes), then F2, F3, F4.
+
+Original F1 brief, for the record — fresh worktree at the FINAL commit, isolated containers:
 S-a (30 min, 15 clients, full chaos) and S-b (10 min, 50 clients), verification
 on at 8%, canaries on the default schedule. F1 also carries D2's 50-client
 saturation coverage number and the R9 deferral statistics (deferred receipts,

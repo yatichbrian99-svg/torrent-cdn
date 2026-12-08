@@ -1802,8 +1802,127 @@ change. Flagged for a decision, not changed.
 | c56af6e | D2 — reserved verification capacity (partial: code + tests) |
 | f950413 | ws HIGH — lockfile-only bump to the patched release |
 | e74d78b | X1 — hostile-input boundary and settlement replay tests |
+| 9e3486e | F1 prep — soak reports R9 deferrals, D2 coverage and per-event parks recovery; deferral audited |
 | 88cdeb5 | docs — X5 fuzz artifact and the X2/X3/X4 gap |
 | 0c57a33 | X2 — two-process money races, refund overflow and strict receipt fields |
 | 0df39d8 | docs — X2 evidence |
 | fa61454 | X3 — bounded park retry, loop survives a refused handoff, policy-lane readiness |
 | a0fdbc3 | X4 — verification ticket minted at handoff, wider canary bank, canary start window |
+
+## §5 F1 — soak at the final commit (9e3486e)
+
+Fresh worktree `.worktrees/f1` checked out at `9e3486e`, isolated containers
+(`c10-pg` :55432, `c10-redis` :56379), never the dev cluster.
+
+### S-a, attempt 1 — 30 min, 15 clients, full chaos, verification 8%, default canaries
+
+Command (from the worktree's `backend/`):
+
+```
+python scripts/pull_soak.py --duration 1800 --clients 15 --workers 20 \
+  --verification-sample-pct 8 --canary-schedule default \
+  --chaos-after 240 --kill-interval 300 --redis-container c10-redis \
+  --out /tmp/f1_sa.json
+```
+
+Pasted summary (`/tmp/f1_sa.log`, exit=0, full 1800 s load):
+
+```
+soak: 20 workers, 15 clients, 1800.0s load + 1.3s drain, database soak_1796720391_5744fc
+client attempts=16355 ok=16176 failed=45 retried=134
+error codes: {'APIConnectionError': 82, 'APIError': 3, 'no_eligible_worker': 1,
+  'pull_frame_store_unavailable': 4, 'pull_handoff_failed': 69,
+  'pull_store_unavailable': 3, 'rate_limit_unavailable': 10,
+  'worker_stream_incomplete': 7}
+failure classes: {'pull_handoff_failed': 'capacity',
+  'worker_stream_incomplete': 'capacity', 'APIConnectionError': 'chaos',
+  'APIError': 'unknown', 'pull_store_unavailable': 'capacity',
+  'rate_limit_unavailable': 'capacity', 'no_eligible_worker': 'capacity',
+  'pull_frame_store_unavailable': 'fault'}
+first-token ms {'p50': 828.8949, 'p95': 1411.9323, 'p99': 1857.5587, 'n': 16176}
+total ms {'p50': 1204.1445, 'p95': 1984.0534, 'p99': 2665.0296, 'n': 16176}
+jobs by status: {'failed': 76, 'settled': 16189}
+settled 16189 for 707319 micro
+open holds after sweep: 0 (0 micro)
+customer duplicate executions: 0 (split-paid jobs: 0, duplicate receipts: 0)
+verification re-executions: 0 jobs / 0 paid runs (expected)
+duplicate gate: PASS
+ledger invariants: PASS ([])
+redis clients start/max/end: 57/75/75
+parks start/max/end: 20/20/14
+rss coordinator_0 kB start/max/end: 116212/166696/166696
+rss coordinator_1 kB start/max/end: 116016/157996/151912
+worker kills: 3
+heartbeat failures: 30 by type {'ConnectError': 30}
+R9 deferrals: jobs=16189 measured=16176 closed_without_measurement=13
+  zero_output_closures=13 late_measurement_flags=0
+R9 deferral-to-measurement s: {'p50': 0.115, 'p95': 0.2336, 'p99': 0.3391, 'n': 16176}
+R9 output capped below receipt: 13 jobs, honest=13 (must be 0) [...]
+D2 verification coverage: reserved floor=None (enabled=None) sampled=1312
+  completed=0 (0.0%) lost=0 by_reason={} statuses={'skipped_nondeterministic': 1312}
+parks recovery per chaos event:
+  worker_kill at 540.1s: pre=13 recovered_at=556.4 seconds=16.3 recovered=True
+  worker_kill at 840.2s: pre=15 recovered_at=869.8 seconds=29.6 recovered=True
+  coordinator_restart at 1140.1s: pre=18 recovered_at=1165.6 seconds=25.5 recovered=True
+  worker_kill at 1159.2s: pre=6 recovered_at=1165.6 seconds=6.4 recovered=True
+clients cancelled at drain timeout: 0
+receipt submission failures: {}
+```
+
+Zero 5xx: no error code in the run is a 5xx (`no_eligible_worker`,
+`pull_handoff_failed`, `worker_stream_incomplete`, `pull_store_unavailable`,
+`pull_frame_store_unavailable`, `rate_limit_unavailable` are the app's own 503
+codes; `APIConnectionError` is the client's transport abort under chaos).
+
+What this run does **not** establish, and why (all four are findings):
+
+**F1-a (money path, honest worker loses output).** 13 of 16189 settled jobs
+closed at zero output for an honest worker. One, `eef64edfd45a46a69751acf14fa6c576`,
+in full:
+
+```
+job.placed               {"hold_micro":303,"quoted_micro":111,...}
+job.settlement_deferred  {"window_seconds":5.0,"receipt_output_tokens":6,"receipt_input_tokens":5}
+job.billing_review       {"reason":"gateway_output_unmeasured","gateway_measured":false,
+                          "receipt_output_tokens":6,"charged_output_tokens":0}
+job.settled              {"billed_from":"gateway_measurement_absent","total_micro":15,...}
+```
+
+The worker signed a receipt claiming 6 output tokens and the job billed 0 output.
+Mechanism: `Gateway.complete()` only reaches `_finalize()` (the only writer of a
+gateway measurement) after the consumer drains the frame stream. When the
+customer's request ends first — client abort under chaos — no measurement is
+ever recorded, so the 5 s window closes at zero output and the worker is paid
+input only. Fix direction: record the measurement of what was actually
+delivered (frames tallied before the abort) on an abnormal stream end, so
+settlement takes min(receipt, delivered) instead of 0. Needs a failing test
+first. **This is why S-a attempt 1 is not a pass.**
+
+**F1-b (D2 cannot be read).** All 1312 samples were
+`skipped_nondeterministic` / `nondeterministic_request`: the soak's stub streams
+at temperature 1.0, and verification is only meaningful on a deterministic
+request. S-a/S-b must run with `--temperature 0` for the coverage number to
+mean anything.
+
+**F1-c (canary stats absent).** `ai_canary_runs` is empty: the soak registers a
+known-answer probe only with `--canaries` (or a private bank), so this run
+issued, passed and failed zero canaries. Detection (3 solo cheaters, 1
+intermittent, 1 colluding pair, owner gate on, aged owners) needs its own run
+and the canary tallies added to the report.
+
+**F1-d (unnamed cause).** 3 failures were classified `APIError` →
+`unknown`. F1 requires every failure under a named cause, so the report has to
+carry the client's own error text for that code.
+
+### The earlier 6386 `no_eligible_worker` and 693 `pull_handoff_failed`
+
+The mechanism, and the number this run measures for it: when a coordinator
+process restarts, its parked long-polls die with it. Until workers re-park, a
+request routed to that replica finds no parked worker and fails
+`no_eligible_worker` (503), and a handoff to a node that has not re-parked fails
+`pull_handoff_failed`. The measured recovery for exactly that event here is
+**25.5 s from restart to the parked count returning to its pre-event level**
+(18 parked before, 18+ at 1165.6 s), with `no_eligible_worker` at 1 for the
+whole 30-minute run. The earlier 6386/693 predate the park-recovery work in this
+phase and their database has since been dropped, so those two counts are **not
+re-derivable**; the recovery time above is the measurement that explains them.
