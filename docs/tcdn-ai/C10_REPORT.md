@@ -1926,3 +1926,93 @@ request routed to that replica finds no parked worker and fails
 whole 30-minute run. The earlier 6386/693 predate the park-recovery work in this
 phase and their database has since been dropped, so those two counts are **not
 re-derivable**; the recovery time above is the measurement that explains them.
+
+## §5a F1-a — a measurement on every gateway exit path (57477c7+)
+
+**The finding.** S-a attempt 1 left 13 of 16189 jobs settled at zero output with
+`gateway_measured: false` while the worker's signed receipt reported a real
+answer (`eef64edfd45a46a69751acf14fa6c576`: 6 out / 5 in, settled 15 micro). The
+cause was structural: `Gateway._finalize` was the *only* writer of a gateway
+measurement and it runs after the last frame, so every exit that is not the happy
+one — a customer disconnect, a stream that dies mid-answer, a cancelled request —
+skipped it. The R9 window then closed the job at zero output, and an honest
+worker was paid nothing for output the gateway had already served.
+
+**Reproduction first.** Three tests in `tests/test_ai_gateway_measurement_authority.py`
+drive the real pull protocol against two uvicorn replicas: park, place streaming,
+signed `pull-start`, sealed token frames into the real `/pull-frames` route, then
+(1) the customer reads two tokens and hangs up, (2) the worker's engine dies after
+three frames (well-formed frame, undecryptable ciphertext), (3) the request task
+is cancelled. Before the fix all three failed with "an abandoned stream recorded
+no measurement"; the first two are the two producers of S-a's 13.
+
+**The fix.** `Gateway.abandon()` schedules a tracked, shielded write of the same
+count `_finalize` would have written (`max(streamed frames, estimate of the
+delivered text)`), and `_write_abandoned` does nothing when a measurement already
+exists, so the normal handoff and the abort path cannot disagree and cannot
+double-write. The streaming route wraps its generator in
+`_measured_on_every_exit`, whose `finally` runs on completion, on both error
+exits, and on a cancelled/disconnected client; `complete()` does the same for the
+non-streaming path. A path that delivered nothing writes nothing, which keeps
+R9's zero-frame rule: no delivery, no bill.
+
+**Result (50 runs per exit path, two replicas, `TCDN_R9_REPEATS=50`).**
+
+```
+F1-a client disconnect after frames (100 runs)
+outcomes                                                                   runs
+disconnected mid-answer                                                      50
+receipt: 200                                                                 50
+
+F1-a disconnect (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+
+ledger_invariants.py after F1-a disconnect (50 runs):
+PASS ledger_balanced (151) — 151 postings, 100002838 micro moved
+PASS job_totals_match_ledger (50) — 50 settled jobs match their postings
+PASS splits_exact (50) — 50 settled jobs split exactly
+PASS no_negative_available (1) — 1 customer accounts have a non-negative balance
+PASS no_orphan_holds (0) — no open hold belongs to a finished job
+open holds: 0 (0 micro); ledger entries: 151 (100002838 micro)
+
+F1-a worker dies after frames (50 runs)
+outcomes                                                                   runs
+gateway: 400 400 aead_auth_failed                                            50
+
+F1-a dead stream (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+
+ledger_invariants.py after F1-a dead stream (50 runs):
+PASS ledger_balanced (151) — 151 postings, 100001050 micro moved
+PASS job_totals_match_ledger (50) — 50 settled jobs match their postings
+PASS splits_exact (50) — 50 settled jobs split exactly
+PASS no_negative_available (1) — 1 customer accounts have a non-negative balance
+PASS no_orphan_holds (0) — no open hold belongs to a finished job
+open holds: 0 (0 micro); ledger entries: 151 (100001050 micro)
+
+F1-a coordinator cancellation (50 runs)
+outcomes                                                                   runs
+cancelled                                                                    50
+
+F1-a cancellation (50 runs): open holds=0 (orphaned=0), double-settled jobs=0, jobs paid to >1 worker=0
+
+ledger_invariants.py after F1-a cancellation (50 runs):
+PASS ledger_balanced (151) — 151 postings, 100008400 micro moved
+PASS job_totals_match_ledger (50) — 50 settled jobs match their postings
+PASS splits_exact (50) — 50 settled jobs split exactly
+PASS no_negative_available (1) — 1 customer accounts have a non-negative balance
+PASS no_orphan_holds (0) — no open hold belongs to a finished job
+open holds: 0 (0 micro); ledger entries: 151 (100008400 micro)
+```
+
+Every run asserted the shape the ruling requires: a measurement exists, its
+`token_frames` is at least 1, `0 < billed output <= delivered`, the bill is
+either `min(receipt, delivered)` or the gateway's own (larger) count under R9's
+existing underclaim rule, and the customer's total equals that basis. R9's
+zero-frame test still settles at 0 output with `gateway_output_unmeasured`, and
+the deferred-window test still passes.
+
+**What this does not cover.** A client that stops reading *without closing*
+(uvicorn's write blocks on a paused transport) leaves the request task alive; the
+job then reaches the sweep, which releases the hold and bills nothing. That is a
+different failure from F1-a — no delivery is lost, the answer is simply never
+finished — and it is **not measured** here. It surfaced only as a test-harness
+wedge, not as a product observation.

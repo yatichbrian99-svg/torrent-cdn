@@ -26,12 +26,23 @@ import json
 import os
 import time
 from collections import Counter
+from contextlib import suppress
 
+import httpx
 import pytest
 import pytest_asyncio
 
+from app.ai import crypto
 from app.ai.clock import now_unix
 from app.ai.models import GatewayMeasurement
+from app.ai.service import PULL_START_DOMAIN
+from tcdn_ai_sdk.protocol import (
+    FINAL_FRAME,
+    TOKEN_FRAME,
+    encode_frame,
+    session_context,
+    stream_aad,
+)
 from tests import test_ai_money_races as money
 from tests import test_ai_pull_real_app as real
 
@@ -384,3 +395,317 @@ async def test_a_deferred_receipt_is_audited_with_its_window(r9):
 
     await asyncio.wait_for(completion, 20)
     await _wait_settled(env, job)
+
+
+# ── F1-a: a customer that leaves mid-answer ─────────────────────────────────
+#
+# The first S-a soak exposed this: 13 of 16189 jobs settled at zero output with
+# ``gateway_measured: false`` while the worker's receipt reported a real answer.
+# The only gateway-measurement writer was ``Gateway._finalize``, which runs
+# *after* the last frame — so a customer that disconnects after some tokens (or
+# a stream that dies mid-answer) never reaches it. The R9 window then closed the
+# job at zero output, and an honest worker was paid nothing for output the
+# gateway had already served.
+#
+# The rule these tests pin: every exit path that delivered at least one token
+# records what it delivered, and the job settles at min(receipt, delivered) —
+# never zero when frames were delivered, never above them. A path that delivered
+# nothing still records nothing and still bills zero (R9's original rule).
+
+
+def _w2c(env, sealed: dict) -> bytes:
+    """The session key the worker would have derived from the handoff."""
+    shared = crypto.x25519_shared_secret(
+        env.identity.session_private_key, sealed["client_public_key"]
+    )
+    _c2w, w2c = crypto.derive_session_keys(
+        shared,
+        salt=crypto.b64d(sealed["salt"]),
+        context=session_context(sealed["job_id"]),
+    )
+    return w2c
+
+
+async def _park(env, client):
+    """Park on A and return the pending park request (resolves at handoff)."""
+    await money._only(env, env.node.node_id, transport="pull")
+    parked = asyncio.create_task(
+        env.a.post(
+            f"/api/ai/v1/nodes/{env.node.node_id}/pull",
+            json=real._park_envelope(env, wait_seconds=8),
+            headers=money._auth(env),
+            timeout=20,
+        )
+    )
+    await real._wait_parked(env, task=parked)
+    return parked
+
+
+async def _upload(
+    env,
+    client,
+    handed: dict,
+    texts: list[str],
+    *,
+    receipt: dict,
+    corrupt_after: int | None = None,
+) -> None:
+    """Upload sealed token frames exactly as the worker's producer would.
+
+    The frames are appended through the real pull-frames route, with the claim
+    proof in headers, so the gateway decrypts what a worker would have sent.
+    """
+    sealed = handed["sealed"]
+    started = await client.post(
+        f"/api/ai/v1/jobs/{sealed['job_id']}/pull-start",
+        json=real._start_envelope(env, sealed["job_id"], handed["claim_id"]),
+        headers=money._auth(env),
+    )
+    assert started.status_code == 200, started.text
+    w2c = _w2c(env, sealed)
+    blob = b"".join(
+        encode_frame(
+            TOKEN_FRAME,
+            crypto.aead_encrypt(w2c, text.encode(), stream_aad(sealed["job_id"], i)),
+        )
+        for i, text in enumerate(texts)
+    )
+    # The upload route requires the closing frame. ``receipt=None`` sends an
+    # empty document, which is the worker that died before signing one.
+    if corrupt_after is not None:
+        # A worker whose engine dies mid-answer: the frame is well-formed, its
+        # ciphertext is not, so the gateway fails while it decrypts the stream.
+        blob += encode_frame(TOKEN_FRAME, crypto.aead_encrypt(w2c, os.urandom(16), b""))
+    blob += encode_frame(FINAL_FRAME, json.dumps(receipt).encode())
+    sent_at = int(time.time())
+    signature = crypto.sign(
+        PULL_START_DOMAIN,
+        {
+            "node_id": env.identity.node_id,
+            "job_id": sealed["job_id"],
+            "claim_id": handed["claim_id"],
+            "sent_at": sent_at,
+        },
+        env.identity.identity_private_key,
+    )
+    response = await client.post(
+        f"/api/ai/v1/jobs/{sealed['job_id']}/pull-frames",
+        content=blob,
+        headers={
+            **money._auth(env),
+            "X-TCDN-Node-Id": env.identity.node_id,
+            "X-TCDN-Claim-Id": handed["claim_id"],
+            "X-TCDN-Sent-At": str(sent_at),
+            "X-TCDN-Signature": signature,
+            "Content-Type": "application/octet-stream",
+        },
+    )
+    assert response.status_code == 200, response.text
+    await _storage(env, sealed["job_id"])
+
+
+async def _storage(env, job_id: str) -> dict:
+    job = await env.pool.fetchrow("SELECT * FROM ai_jobs WHERE job_id = $1", job_id)
+    assert job is not None
+    return job
+
+
+async def _measured(env, job_id: str) -> dict | None:
+    return await env.coordinator.store.get_gateway_measurement(job_id)
+
+
+async def _wait_measured(env, job_id: str, timeout: float = 10.0) -> dict | None:
+    """The abandoned write is a background task; give it a bounded moment."""
+    deadline = time.monotonic() + timeout
+    measured = None
+    while time.monotonic() < deadline:
+        measured = await _measured(env, job_id)
+        if measured is not None:
+            return measured
+        await asyncio.sleep(0.05)
+    return measured
+
+
+def _stream_body(env) -> dict:
+    return {
+        "model": env.model,
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 8,
+        "stream": True,
+    }
+
+
+async def test_a_client_that_disconnects_still_pays_for_what_it_read(r9):
+    """The customer reads two tokens and hangs up.
+
+    The receipt claims eight output tokens; the gateway served the frames it
+    streamed. Before F1-a this job settled at zero output and was flagged
+    ``gateway_output_unmeasured`` — an honest worker's answer given away.
+    """
+    env = r9
+    counts: Counter = Counter()
+    for index in range(REPEATS):
+        client = _replica(env, index)
+        parked = await _park(env, client)
+        request = client.build_request(
+            "POST",
+            "/v1/chat/completions",
+            json=_stream_body(env),
+            headers=money._auth(env),
+        )
+        sending = asyncio.create_task(client.send(request, stream=True))
+        handed = (await asyncio.wait_for(parked, 10)).json()
+        job = await _storage(env, handed["job_id"])
+        await _upload(
+            env,
+            client,
+            handed,
+            [f"word{i} " for i in range(6)],
+            receipt=money._envelope(money._payload(job), env.identity),
+        )
+
+        response = await asyncio.wait_for(sending, 20)
+        # Read until at least two token payloads have arrived, so the abort is
+        # genuinely mid-answer (httpx chunks are not SSE events).
+        seen = ""
+        async for chunk in response.aiter_text():
+            seen += chunk
+            if seen.count("word") >= 2:
+                break
+        # Hang up the way a customer's browser does. The client task is then
+        # cancelled too: a real disconnect tears down the request on both sides,
+        # and leaving the send task alive here only wedges it on a closed socket.
+        await response.aclose()
+        sending.cancel()
+        with suppress(asyncio.CancelledError, httpx.HTTPError):
+            await sending
+        assert seen.count("word") >= 2, seen[:200]
+        counts["disconnected mid-answer"] += 1
+
+        receipt = await money._submit(_replica(env, index), job, env.identity)
+        counts[f"receipt: {receipt.status_code}"] += 1
+        assert receipt.status_code == 200, receipt.text
+
+        record = await _wait_settled(env, job)
+        measured = await _wait_measured(env, job["job_id"])
+        assert measured is not None, (
+            f"{job['job_id']}: an abandoned stream recorded no measurement"
+        )
+        delivered = int(measured["completion_tokens"])
+        assert measured["token_frames"] >= 1, measured
+        assert 0 < record["output_tokens"] <= delivered, dict(record)
+        # The receipt's claim caps the bill; when the gateway counted MORE than
+        # the receipt claimed, R9's existing underclaim rule bills the gateway's
+        # own number. Both are the delivery, neither is zero.
+        assert record["output_tokens"] in {min(8, delivered), delivered}, dict(record)
+        # Input bills on the receipt's count unless the gateway's own prompt
+        # count is the lower authority for this job (R9's existing rule).
+        assert record["total_micro"] in {
+            money._cost(40, record["output_tokens"]),
+            money._cost(int(measured["prompt_tokens"]), record["output_tokens"]),
+        }, dict(record)
+        await _assert_one_settlement(env, job, total_micro=record["total_micro"])
+
+    money._print_table("F1-a client disconnect after frames", counts)
+    await money._batch_assertions(env, f"F1-a disconnect ({REPEATS} runs)")
+
+
+async def test_a_stream_that_dies_after_frames_still_records_them(r9):
+    """The worker stops sending mid-answer and the request fails.
+
+    No final frame arrives, so the non-streaming handoff raises
+    ``worker_stream_incomplete`` after three delivered frames. The worker never
+    signed a receipt for this job in practice, but if it does (a retry that
+    lands late), the delivery still caps what can be billed.
+    """
+    env = r9
+    counts: Counter = Counter()
+    for index in range(REPEATS):
+        client = _replica(env, index)
+        parked = await _park(env, client)
+        request = client.build_request(
+            "POST",
+            "/v1/chat/completions",
+            json={**_stream_body(env), "stream": False},
+            headers=money._auth(env),
+        )
+        sending = asyncio.create_task(client.send(request))
+        handed = (await asyncio.wait_for(parked, 10)).json()
+        job = await _storage(env, handed["job_id"])
+        await _upload(
+            env,
+            client,
+            handed,
+            ["one ", "two ", "three "],
+            receipt=money._envelope(money._payload(job), env.identity),
+            corrupt_after=3,
+        )
+
+        response = await asyncio.wait_for(sending, 20)
+        counts[f"gateway: {response.status_code} {money._outcome(response)}"] += 1
+        assert response.status_code >= 400, response.text
+
+        measured = await _wait_measured(env, job["job_id"])
+        assert measured is not None, "a dead stream recorded no measurement"
+        delivered = int(measured["completion_tokens"])
+        assert measured["token_frames"] == 3, measured
+        assert delivered >= 3, measured
+
+        receipt = await money._submit(_replica(env, index), job, env.identity)
+        assert receipt.status_code == 200, receipt.text
+        record = await _wait_settled(env, job)
+        # Billed at the delivery, not the claim, and never above it.
+        assert record["output_tokens"] == 3, dict(record)
+        assert record["total_micro"] in {
+            money._cost(40, 3),
+            money._cost(int(measured["prompt_tokens"]), 3),
+        }, dict(record)
+
+    money._print_table("F1-a worker dies after frames", counts)
+    await money._batch_assertions(env, f"F1-a dead stream ({REPEATS} runs)")
+
+
+async def test_coordinator_cancellation_records_the_delivery(r9):
+    """The request task is cancelled while the gateway holds frames.
+
+    This is the shutdown / timeout path: nothing on the customer side is at
+    fault, the gateway has already decrypted N tokens, and the job must not be
+    closed at zero output when a receipt arrives.
+    """
+    env = r9
+    counts: Counter = Counter()
+    for index in range(REPEATS):
+        client = _replica(env, index)
+        parked = await _park(env, client)
+        request = client.build_request(
+            "POST",
+            "/v1/chat/completions",
+            json={**_stream_body(env), "stream": False},
+            headers=money._auth(env),
+        )
+        sending = asyncio.create_task(client.send(request))
+        handed = (await asyncio.wait_for(parked, 10)).json()
+        job = await _storage(env, handed["job_id"])
+        await _upload(
+            env,
+            client,
+            handed,
+            [f"word{i} " for i in range(60)],
+            receipt=money._envelope(money._payload(job), env.identity),
+        )
+        await asyncio.sleep(0.05)
+        sending.cancel()
+        counts["cancelled"] += 1
+
+        measured = await _wait_measured(env, job["job_id"])
+        assert measured is not None, "a cancelled request recorded no measurement"
+        assert measured["token_frames"] >= 1, measured
+
+        receipt = await money._submit(_replica(env, index), job, env.identity)
+        assert receipt.status_code == 200, receipt.text
+        record = await _wait_settled(env, job)
+        delivered = int(measured["completion_tokens"])
+        assert 0 < record["output_tokens"] <= delivered, dict(record)
+
+    money._print_table("F1-a coordinator cancellation", counts)
+    await money._batch_assertions(env, f"F1-a cancellation ({REPEATS} runs)")

@@ -26,6 +26,7 @@ from . import gateway as gateway_module
 from .errors import AIError, UnavailableError
 from .gateway import (
     Gateway,
+    GatewayStream,
     chunk_body,
     completion_body,
     model_list_body,
@@ -178,6 +179,34 @@ def _sse(payload: dict[str, Any] | str) -> str:
     return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
 
 
+async def _measured_on_every_exit(
+    source: AsyncIterator[str],
+    gateway: Gateway,
+    stream: GatewayStream,
+    delivered: list[str],
+) -> AsyncIterator[str]:
+    """Pass the event stream through, and measure the delivery however it ends.
+
+    F1-a: a customer disconnect cancels the response generator at a ``yield``,
+    and the streaming route's branches below never run — so the gateway's only
+    measurement writer (``_finalize``) was skipped and the job later settled at
+    zero output for output that had been served. This wrapper's ``finally`` runs
+    on completion, on both error exits, and on a cancelled/disconnected client.
+
+    The call is idempotent: the normal exit already measured, and
+    ``settle_abandoned`` writes nothing when a measurement exists or when no
+    token was delivered (R9's zero-frame rule).
+    """
+    try:
+        async for chunk in source:
+            yield chunk
+    finally:
+        # Scheduled, never awaited: this ``finally`` also runs while the task is
+        # being cancelled, and an await here can be cancelled with it. The task
+        # is referenced by the coordinator, so it outlives the disconnect.
+        gateway.abandon(stream, "".join(delivered))
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
@@ -221,8 +250,12 @@ async def chat_completions(
         await events.aclose()
         raise
 
+    # Held outside the generator so the wrapper below can still see what was
+    # delivered when a disconnect tears the generator down (F1-a).
+    delivered: list[str] = []
+
     async def event_stream() -> AsyncIterator[str]:
-        pieces: list[str] = []
+        pieces = delivered
         receipt: dict[str, Any] = {}
         yield _sse(
             chunk_body(
@@ -299,7 +332,7 @@ async def chat_completions(
         yield _sse("[DONE]")
 
     return StreamingResponse(
-        event_stream(),
+        _measured_on_every_exit(event_stream(), gateway, stream, delivered),
         media_type="text/event-stream",
         headers={
             **_headers(stream.job_id, stream.tcdn["confidentiality"]),

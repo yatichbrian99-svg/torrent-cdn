@@ -1101,32 +1101,43 @@ class Gateway:
     async def complete(self, auth: AuthContext, stream: GatewayStream) -> GatewayResult:
         pieces: list[str] = []
         receipt: dict[str, Any] = {}
-        async for kind, value in stream.events:
-            if kind == "token":
-                pieces.append(value)
-            else:
-                receipt = value
-        if not receipt:
-            # The worker's final frame carries the signed receipt. A stream that
-            # ends without one means the worker died mid-answer: the text is
-            # partial, nothing settled it, and treating it as a completed
-            # completion would tell the caller a truncated answer is the whole
-            # answer.
-            raise UnavailableError(
-                "worker stream ended before its receipt",
-                code="worker_stream_incomplete",
+        measured = False
+        try:
+            async for kind, value in stream.events:
+                if kind == "token":
+                    pieces.append(value)
+                else:
+                    receipt = value
+            if not receipt:
+                # The worker's final frame carries the signed receipt. A stream
+                # that ends without one means the worker died mid-answer: the
+                # text is partial, nothing settled it, and treating it as a
+                # completed completion would tell the caller a truncated answer
+                # is the whole answer.
+                raise UnavailableError(
+                    "worker stream ended before its receipt",
+                    code="worker_stream_incomplete",
+                )
+            text = "".join(pieces)
+            self._start_verification(stream)
+            usage = await self._finalize(auth, stream, text, receipt)
+            measured = True
+            return GatewayResult(
+                job_id=stream.job_id,
+                model=stream.model,
+                text=text,
+                tcdn=stream.tcdn,
+                prompt_tokens=usage["prompt_tokens"],
+                completion_tokens=usage["completion_tokens"],
             )
-        text = "".join(pieces)
-        self._start_verification(stream)
-        usage = await self._finalize(auth, stream, text, receipt)
-        return GatewayResult(
-            job_id=stream.job_id,
-            model=stream.model,
-            text=text,
-            tcdn=stream.tcdn,
-            prompt_tokens=usage["prompt_tokens"],
-            completion_tokens=usage["completion_tokens"],
-        )
+        finally:
+            # Every exit from here that delivered tokens must leave a count, not
+            # just the happy one (F1-a). ``_finalize`` owns the normal case; this
+            # covers the paths that never reach it — a worker that dies after
+            # streaming part of the answer, a decryption failure mid-stream, or
+            # the request being cancelled out from under the gateway.
+            if not measured:
+                await self.settle_abandoned(stream, "".join(pieces))
 
     async def _finalize(
         self,
@@ -1167,6 +1178,67 @@ class Gateway:
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
         }
+
+    async def settle_abandoned(self, stream: GatewayStream, text: str) -> None:
+        """Record what an abandoned completion delivered, then give up.
+
+        F1-a: ``_finalize`` was the only writer of a gateway measurement, and it
+        runs *after* the last frame — so a customer that disconnects mid-answer,
+        a stream that fails after half the tokens, or a cancelled request left
+        no measurement at all. The R9 window then closed the job at zero output
+        and an honest worker was paid nothing for output the gateway had already
+        served (13 of 16189 S-a jobs).
+
+        The write is a separate, shielded task so the cancellation that got us
+        here cannot take it down with it, and it is additive: if the normal
+        handoff measured first, nothing is overwritten. A path that delivered
+        nothing writes nothing, which keeps R9's rule that unmeasured output
+        bills zero.
+        """
+        task = self.abandon(stream, text)
+        if task is None:
+            return
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # The caller was cancelled (a client disconnect cancels the response
+            # task). The measurement task is shielded and referenced by the
+            # coordinator, so it still lands.
+            pass
+        except Exception:  # pragma: no cover - never fail a disconnect path
+            logger.warning("gateway abandon measurement failed", exc_info=True)
+
+    def abandon(self, stream: GatewayStream, text: str) -> asyncio.Task[None] | None:
+        """Schedule the abandoned measurement, or nothing if nothing was served."""
+        if stream.tally.frames <= 0 and not text:
+            return None
+        task = asyncio.create_task(self._write_abandoned(stream, text))
+        self.coordinator.track_background(task)
+        return task
+
+    async def _write_abandoned(self, stream: GatewayStream, text: str) -> None:
+        try:
+            if (
+                await self.coordinator.store.get_gateway_measurement(stream.job_id)
+                is not None
+            ):
+                return
+            await self.coordinator.submit_gateway_measurement(
+                stream.job_id,
+                GatewayMeasurement(
+                    job_id=stream.job_id,
+                    prompt_tokens=stream.prompt_tokens,
+                    # The same count ``_finalize`` would have written: the frames
+                    # actually streamed, floored by an estimate of what was
+                    # handed over.
+                    completion_tokens=max(stream.tally.frames, estimate_tokens(text)),
+                    token_frames=stream.tally.frames,
+                    output_sha256=crypto.sha256_hex(text.encode("utf-8")),
+                    measured_at=int(self._clock()),
+                ),
+            )
+        except Exception:  # pragma: no cover - a disconnect is already answered
+            logger.exception("abandoned gateway measurement failed")
 
     async def finalize(
         self,

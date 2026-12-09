@@ -27,8 +27,8 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
 | F1 prep — soak aggregates R9 deferrals, D2 coverage, per-event parks recovery | DONE | 9e3486e | `tests/test_ai_soak_report.py` (8 tests), `tests/test_ai_gateway_measurement_authority.py::test_a_deferred_receipt_is_audited_with_its_window`; lane 1123 passed |
-| F1-a finding — an aborted handoff bills zero output for an honest worker | OPEN (fix next, blocked on Docker) | — | report §5, S-a attempt 1: 13/16189 jobs, `eef64edf…` full audit trail |
-| F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | OPEN | — | report §5 |
+| F1-a finding — an aborted handoff bills zero output for an honest worker | DONE | pending push | report §5a; 3 exit paths × 50 runs on two replicas, all green, ledgers PASS; lane 1126 passed |
+| F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | OPEN (next) | — | report §5 |
 | F1-c — canary stats absent without `--canaries`; detection run still owed | OPEN | — | report §5 |
 | F1-d — 3 `APIError` failures classified `unknown` | OPEN | — | report §5 |
 | F1 — soak S-a / S-b at final commit | PARTIAL | — | report §5 (S-a attempt 1 pasted: 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, parks recovery 16.3/29.6/25.5/6.4 s; not a pass: F1-a) |
@@ -109,14 +109,17 @@ configuration".
 
 ## Next item
 
-**F1-a** — the money-path fix the S-a run exposed: an honest worker's output is
-billed zero when the customer's request ends before `Gateway.complete()` reaches
-`_finalize()`. Failing test first (abort a live streaming request after some
-frames; assert a gateway measurement exists with the delivered frame count and
-the job settles at min(receipt, delivered) instead of 0), then the fix, the full
-lane, push, CI. After that F1-b (rerun S-a and S-b at `--temperature 0`), F1-c
-(detection run with `--canaries` + cheaters, and canary tallies in the report),
-F1-d (carry the client error text for unnamed codes), then F2, F3, F4.
+**F1-d** — every client failure must be classified, and the soak report must
+never emit `unknown`. The S-a log has three `APIError` cases with no named cause;
+the report has to carry the HTTP status and the client's own error code/text
+through so each one is attributable, and any real defect the classification
+uncovers gets its own failing test. F1-a is done (report §5a). After F1-d: F1-b
+(rerun S-a and S-b with `--temperature 0` by default, and fail loudly when every
+sample was skipped), F1-c (private canary bank outside the repo, detection run
+with 3 solo cheaters on separate owners, 1 intermittent 20 %, 1 colluding
+same-owner pair, aged eligible owners, owner gate ENABLED, canary tallies in the
+report), then the full-duration S-a/S-b at the final commit, F2, F3, F4 and
+`C10_FINAL.md`.
 
 Original F1 brief, for the record — fresh worktree at the FINAL commit, isolated containers:
 S-a (30 min, 15 clients, full chaos) and S-b (10 min, 50 clients), verification

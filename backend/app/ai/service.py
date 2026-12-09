@@ -4163,6 +4163,17 @@ class Coordinator:
             ),
         )
 
+    def track_background(self, task: asyncio.Task[None]) -> None:
+        """Keep a fire-and-forget task referenced until it finishes.
+
+        The abandoned-measurement write (F1-a) is scheduled from a task that is
+        already being cancelled, so nothing awaits it on the normal path. Adding
+        it here stops it from being garbage collected mid-await and gives a
+        graceful shutdown something to drain.
+        """
+        self._background_settles.add(task)
+        task.add_done_callback(self._background_settles.discard)
+
     def _settle_unmeasured_after_window(
         self, job_id: str, window: float
     ) -> asyncio.Task[None]:
