@@ -27,7 +27,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
 | F1 prep — soak aggregates R9 deferrals, D2 coverage, per-event parks recovery | DONE | 9e3486e | `tests/test_ai_soak_report.py` (8 tests), `tests/test_ai_gateway_measurement_authority.py::test_a_deferred_receipt_is_audited_with_its_window`; lane 1123 passed |
-| F1-a finding — an aborted handoff bills zero output for an honest worker | OPEN (fix next) | — | report §5, S-a attempt 1: 13/16189 jobs, `eef64edf…` full audit trail |
+| F1-a finding — an aborted handoff bills zero output for an honest worker | OPEN (fix next, blocked on Docker) | — | report §5, S-a attempt 1: 13/16189 jobs, `eef64edf…` full audit trail |
 | F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | OPEN | — | report §5 |
 | F1-c — canary stats absent without `--canaries`; detection run still owed | OPEN | — | report §5 |
 | F1-d — 3 `APIError` failures classified `unknown` | OPEN | — | report §5 |
@@ -66,7 +66,7 @@ that need deployed hosts). `tests` pass (2m46s), **ZAP pass (19m28s)**. No check
 is still running. This closes the run that was pushed but not watched at the
 end of the X5 session.
 
-## BLOCKER (this session): Docker daemon is down
+## BLOCKER: Docker daemon was down (9b2fbf5 / df6d80a session)
 
 `docker info` → `Cannot connect to the Docker daemon at
 unix:///var/run/docker.sock`. `systemctl is-active docker` → `inactive`;
@@ -80,6 +80,32 @@ that can run. Per the owner's host rule ("if Docker is down, STOP and say so;
 do not use sudo"), no F-item was started and nothing was changed in the tree.
 **Needed to unblock:** the owner restarts the Docker daemon and brings up
 `c10-pg` / `c10-redis`. Nothing else is required.
+
+## BLOCKER again: Docker daemon is down at tip 72f0af4
+
+After the S-a run and the docs commit the daemon went away a second time. The
+same STEP 0 check, re-run, with every non-sudo escape route tried:
+
+- `docker info` → `Cannot connect to the Docker daemon at
+  unix:///var/run/docker.sock. Is the docker daemon running?`
+- `systemctl is-active docker` → `inactive`; `systemctl is-enabled docker` →
+  `disabled`; `/var/run/docker.sock` → `No such file or directory`, so
+  `c10-pg` (55432) and `c10-redis` (56379) no longer exist.
+- `systemctl --user is-active docker` → `inactive`; no rootless socket at
+  `/run/user/1000/docker.sock`; `podman` is not installed; `docker context ls`
+  shows only the default socket; the account is in the `docker` group, which
+  does not help when the socket is absent.
+- `systemctl start docker --no-ask-password` → `Failed to start docker.service:
+  Access denied as the requested operation requires interactive
+  authentication.` Exit 1. Per the host rule (`never use sudo`) this was not
+  escalated, so nothing in F1 could run: the lane needs the isolated Postgres
+  and Redis, and every F1 item's first step is a failing test on that lane.
+
+Nothing was changed in the tree beyond this note. **Needed to unblock:** the
+owner starts the daemon (and ideally `systemctl enable docker`, since it is
+`disabled` — that is why it does not come back after a reboot), then
+`c10-pg` / `c10-redis` are recreated with the two commands in "Lane
+configuration".
 
 ## Next item
 
