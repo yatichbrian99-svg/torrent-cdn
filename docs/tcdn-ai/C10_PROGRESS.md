@@ -27,10 +27,10 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
 | F1 prep — soak aggregates R9 deferrals, D2 coverage, per-event parks recovery | DONE | 9e3486e | `tests/test_ai_soak_report.py` (8 tests), `tests/test_ai_gateway_measurement_authority.py::test_a_deferred_receipt_is_audited_with_its_window`; lane 1123 passed |
-| F1-a finding — an aborted handoff bills zero output for an honest worker | DONE | pending push | report §5a; 3 exit paths × 50 runs on two replicas, all green, ledgers PASS; lane 1126 passed |
+| F1-a finding — an aborted handoff bills zero output for an honest worker | DONE | e2cf522 | report §5a; 3 exit paths × 50 runs on two replicas, all green, ledgers PASS; lane 1126 passed; CI 19 pass + ZAP 18m48s |
 | F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | OPEN (next) | — | report §5 |
 | F1-c — canary stats absent without `--canaries`; detection run still owed | OPEN | — | report §5 |
-| F1-d — 3 `APIError` failures classified `unknown` | DONE | pending push | report §5b; `tests/test_ai_soak_report.py` (3 new, 11 total) |
+| F1-d — 3 `APIError` failures classified `unknown` | DONE | 5738ecc | report §5b; `tests/test_ai_soak_report.py` (3 new, 11 total), lane 1129 passed; CI 19 pass + ZAP 18m47s |
 | F1 — soak S-a / S-b at final commit | PARTIAL | — | report §5 (S-a attempt 1 pasted: 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, parks recovery 16.3/29.6/25.5/6.4 s; not a pass: F1-a) |
 | F2 — slice standalone proof | NOT DONE | — | — |
 | F3 — ci_local.sh full run | NOT DONE | — | — |
@@ -109,11 +109,13 @@ configuration".
 
 ## Next item
 
-**F1-d** — every client failure must be classified, and the soak report must
-never emit `unknown`. The S-a log has three `APIError` cases with no named cause;
-the report has to carry the HTTP status and the client's own error code/text
-through so each one is attributable, and any real defect the classification
-uncovers gets its own failing test. F1-a is done (report §5a). After F1-d: F1-b
+**F1-b** — the soak must run with deterministic sampling by default and say so.
+S-a sampled 8 % and every one of the 1312 samples was skipped as
+`skipped_nondeterministic` because the client ran at temperature 1.0, so the D2
+coverage number does not exist yet. The harness needs `--temperature 0` as the
+default for S-a and S-b, the report needs to state the temperature it used, and a
+run whose every sample was skipped must fail loudly instead of reporting 0 %
+coverage. F1-a (§5a) and F1-d (§5b) are done. After F1-b: F1-c
 (rerun S-a and S-b with `--temperature 0` by default, and fail loudly when every
 sample was skipped), F1-c (private canary bank outside the repo, detection run
 with 3 solo cheaters on separate owners, 1 intermittent 20 %, 1 colluding
