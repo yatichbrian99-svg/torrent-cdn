@@ -476,6 +476,14 @@ def _error_code(exc: BaseException) -> str:
             else:
                 return f"{name}:{status}:{text[:40]}"
         return f"{name}:{status}"
+    # F1-d: an exception with no status and no JSON body is still a cause. The
+    # OpenAI SDK raises plain ``APIError`` when a *streaming* exchange ends
+    # without a complete response (the coordinator answered 200, then failed the
+    # stream), and the old fallback returned the bare class name — which the
+    # report then bucketed as ``unknown``. Three S-a failures were exactly this.
+    message = str(exc).strip().splitlines()[0][:80] if str(exc).strip() else ""
+    if message:
+        return f"{name}: {message}"
     return name
 
 
@@ -536,7 +544,13 @@ def _classify(code: str) -> str:
     # pass.
     if code in {"APIConnectionError", "ReadError", "ConnectError"}:
         return "chaos"
-    return "unknown"
+    # F1-d: never ``unknown``. A code that reaches here is either an SDK
+    # ``APIError`` (no status: the exchange produced no usable response, so the
+    # coordinator is the only party that can have failed it) or a bare exception
+    # name that escaped the API's error envelope. Both are server-side as far as
+    # the soak can observe, and the code itself -- now carrying its message -- is
+    # the named cause in the report.
+    return "fault"
 
 
 async def _client_loop(

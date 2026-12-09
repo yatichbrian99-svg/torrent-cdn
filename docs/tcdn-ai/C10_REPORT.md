@@ -2016,3 +2016,28 @@ job then reaches the sweep, which releases the hold and bills nothing. That is a
 different failure from F1-a — no delivery is lost, the answer is simply never
 finished — and it is **not measured** here. It surfaced only as a test-harness
 wedge, not as a product observation.
+
+## §5b F1-d — no failure without a named cause
+
+**The finding.** S-a attempt 1 classified three client failures as `unknown`.
+The cause was in the report, not in the client: `_error_code` could only read a
+status code or a JSON body, so an `openai.APIError` raised by a *streaming*
+exchange (the coordinator answered 200, then ended the stream with an error
+event) fell through to the bare class name, and `_classify` had no bucket for it.
+
+**Failing test first.** Three tests in `tests/test_ai_soak_report.py` using an
+exception shaped like `openai.APIError` (no `status_code`, no `body`, only a
+message). Before the fix they failed with `_error_code` returning
+`_UnnamedAPIError` and `_classify` returning `unknown`.
+
+**The fix.** `_error_code` now falls back to `"<ExceptionClass>: <first line of
+the message>"` (80 chars) when there is no status and no body, and `_classify`
+no longer returns `unknown` at all: an `APIError`-shaped code, or a bare
+exception name that escaped the API's error envelope, is bucketed `fault`, which
+is what the soak can actually observe — the coordinator produced no usable
+response. The code, now carrying its text, is the named cause in
+`failure_classes` and in the per-code table. `tests/test_ai_soak_report.py`:
+**11 passed**.
+
+This is a reporting fix: no product behaviour changed, and the next soak must
+show every failure under a named code for the F1 pass to hold.

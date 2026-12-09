@@ -197,3 +197,40 @@ def test_park_recovery_skips_events_with_no_sample_before_them():
     samples = [_sample(10, 5), _sample(20, 5)]
     events = [{"kind": "worker_kill", "at": 2.0}]
     assert pull_soak.park_recovery(events, samples) == []
+
+
+# ── F1-d: every failure carries a cause ─────────────────────────────────────
+
+
+class _UnnamedAPIError(Exception):
+    """Shaped like ``openai.APIError``: no status, no body, only a message.
+
+    This is what the SDK raises when a *streaming* exchange ends without a
+    complete HTTP response — the S-a log has three of them, and the report
+    classified all three as ``unknown`` because ``_error_code`` only knew how to
+    read a status code or a JSON body.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.body = None
+        self.status_code = None
+
+
+def test_an_exception_without_a_status_still_names_its_cause():
+    code = pull_soak._error_code(
+        _UnnamedAPIError("peer closed connection without sending complete message body")
+    )
+    assert code != "APIError", "an unnamed APIError is the finding F1-d has to remove"
+    assert "peer closed connection" in code
+
+
+def test_an_unnamed_api_error_is_classified_not_unknown():
+    code = pull_soak._error_code(_UnnamedAPIError("stream ended before its receipt"))
+    assert pull_soak._classify(code) != "unknown", code
+
+
+def test_an_exception_with_no_message_at_all_is_still_classified():
+    code = pull_soak._error_code(_UnnamedAPIError(""))
+    assert code, "an empty code is not a cause"
+    assert pull_soak._classify(code) != "unknown", code

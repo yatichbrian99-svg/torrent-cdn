@@ -30,7 +30,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | F1-a finding — an aborted handoff bills zero output for an honest worker | DONE | pending push | report §5a; 3 exit paths × 50 runs on two replicas, all green, ledgers PASS; lane 1126 passed |
 | F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | OPEN (next) | — | report §5 |
 | F1-c — canary stats absent without `--canaries`; detection run still owed | OPEN | — | report §5 |
-| F1-d — 3 `APIError` failures classified `unknown` | OPEN | — | report §5 |
+| F1-d — 3 `APIError` failures classified `unknown` | DONE | pending push | report §5b; `tests/test_ai_soak_report.py` (3 new, 11 total) |
 | F1 — soak S-a / S-b at final commit | PARTIAL | — | report §5 (S-a attempt 1 pasted: 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, parks recovery 16.3/29.6/25.5/6.4 s; not a pass: F1-a) |
 | F2 — slice standalone proof | NOT DONE | — | — |
 | F3 — ci_local.sh full run | NOT DONE | — | — |
