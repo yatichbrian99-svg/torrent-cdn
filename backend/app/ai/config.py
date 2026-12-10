@@ -124,6 +124,15 @@ class AISettings(BaseSettings):
     max_prompt_chars: int = Field(default=200_000, ge=1)
     max_body_bytes: int = Field(default=262_144, ge=1024)
     max_concurrent_jobs_per_key: int = Field(default=8, ge=1, le=1024)
+    #: F1-e: how long one SSE body write may wait for the customer to drain
+    #: before the stream is abandoned. A client that stops reading without
+    #: closing leaves uvicorn's ``send`` waiting on socket flow control forever,
+    #: which pinned the response task, the worker's stream and the job's hold.
+    #: On expiry the gateway abandons the stream through the F1-a path (the
+    #: tokens it actually delivered are measured), closes the upstream worker
+    #: stream, and ends the response so the connection is released. 30 s is
+    #: longer than any healthy client's pause and short enough to bound a leak.
+    gateway_client_drain_timeout_seconds: float = Field(default=30.0, gt=0, le=600)
     rate_limit_per_minute: int = Field(default=120, ge=1)
     rate_limit_burst: int = Field(default=30, ge=1)
     max_worker_concurrency: int = Field(default=4, ge=1, le=256)

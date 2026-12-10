@@ -425,6 +425,15 @@ class GatewayStream:
     prompt_tokens: int = 0
     #: Gateway's own count of the completion frames it delivered.
     tally: TokenTally = field(default_factory=TokenTally)
+    #: F1-e: set when a stalled customer's stream is abandoned. Frames already
+    #: pulled from the worker are not billable to the customer, so the abandon
+    #: measurement uses this snapshot rather than the live tally, which a
+    #: background drain keeps advancing.
+    frames_at_abandon: int | None = None
+    #: F1-e: the task draining the rest of the worker's frames after the
+    #: customer stopped reading. Its existence transfers ownership of
+    #: ``events`` away from the response generator.
+    drain_task: asyncio.Task | None = None
     #: Canonical prompt measurement for this job, when a profile resolved.
     shadow_prompt: ShadowPrompt | None = None
 
@@ -1208,15 +1217,49 @@ class Gateway:
         except Exception:  # pragma: no cover - never fail a disconnect path
             logger.warning("gateway abandon measurement failed", exc_info=True)
 
+    def release_upstream(self, stream: GatewayStream) -> None:
+        """Drain the rest of the worker's frames after a stalled customer (F1-e).
+
+        Closing the worker's stream outright is what cancelled its completion:
+        the worker never reached its receipt, so nothing settled and the hold
+        waited for the 900 s sweep. The completion the gateway already pulled is
+        not billable (the measurement snapshot bounds it), but the remaining
+        frames cost nothing to read and let the worker finish, submit its
+        receipt and settle at ``min(receipt, delivered)``. The drain is bounded
+        by the same decoded-output cap as the live stream.
+        """
+        if stream.drain_task is not None:
+            return
+        stream.drain_task = asyncio.create_task(self._drain_upstream(stream.events))
+        self.coordinator.track_background(stream.drain_task)
+
+    async def _drain_upstream(
+        self, events: AsyncGenerator[tuple[str, Any], None]
+    ) -> None:
+        try:
+            async for _kind, _value in events:
+                pass
+        except BaseException:  # a dead worker after a stall is not an error
+            pass
+        finally:
+            await events.aclose()
+
     def abandon(self, stream: GatewayStream, text: str) -> asyncio.Task[None] | None:
         """Schedule the abandoned measurement, or nothing if nothing was served."""
-        if stream.tally.frames <= 0 and not text:
+        frames = (
+            stream.tally.frames
+            if stream.frames_at_abandon is None
+            else stream.frames_at_abandon
+        )
+        if frames <= 0 and not text:
             return None
-        task = asyncio.create_task(self._write_abandoned(stream, text))
+        task = asyncio.create_task(self._write_abandoned(stream, text, frames))
         self.coordinator.track_background(task)
         return task
 
-    async def _write_abandoned(self, stream: GatewayStream, text: str) -> None:
+    async def _write_abandoned(
+        self, stream: GatewayStream, text: str, frames: int
+    ) -> None:
         try:
             if (
                 await self.coordinator.store.get_gateway_measurement(stream.job_id)
@@ -1231,8 +1274,8 @@ class Gateway:
                     # The same count ``_finalize`` would have written: the frames
                     # actually streamed, floored by an estimate of what was
                     # handed over.
-                    completion_tokens=max(stream.tally.frames, estimate_tokens(text)),
-                    token_frames=stream.tally.frames,
+                    completion_tokens=max(frames, estimate_tokens(text)),
+                    token_frames=frames,
                     output_sha256=crypto.sha256_hex(text.encode("utf-8")),
                     measured_at=int(self._clock()),
                 ),

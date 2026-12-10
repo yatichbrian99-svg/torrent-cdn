@@ -12,6 +12,7 @@ Bearer``) and shares the native surface's rate-limit buckets.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -205,6 +206,80 @@ async def _measured_on_every_exit(
         # being cancelled, and an await here can be cancelled with it. The task
         # is referenced by the coordinator, so it outlives the disconnect.
         gateway.abandon(stream, "".join(delivered))
+        # ``async for`` does not close its iterator, so closing this wrapper did
+        # not close the generators underneath it: a stalled or disconnected
+        # client left the worker's frame stream (and, for a pull job, its Redis
+        # stream) open. Close the chain explicitly, innermost last — unless a
+        # stall already handed the worker's stream to the background drain, which
+        # now owns it (F1-e).
+        await source.aclose()
+        if stream.drain_task is None:
+            await stream.events.aclose()
+
+
+class _BoundedStreamingResponse(StreamingResponse):
+    """An SSE response that never waits forever on a client that stopped reading.
+
+    F1-e: uvicorn's ``send`` awaits socket flow control, so a client that reads
+    the headers and then stops reading (without closing) blocked the response
+    task forever. Each body write is bounded by ``drain_timeout``; when it
+    expires the response abandons the stream the same way a disconnect does
+    (the body iterator's ``finally`` writes the F1-a measurement and closes the
+    worker stream) and returns without the completing event. uvicorn then closes
+    the transport, so the connection and the request task are released.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        drain_timeout: float,
+        on_stall: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.drain_timeout = drain_timeout
+        self.on_stall = on_stall
+        self.stalled = False
+
+    async def stream_response(self, send: Any) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": self.status_code,
+                "headers": self.raw_headers,
+            }
+        )
+        async for chunk in self.body_iterator:
+            if not isinstance(chunk, bytes | memoryview):
+                chunk = chunk.encode(self.charset)
+            try:
+                await asyncio.wait_for(
+                    send(
+                        {
+                            "type": "http.response.body",
+                            "body": chunk,
+                            "more_body": True,
+                        }
+                    ),
+                    timeout=self.drain_timeout,
+                )
+            except TimeoutError:
+                self.stalled = True
+                logger.warning(
+                    "gateway stream abandoned: the client stopped draining for %.1f s",
+                    self.drain_timeout,
+                )
+                if self.on_stall is not None:
+                    self.on_stall()
+                break
+        # Runs on completion, on a stall, and on a cancelled request: the
+        # wrapper's ``finally`` is what measures an abandoned completion.
+        await self.body_iterator.aclose()
+        if self.stalled:
+            # Do not wait for a peer that is not reading. Returning without the
+            # completing event makes uvicorn close the transport.
+            return
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
 @router.post("/v1/chat/completions")
@@ -331,9 +406,17 @@ async def chat_completions(
             )
         yield _sse("[DONE]")
 
-    return StreamingResponse(
+    def _on_stall() -> None:
+        # Snapshot what the customer actually received before the background
+        # drain starts pulling more frames off the worker (F1-e).
+        stream.frames_at_abandon = stream.tally.frames
+        gateway.release_upstream(stream)
+
+    return _BoundedStreamingResponse(
         _measured_on_every_exit(event_stream(), gateway, stream, delivered),
         media_type="text/event-stream",
+        drain_timeout=float(coordinator.settings.gateway_client_drain_timeout_seconds),
+        on_stall=_on_stall,
         headers={
             **_headers(stream.job_id, stream.tcdn["confidentiality"]),
             "X-Accel-Buffering": "no",

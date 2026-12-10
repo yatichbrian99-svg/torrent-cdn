@@ -2041,3 +2041,94 @@ response. The code, now carrying its text, is the named cause in
 
 This is a reporting fix: no product behaviour changed, and the next soak must
 show every failure under a named code for the F1 pass to hold.
+
+## §5c F1-e — a client that stops reading cannot pin a request, a worker or a hold
+
+**The finding.** §5a recorded it as a limitation: a streaming client that reads
+the headers and then stops reading *without closing* leaves uvicorn's `send`
+awaiting socket flow control. The response generator is suspended at a `yield`,
+so none of its `finally` blocks run; the request task, the worker's stream and
+the job's hold stayed open for as long as the client liked. Nothing bounded it.
+
+**Reproduction first.** `tests/test_ai_gateway_stalled_reader.py` is a raw
+socket, not an SDK client: it sets `SO_RCVBUF=1024` before connecting, reads
+only the response headers (so the job id is visible), and then never reads
+again. The gateway is the shipping `app.main:app` under uvicorn, two processes,
+and the worker is a real `WorkerAgent` behind a real uvicorn worker app
+registered as a push node, streaming 15 tokens of 1 MiB each (15 MiB; the
+gateway's cap for the request is 16 MiB). Before the fix the test failed with
+"no gateway measurement for stalled job …": the job sat `placed`, no measurement
+was ever written, and only the 900 s sweep would have freed the hold.
+
+**The fix.** `gateway_client_drain_timeout_seconds` (default 30 s) bounds every
+SSE body write. `_BoundedStreamingResponse` wraps the `send` in `asyncio.wait_for`;
+when it expires the response records the stall, snapshots `tally.frames` into
+`GatewayStream.frames_at_abandon` (frames pulled from the worker are **not**
+billable to a customer who never received them), hands the worker's remaining
+frames to a tracked background drain so the worker finishes and submits its
+receipt, then ends the response. uvicorn closes the transport when an ASGI call
+returns without completing the response, which releases the connection and the
+request task. The F1-a `finally` still writes the measurement — from the
+snapshot — so the bill is `min(receipt, delivered)` and never the drained total.
+The response wrapper also closes the generator chain explicitly now: `async for`
+does not close its iterator, so a disconnect used to leave the worker's frame
+stream open underneath a closed response.
+
+**Result (50 runs, alternating the two replicas, `TCDN_STALL_REPEATS=50`).**
+
+```
+stalled readers: 50 across 2 replicas, drain timeout 2.0s, 15 x 1048576 B per stream (15728640 B total)
+run 1 on port 39565: job 0a9e2a61759c4530b555565a46a4c255, delivered 5 frames / 1310720 tokens, client saw 4195504/15728640 B, EOF after 5.13s, job settled hold settled
+run 2 on port 52699: job 7218a32d8802484b984272a2abd612c3, delivered 5 frames / 1310720 tokens, client saw 4195504/15728640 B, EOF after 5.15s, job settled hold settled
+...
+run 50 on port 52699: job c4f9413715f94784a0b78a6bd00b06fe, delivered 5 frames / 1310720 tokens, client saw 4195504/15728640 B, EOF after 5.13s, job settled hold settled
+
+per-run outcome counts over the 50 runs:
+  delivered frames        5           50 runs
+  job status              settled     50 runs
+  hold status             settled     50 runs
+  client bytes received   4195504     50 runs  (of 15728640)
+
+open holds after the batch: 0 (of 50 stalled jobs)
+
+ledger_invariants.py after the stalled-reader batch:
+database: 127.0.0.1:55432/c10
+PASS ledger_balanced (3130) — 3130 postings, 113600031113 micro moved
+PASS job_totals_match_ledger (672) — 672 settled jobs match their postings
+PASS splits_exact (672) — 672 settled jobs split exactly
+PASS no_negative_available (1136) — 1136 customer accounts have a non-negative balance
+PASS no_orphan_holds (2) — no open hold belongs to a finished job
+open holds: 2 (49548 micro); ledger entries: 3130 (113600031113 micro)
+```
+
+Every run asserted: response 200 and a job id; a gateway measurement exists with
+`token_frames > 0`; the client saw less than half the body (the stall really
+happened); EOF within 10 s of the drain timeout; the worker's stream was
+released; the job settled with `0 < billed output <= delivered`; no open hold for
+any of the 50 jobs. The two remaining open holds in the ledger paste are the two
+stalled jobs of the *fairness* test below, whose app is torn down while their
+drains are still running — they are not orphans (`no_orphan_holds` PASS).
+
+**Concurrent streams per key.** The existing per-account cap
+(`max_concurrent_jobs_per_key`, default 8) already bounds un-settled jobs, and a
+stalled stream holds one until it settles. The fairness test sets the cap to 2,
+opens two stalled readers from account A, and shows: A's third job is refused
+**429 `too_many_concurrent_jobs`** (bounded, not queued), while a second
+account's completion is served **200** on the second replica with both stalled
+sockets still open and unread. Park slots and the worker slot are not held by a
+stalled stream: the drain finishes the job and settlement releases the
+reservation.
+
+```
+stalled sockets open: 2; third job from the stalled account: 429 too_many_concurrent_jobs; other account: 200
+```
+
+**What this does not cover.** The bound applies to the SSE body (`/v1/chat/completions`
+with `stream=true`). A non-streaming response is a single `send` of an
+already-settled body; it can still block a socket (and its request task) on a
+client that does not read, but the hold and the worker are already released, and
+the body is capped at `max_tokens * gateway_output_bytes_per_token`. That case is
+**not measured** here. A pull node was not used for the stall proof because the
+pull upload's body middleware caps the whole completion at 1 MiB, below the
+kernel send buffer, so a pull stream cannot be made to stall deterministically
+with a 1 KiB receive window.
