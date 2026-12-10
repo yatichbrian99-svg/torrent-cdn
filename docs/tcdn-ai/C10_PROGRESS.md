@@ -113,166 +113,23 @@ configuration".
 
 ## Next item
 
-**F1-b** — the soak must run with deterministic sampling by default and say so.
-S-a sampled 8 % and every one of the 1312 samples was skipped as
-`skipped_nondeterministic` because the client ran at temperature 1.0, so the D2
-coverage number does not exist yet. The harness needs `--temperature 0` as the
-default for S-a and S-b, the report needs to state the temperature it used and
-the eligible-versus-skipped counts, and a run whose every sample was skipped must
-fail loudly instead of reporting 0 % coverage.
+**F1-c** — the detection run. Load the private canary bank from its path outside
+the repo (generate a fresh one into that path if missing; the path goes in the
+report, the content never does), run the canary schedule on its DEFAULT setting
+with 20 workers: 3 solo cheaters on separate owners forging identical text, 1
+intermittent 20 % cheater, 1 colluding same-owner pair, aged eligible owners, and
+the owner gate ENABLED. Paste the canary tallies (issued / passed / failed /
+transport-failed / unverifiable_for_confirmation) and the detection table in
+report §5. Pass: every solo cheater convicted by canary confirmation within the
+derived bound, honest penalties 0, suspended honest nodes 0.
 
-After F1-b: F1-c (private canary bank outside the repo + the detection run with 3
-solo cheaters on separate owners, 1 intermittent 20 %, 1 colluding same-owner
-pair, aged eligible owners, owner gate ENABLED, canary tallies), then the
-full-duration S-a/S-b at the final commit, F2, F3, F4 and `C10_FINAL.md`.
+After F1-c: the full-duration proof runs from a fresh worktree at the FINAL
+commit (S-a 30 min / 15 clients / full chaos, S-b 10 min / 50 clients, and the
+two D2 50-client runs with the reserved floor on and off), then F2 (five slices
+standalone on origin/main), F3 (`scripts/ci_local.sh`), F4 (all gates), and
+`docs/tcdn-ai/C10_FINAL.md` + STATE.md.
 
-F1-e (report §5c) and F1-f (§5d) are done. F1-f changed the customer-facing code
-for a frame that does not authenticate from `400 aead_auth_failed` to the
-retryable `503 worker_stream_incomplete` (the crypto code is kept as
-`details.cause`, and the `CryptoError` class stays 400 wherever the customer's own
-input is decoded); the SDK now raises `WorkerUnavailableError` for the stream
-codes instead of mislabelling every 503 `NoEligibleWorkerError`.
+F1-a (§5a), F1-d (§5b), F1-e (§5c), F1-f (§5d) and F1-b (§5e) are done, each
+with a full-lane run of zero failures, a secret scan and a watched CI (19 pass,
+4 skipping, ZAP pass).
 
-F1-e (report §5c) is done: a client that stops reading is bounded by
-`gateway_client_drain_timeout_seconds` (default 30 s), the abandoned stream is
-measured from a delivered-frames snapshot, the worker is drained to its receipt
-so the job settles at `min(receipt, delivered)`, and the response ends so uvicorn
-releases the connection. 50 runs across two real app processes are pasted in
-§5c.
-
-Original F1 brief, for the record — fresh worktree at the FINAL commit, isolated containers:
-S-a (30 min, 15 clients, full chaos) and S-b (10 min, 50 clients), verification
-on at 8%, canaries on the default schedule. F1 also carries D2's 50-client
-saturation coverage number and the R9 deferral statistics (deferred receipts,
-zero-output closures, late-measurement flags, deferral-to-measurement
-p50/p95/p99). After F1: F2 (five slices standalone on origin/main), F3
-(`scripts/ci_local.sh` full run), F4 (all gates, including break_tests controls
-and dark_boot_proof.sh).
-
-X5 is DONE (d689198, 20aed3a, e96cc3b): 142 routes enumerated from the app's
-route table (OpenAPI omits only `/.well-known/security.txt`), 1,562 cases and
-3,124 requests per seed, three seeds at 0 5xx / 0 hangs, one finding (a NUL in
-a path parameter reached asyncpg and produced a 500) fixed by an outermost
-middleware, ledger invariants clean on the fuzz database, full lane 1114
-passed / 13 skipped / 0 failed.
-
-### F1 preparation note (not yet done)
-
-`backend/scripts/pull_soak.py` already reports the four duplicate counters
-(`customer_duplicate_executions`, `customer_split_paid_jobs`,
-`duplicate_receipts`, `verification_reexecutions`) and takes
-`--verification-sample-pct`, `--cheaters`, `--colluding-pairs`, the owner gate
-and the chaos knobs, so S-a/S-b are runnable as-is. It does **not** yet
-aggregate the R9 deferral statistics (deferred receipts,
-`gateway_output_unmeasured` zero-output closures,
-`gateway_measured_after_settlement` late flags, deferral-to-measurement
-p50/p95/p99) or the D2 50-client coverage-with-loss-reasons number; those have
-to be added to the soak report before F1's evidence can be pasted.
-
-## Lane results so far
-
-| After | Full AI lane |
-|---|---|
-| Z2 fix (98c233f) | 1012 passed, 12 skipped, 0 failed (272.90 s) |
-| D1 (222a5cc) | 1017 passed, 12 skipped, 0 failed (286.92 s) |
-| D2 (c56af6e) | 1029 passed, 12 skipped, 0 failed (284.15 s) |
-| X1 (e74d78b) | 1042 passed, 12 skipped, 0 failed (286.33 s) |
-| X2 (0c57a33) | 1054 passed, 12 skipped, 0 failed (417.32 s) |
-| X3 (fa61454) | 1065 passed, 12 skipped, 0 failed (365.95 s) |
-| X4 (a0fdbc3) | 1071 passed, 12 skipped, 0 failed (516.93 s) |
-| R9 (919d13a) | 1077 passed, 12 skipped, 0 failed (656.48 s) |
-| STEP 0 Addendum 1 (3302f27) | docs only |
-| C-PRIV first run (50efd9c tree) | 1093 passed, **3 failed**, 13 skipped (708.67 s) — see below |
-| C-PRIV rerun (879b74b tree) | 1095 passed, **1 failed**, 13 skipped (766.78 s) — the X4 claim-theft test, see below |
-| X4 first attempt (gather) | 1097 passed, **2 failed**, 13 skipped (912.68 s) — claim-theft 5/20 flake + dispatch-delay |
-| X4 final (d963b74) | 1099 passed, **1 failed**, 13 skipped (921.56 s) — `test_a_canary_convicts_a_worker_whose_output_changed` (deferred re-probe, see below) |
-| Canary obligations + pull restart fixes (eede4a5) | **1108 passed, 13 skipped, 0 failed** (976.82 s) |
-| X5 HTTP fuzz + NUL fix (20aed3a) | first run: 1112 passed, **2 failed**, 13 skipped (1261.72 s) — both timing, root-caused (below) |
-| X5 final (e96cc3b) | **1114 passed, 13 skipped, 0 failed** (1258.07 s) |
-| F1-d (5738ecc) | **1129 passed, 13 skipped, 0 failed** (998.63 s) |
-| F1-e (7a53e64) | **1131 passed, 13 skipped, 0 failed** (1105.40 s) |
-| F1-f (4a6d8ac) | **1134 passed, 13 skipped, 0 failed** (1168.88 s) |
-| F1-b + fuzz classification (1350bfe) | **1137 passed, 13 skipped, 0 failed** (1263.14 s) |
-
-### C-PRIV lane detail
-
-The three failures in that run were not all product defects:
-
-1. `test_ai_schema_contract.py::test_every_table_has_a_primary_key` — real:
-   `ai_canary_probe_uses` had no primary key. Fixed in 50efd9c
-   (`id BIGSERIAL PRIMARY KEY` plus an idempotent ALTER/DO block for databases
-   that already have the table).
-2. `test_ai_canary_live.py::test_fifty_canaries_over_pull_with_zero_transport_failures`
-   — suspended=False after the 50-probe burst. The suspicion is the extra
-   synchronous store round trip added to `_issue_canary_run` (use counting),
-   which delays the re-probe that turns a first mismatch into a strike. Fix in
-   50efd9c: the use row and counter now ride in `save_canary_run`'s single
-   statement (a data-modifying CTE), so the dispatch path has the same round
-   trips as before. **Not re-run locally** (see 3).
-3. `test_ai_pull_redis_outage.py::test_redis_restart_past_park_ttl_recovers_every_phase`
-   — `worker frame stream went idle` 503 after the container restart. This test
-   stops and restarts `c10-redis`; the run was already under unusual load.
-   **Not re-run locally** (see below).
-
-The rerun of 1-3 was blocked: the Docker daemon on this host stopped
-(`Cannot connect to the Docker daemon`; `systemctl is-active docker` →
-`inactive`, no sudo, user-level `dockerd` refuses without root), so the
-isolated PG/Redis containers could not be started. CI on 50efd9c — which runs
-with real services — is **19 pass, 0 fail, 4 skipping, `tests` pass (2m48s),
-ZAP pass (19m27s)**. The two live tests above therefore have no local green
-run on this tree; that is recorded in the report as a limitation, not a pass.
-
-### C-PRIV leftovers (this session, containers restored)
-
-Docker was restarted (`systemctl unmask docker.socket docker.service` then
-`systemctl start docker`), `c10-pg`/`c10-redis` brought up (`accepting
-connections`, `PONG`).
-
-* Full AI lane on the C-PRIV tree: **1095 passed, 1 failed, 13 skipped
-  (766.78 s)**. Both previously-unverified live tests **passed** in that run:
-  `test_fifty_canaries_over_pull_with_zero_transport_failures` and
-  `test_redis_restart_past_park_ttl_recovers_every_phase`.
-* Privacy suite with the private bank configured
-  (`TCDN_AI_CANARY_BANK_FILE=/home/yatich/.tcdn-canary/canary_bank.json`):
-  **16 passed in 8.15s**. Bank path is outside the repo (`readlink -f` says
-  `OUTSIDE`), mode `0600`, owner `yatich`; contents never read or printed.
-* The one failure was `test_another_node_cannot_take_the_handoff`, caused by the
-  first version of the X4 fix (three concurrent lookups per claim); root-caused
-  from `ai_audit_log` (`pull.early_fail`, reason `pull_no_frames`, 0.29-0.89 s
-  after handoff, against that test's 0.2 s gateway idle window), 5/20 isolated
-  failures, 0/8 at `879b74b`, 20/20 after the single-query resolver.
-* 20 isolated runs each, on the final code:
-  `test_redis_restart_past_park_ttl_recovers_every_phase` **19 passed, 1 failed**
-  (503 `worker_stream_incomplete` after the container restart);
-  `test_fifty_canaries_over_pull_with_zero_transport_failures` **11 passed,
-  9 failed**. The 9 are one finding, not nine: a canary is only *confirmed*
-  after a re-probe with a different probe, and a re-probe is deferred to the
-  periodic loop when the worker is between parks (`canary.deferred`,
-  reason `not_parked` — 38 of them in one 50-canary burst), so the node reaches
-  1-2 confirmed failures instead of the 3 the test asserts. Open work for F1:
-  either the tests wait for the deferral (bounded) or the confirmation path
-  re-probes on the next park rather than on the next interval.
-
-## CI on c7bec2c (X3 pushed)
-
-`gh pr checks 89`: ruff check, ruff format + mypy, dependency-audit (green since
-`f950413`), ai-store, container-scan, frontend-checks, fullstack-audit, fuzz,
-gitleaks, sast, secret-scan, static-audit, storage-publicity, Semgrep OSS and
-`tests`: **pass**. ZAP: still running when this was written (~20 min job).
-
-## CI on 1fe0189 and 55c32e9 (R9 pushed)
-
-`gh pr checks 89` on 1fe0189: 18 pass, 0 fail, 4 skipping (the live-only lanes),
-`tests` pass (2m55s), **ZAP pass (19m42s)** — no pending checks left. The docs
-follow-up 55c32e9 re-ran the suite: 18 pass, 0 fail, 4 skipping, **ZAP pass
-(18m42s)**.
-
-## CI on 50efd9c (C-PRIV pushed)
-
-`gh pr checks 89`: **19 pass, 0 fail, 4 skipping** (the live-only lanes),
-`tests` pass (2m48s), **ZAP pass (19m27s)** — no pending checks left.
-
-## CI on f9bfab0 (X4 pushed)
-
-`gh pr checks 89`: 18 pass, 0 fail, 4 skipping (the live-only lanes),
-`tests` pass (2m52s), ZAP pass (19m29s) — no pending checks left.
