@@ -234,3 +234,39 @@ def test_an_exception_with_no_message_at_all_is_still_classified():
     code = pull_soak._error_code(_UnnamedAPIError(""))
     assert code, "an empty code is not a cause"
     assert pull_soak._classify(code) != "unknown", code
+
+
+# ── F1-b: deterministic sampling by default, and a loud failure when it is not ──
+
+
+def test_the_soak_samples_at_temperature_zero_by_default():
+    """Verification only accepts an exact reproduction, so the default is 0."""
+    assert pull_soak._parser().parse_args([]).temperature == 0.0
+    assert pull_soak._parser().parse_args(["--temperature", "1.0"]).temperature == 1.0
+
+
+def test_coverage_separates_eligible_samples_from_nondeterministic_skips():
+    rows = [
+        {"status": "completed", "reason": "", "n": 3},
+        {"status": "skipped_nondeterministic", "reason": "", "n": 5},
+        {"status": "lost_sample", "reason": "no_verifier", "n": 1},
+    ]
+    coverage = pull_soak.coverage_summary(rows)
+    assert coverage["sampled"] == 9
+    assert coverage["eligible"] == 4
+    assert coverage["skipped_nondeterministic"] == 5
+    assert coverage["all_samples_skipped"] is False
+    assert pull_soak.sampling_verdict(coverage, 0.0) is None
+
+
+def test_a_run_whose_every_sample_was_skipped_fails_loudly():
+    coverage = pull_soak.coverage_summary(
+        [{"status": "skipped_nondeterministic", "reason": "", "n": 1312}]
+    )
+    assert coverage["eligible"] == 0
+    assert coverage["all_samples_skipped"] is True
+    verdict = pull_soak.sampling_verdict(coverage, 1.0)
+    assert verdict is not None
+    assert "1312 samples" in verdict
+    assert "temperature 1.0" in verdict
+    assert "proves nothing about D2 coverage" in verdict

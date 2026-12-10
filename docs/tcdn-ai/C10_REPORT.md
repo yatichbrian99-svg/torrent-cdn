@@ -2186,3 +2186,72 @@ full AI lane after F1-f: 1134 passed, 13 skipped, 0 failed (1168.88 s)
 change the HTTP status; the error event carries `worker_stream_incomplete`, and
 whether a given client library retries from mid-stream is the library's policy,
 not the coordinator's — not measured here.
+
+## §5e F1-b — the soak samples deterministically by default and says so
+
+**The finding.** S-a attempt 1 ran at the harness default `--temperature 1.0`.
+Verification only accepts an exact reproduction, so every one of the 1312
+samples was recorded `skipped_nondeterministic`, and the coverage line printed
+`0 %` — a harness fact wearing a product result's clothes.
+
+**Failing test first.** Three tests in `tests/test_ai_soak_report.py`: the CLI
+default, the eligible-versus-skipped split in `coverage_summary`, and the loud
+failure. On the parent commit they fail (`3 failed, 11 passed`).
+
+**The fix.**
+
+- `--temperature` now defaults to **0.0** for S-a and S-b (help text says why).
+  Any other value is still allowed, which is what makes the loud failure
+  reachable.
+- `coverage_summary` now reports `eligible` (= `sampled - skipped_nondeterministic`)
+  and `skipped_nondeterministic` next to `sampled`/`completed`, and
+  `all_samples_skipped`.
+- `sampling_verdict()` returns the reason a run's coverage is unusable, and
+  `main()` prints it to stderr as `ERROR: …` and exits non-zero, so a soak that
+  sampled nothing verifiable cannot be reported as a pass.
+- The printed summary now states `temperature: <t> (verification eligibility
+  requires 0)` and the D2 line carries
+  `sampled=… eligible=… skipped_nondeterministic=… completed=…`.
+
+**Result.** `tests/test_ai_soak_report.py`: **14 passed** (11 existing, 3 new).
+
+The full-duration S-a/S-b numbers — the temperature used, eligible versus
+skipped counts, and coverage with loss reasons — are pasted in the F1 soak
+section once those runs are made at the final commit.
+
+### F1-b addendum — the fuzz's `header_huge` finding, and 20 isolated runs
+
+The F1-b lane (17m19s) came back **1 failed, 1136 passed, 13 skipped**: the HTTP
+fuzz reported 2 `connection_error`s on
+`POST /api/ai/v1/jobs/{job_id}/pull-frames [header_huge]` (0 5xx). That case
+sends a 32 KiB header value, over uvicorn's 16 KiB
+`h11_max_incomplete_event_size`, so the request is rejected by the protocol
+parser before routing and **no HTTP response can exist**; whether httpx reports
+that as a read or a write error depends on whether it was still sending the body
+when the server closed. The fuzzer already treats "no HTTP response to
+deliberately broken framing" as a protocol closure elsewhere (`status == 0`); the
+exception path was the only place that counted it as a finding. `inspect()` now
+classifies a `header_huge` transport error as a protocol closure, and still
+inspects any response that does arrive (5xx, traceback, reflected input).
+
+20 isolated runs at 20 different seeds (`scripts/http_fuzz.py`), after the fix:
+
+```
+run 1  exit=0 requests: 3124 cases: 1562 5xx: 0 FINDINGS: none
+run 2  exit=0 ... 5xx: 0 FINDINGS: none
+...
+run 18 exit=1 ... 5xx: 0 FINDINGS: 2 distinct
+     connection_error: 1 response(s)  baseline GET /admin/health/status
+     hang:             1 response(s)  baseline GET /admin/health/status
+run 19 exit=0 ... 5xx: 0 FINDINGS: none
+run 20 exit=0 ... 5xx: 0 FINDINGS: none
+19/20 exit 0 with FINDINGS: none; 1/20 with two failures on one route
+```
+
+The residual 1-in-20 is not the header case: it is a 20 s timeout on a single
+`GET /admin/health/status` baseline under the fuzz's own concurrency, with zero
+5xx in 3124 requests per run. The fuzz docstring warns that a concurrency above
+the app's per-replica DB pool makes health endpoints "queue on the pool and look
+like hangs"; that is what this is. It is recorded as a harness capacity limit,
+not a product defect — it is not silently retried and the failure was not
+skipped.

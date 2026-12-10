@@ -1471,18 +1471,44 @@ def coverage_summary(
             reason = str(row.get("reason") or "unspecified")[:48]
             lost[reason] = lost.get(reason, 0) + count
     completed = by_status.get("completed", 0)
+    # F1-b: a sample that the scheduler refused because the request could not be
+    # reproduced (temperature != 0) was never eligible for verification. Keeping
+    # it in the denominator made a run at temperature 1.0 report 0 % coverage
+    # instead of saying it sampled nothing verifiable.
+    skipped_nondeterministic = by_status.get("skipped_nondeterministic", 0)
     return {
         "reserved_floor_fraction": floor_fraction,
         "reserved_floor_enabled": (
             None if floor_fraction is None else floor_fraction > 0
         ),
         "sampled": sampled,
+        "eligible": sampled - skipped_nondeterministic,
+        "skipped_nondeterministic": skipped_nondeterministic,
+        "all_samples_skipped": bool(
+            sampled and completed == 0 and skipped_nondeterministic == sampled
+        ),
         "completed": completed,
         "completed_pct": (round(100.0 * completed / sampled, 1) if sampled else None),
         "lost": sum(lost.values()),
         "lost_by_reason": dict(sorted(lost.items())),
         "by_status": dict(sorted(by_status.items())),
     }
+
+
+def sampling_verdict(coverage: dict[str, Any], temperature: float) -> str | None:
+    """F1-b: why a run's coverage number is unusable, or ``None`` when it is.
+
+    A soak whose every verification sample was refused as non-reproducible has
+    not measured coverage at all — reporting "0 %" would read as a product
+    result when it is a harness result. The caller prints this and fails the run.
+    """
+    if not coverage.get("all_samples_skipped"):
+        return None
+    return (
+        "every verification sample was skipped as skipped_nondeterministic "
+        f"({coverage.get('sampled', 0)} samples) at temperature {temperature}. "
+        "This run proves nothing about D2 coverage; re-run with --temperature 0."
+    )
 
 
 CHAOS_KINDS = ("worker_kill", "coordinator_restart", "redis_restart")
@@ -2023,10 +2049,16 @@ def _summary(report: dict[str, Any]) -> str:
     )
     coverage = db["verification_coverage"]
     lines.append(
+        f"temperature: {report['config']['temperature']} "
+        f"(verification eligibility requires 0)"
+    )
+    lines.append(
         f"D2 verification coverage: reserved floor="
         f"{coverage['reserved_floor_fraction']} "
         f"(enabled={coverage['reserved_floor_enabled']}) "
-        f"sampled={coverage['sampled']} completed={coverage['completed']} "
+        f"sampled={coverage['sampled']} eligible={coverage['eligible']} "
+        f"skipped_nondeterministic={coverage['skipped_nondeterministic']} "
+        f"completed={coverage['completed']} "
         f"({coverage['completed_pct']}%) lost={coverage['lost']} "
         f"by_reason={coverage['lost_by_reason']} "
         f"statuses={coverage['by_status']}"
@@ -2050,7 +2082,8 @@ def _summary(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parser() -> argparse.ArgumentParser:
+    """The soak's CLI, split out so the defaults are testable."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--database-url", default=None)
     parser.add_argument("--redis-url", default=None)
@@ -2059,7 +2092,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--clients", type=int, default=50)
     parser.add_argument("--duration", type=int, default=1800)
     parser.add_argument("--pause", type=float, default=0.4, help="client think time")
-    parser.add_argument("--temperature", type=float, default=1.0)
+    #: F1-b: verification only accepts an exact reproduction, so the soak samples
+    #: at temperature 0 by default. A run at any other temperature samples
+    #: nothing verifiable and now fails loudly instead of reporting 0 % coverage.
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.0,
+        help="sampling temperature (0 makes samples verification-eligible)",
+    )
     # The app's own default: the budget refuses more than this on a
     # 50-connection plan once frames/app/twins are counted (C6b/A2).
     parser.add_argument("--park-pool-size", type=int, default=12)
@@ -2122,6 +2163,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default=None)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--no-coordinator-restart", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _parser()
     args = parser.parse_args(argv)
     if args.no_coordinator_restart:
         args.coordinator_restart_at = 0.0
@@ -2133,6 +2179,13 @@ def main(argv: list[str] | None = None) -> int:
         report["ledger_invariants"]["ok"]
         and report["database_report"]["duplicate_gate"]
     )
+    verdict = sampling_verdict(
+        report["database_report"]["verification_coverage"],
+        report["config"]["temperature"],
+    )
+    if verdict is not None:
+        print(f"ERROR: {verdict}", file=sys.stderr)
+        ok = False
     return 0 if ok else 1
 
 
