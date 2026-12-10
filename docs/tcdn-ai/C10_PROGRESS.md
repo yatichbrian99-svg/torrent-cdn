@@ -28,6 +28,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
 | F1 prep — soak aggregates R9 deferrals, D2 coverage, per-event parks recovery | DONE | 9e3486e | `tests/test_ai_soak_report.py` (8 tests), `tests/test_ai_gateway_measurement_authority.py::test_a_deferred_receipt_is_audited_with_its_window`; lane 1123 passed |
 | F1-a finding — an aborted handoff bills zero output for an honest worker | DONE | e2cf522 | report §5a; 3 exit paths × 50 runs on two replicas, all green, ledgers PASS; lane 1126 passed; CI 19 pass + ZAP 18m48s |
+| F1-e — a stalled reader pinned a request, a worker stream and a hold | DONE | 7a53e64 | report §5c; `tests/test_ai_gateway_stalled_reader.py` (2 tests, 50 runs across two replicas: 50/50 measurement + EOF + settled + no open hold; fairness 429/200); lane 1131 passed |
 | F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | OPEN (next) | — | report §5 |
 | F1-c — canary stats absent without `--canaries`; detection run still owed | OPEN | — | report §5 |
 | F1-d — 3 `APIError` failures classified `unknown` | DONE | 5738ecc | report §5b; `tests/test_ai_soak_report.py` (3 new, 11 total), lane 1129 passed; CI 19 pass + ZAP 18m47s |
@@ -109,19 +110,27 @@ configuration".
 
 ## Next item
 
-**F1-b** — the soak must run with deterministic sampling by default and say so.
-S-a sampled 8 % and every one of the 1312 samples was skipped as
-`skipped_nondeterministic` because the client ran at temperature 1.0, so the D2
-coverage number does not exist yet. The harness needs `--temperature 0` as the
-default for S-a and S-b, the report needs to state the temperature it used, and a
-run whose every sample was skipped must fail loudly instead of reporting 0 %
-coverage. F1-a (§5a) and F1-d (§5b) are done. After F1-b: F1-c
-(rerun S-a and S-b with `--temperature 0` by default, and fail loudly when every
-sample was skipped), F1-c (private canary bank outside the repo, detection run
-with 3 solo cheaters on separate owners, 1 intermittent 20 %, 1 colluding
-same-owner pair, aged eligible owners, owner gate ENABLED, canary tallies in the
-report), then the full-duration S-a/S-b at the final commit, F2, F3, F4 and
-`C10_FINAL.md`.
+**F1-f** — a dead worker stream must not look like a broken request. The F1-a
+dead-stream case exits with `400 aead_auth_failed` (pasted in report §5a, 50/50),
+which is the code for a *tampered frame*; a worker that dies mid-answer is a
+retryable upstream failure. Replace the dead-stream path's code with the stable
+retryable 5xx the codebase already uses (`worker_stream_incomplete`), keep
+`aead_auth_failed` for genuine AEAD failures, add a test for each, and document
+the SDK retry behaviour in `docs/tcdn-ai/API.md`.
+
+After F1-f: F1-b (soak defaults to `--temperature 0`, reports the temperature
+and eligible/skipped counts, fails loudly when every sample was skipped), F1-c
+(private canary bank outside the repo + the detection run with 3 solo cheaters on
+separate owners, 1 intermittent 20 %, 1 colluding same-owner pair, aged eligible
+owners, owner gate ENABLED, canary tallies), then the full-duration S-a/S-b at
+the final commit, F2, F3, F4 and `C10_FINAL.md`.
+
+F1-e (report §5c) is done: a client that stops reading is bounded by
+`gateway_client_drain_timeout_seconds` (default 30 s), the abandoned stream is
+measured from a delivered-frames snapshot, the worker is drained to its receipt
+so the job settles at `min(receipt, delivered)`, and the response ends so uvicorn
+releases the connection. 50 runs across two real app processes are pasted in
+§5c.
 
 Original F1 brief, for the record — fresh worktree at the FINAL commit, isolated containers:
 S-a (30 min, 15 clients, full chaos) and S-b (10 min, 50 clients), verification
@@ -172,6 +181,8 @@ to be added to the soak report before F1's evidence can be pasted.
 | Canary obligations + pull restart fixes (eede4a5) | **1108 passed, 13 skipped, 0 failed** (976.82 s) |
 | X5 HTTP fuzz + NUL fix (20aed3a) | first run: 1112 passed, **2 failed**, 13 skipped (1261.72 s) — both timing, root-caused (below) |
 | X5 final (e96cc3b) | **1114 passed, 13 skipped, 0 failed** (1258.07 s) |
+| F1-d (5738ecc) | **1129 passed, 13 skipped, 0 failed** (998.63 s) |
+| F1-e (7a53e64) | **1131 passed, 13 skipped, 0 failed** (1105.40 s) |
 
 ### C-PRIV lane detail
 
