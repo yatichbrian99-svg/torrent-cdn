@@ -244,6 +244,14 @@ class Client:
         {"rate_limit_unavailable", "ticket_store_unavailable"}
     )
 
+    #: 503 codes that mean "the assigned worker's stream broke", not "routing
+    #: found no worker". F1-f: a frame that does not authenticate is the worker's
+    #: failure, so it must not be reported as ``no_eligible_worker`` — that would
+    #: tell the caller to widen its routing criteria for a transient fault.
+    WORKER_STREAM_CODES = frozenset(
+        {"worker_stream_incomplete", "worker_stream_failed"}
+    )
+
     @staticmethod
     def _error_from(response: httpx.Response) -> TCDNAIError:
         try:
@@ -254,6 +262,10 @@ class Client:
         message = error.get("message", f"HTTP {response.status_code}")
         if response.status_code == 503 and code in Client.STORE_OUTAGE_CODES:
             return StoreUnavailableError(
+                message, code=code, status_code=response.status_code
+            )
+        if response.status_code >= 500 and code in Client.WORKER_STREAM_CODES:
+            return WorkerUnavailableError(
                 message, code=code, status_code=response.status_code
             )
         mapping: dict[int, type[TCDNAIError]] = {

@@ -1003,6 +1003,30 @@ class Gateway:
                 return None
             await asyncio.sleep(0.02)
 
+    @staticmethod
+    def _decrypt_worker_frame(w2c: bytes, body: bytes, aad: bytes) -> bytes:
+        """Decrypt one sealed frame from the worker, or blame the upstream.
+
+        F1-f: a worker that dies mid-frame and a worker that sends a frame this
+        session cannot authenticate look identical to the gateway — either way
+        the frame did not authenticate. That is a failure of the *worker's*
+        stream, not of the customer's request, so the customer gets the
+        retryable ``worker_stream_incomplete`` (503) that the dead-stream paths
+        already use, with the crypto code kept as the named cause. Returning
+        400 here told an SDK never to retry a request the customer could have
+        re-run on another worker. ``CryptoError`` and its ``aead_auth_failed``
+        code are unchanged everywhere the customer's own input is decoded
+        (the worker's request decrypt, tickets, receipts).
+        """
+        try:
+            return crypto.aead_decrypt(w2c, body, aad)
+        except crypto.CryptoError as exc:
+            raise UnavailableError(
+                "worker frame did not authenticate",
+                code="worker_stream_incomplete",
+                details={"cause": getattr(exc, "code", "crypto_error")},
+            ) from exc
+
     async def _decrypt_frames(
         self,
         endpoint: str,
@@ -1018,7 +1042,7 @@ class Gateway:
             frames, buffer = decode_frames(buffer)
             for frame in frames:
                 if frame.kind == TOKEN_FRAME:
-                    plaintext = crypto.aead_decrypt(
+                    plaintext = self._decrypt_worker_frame(
                         w2c, frame.body, stream_aad(job_id, sequence)
                     )
                     sequence += 1
@@ -1080,7 +1104,7 @@ class Gateway:
                         decoded, buffer = decode_frames(buffer)
                         for frame in decoded:
                             if frame.kind == TOKEN_FRAME:
-                                plaintext = crypto.aead_decrypt(
+                                plaintext = self._decrypt_worker_frame(
                                     w2c,
                                     frame.body,
                                     stream_aad(job_id, sequence),

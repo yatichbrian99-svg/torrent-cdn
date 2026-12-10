@@ -369,10 +369,28 @@ callers that require a canonical count.
 | `unsupported_message_part` | 400 | tools, tool roles, named messages or non-text content parts |
 | `invalid_role_order` | 400 | assistant first, system not first, empty conversation |
 | `unknown_chat_template` | 400 | the profile names a renderer this build does not have |
+| `worker_stream_incomplete` | 503 | the worker's completion never finished: the stream ended without its receipt, went idle, or a frame did not authenticate (`details.cause` names the crypto code) |
+| `worker_stream_failed` | 500 | a non-`AIError` failure after the SSE headers were sent |
 
 The admin-only `GET /api/ai/v1/admin/tokenizer-shadow` reports the aggregate
 (counts, delta distribution, `shadow_error` and `shadow_skipped` codes by
 reason) together with the go/no-go bar the decision will be made against.
+
+**A worker's broken stream is retryable; the customer's request was fine.**
+`503 worker_stream_incomplete` is returned when the upstream completion never
+finished: the worker's stream ended without its final receipt, the frame stream
+went idle, or a frame did not authenticate. A frame that does not authenticate
+is indistinguishable to the gateway from a worker that died mid-frame, so it is
+classified as the *worker's* failure and carried with
+`details.cause = "aead_auth_failed"` (the crypto code is unchanged; it is still a
+400 `aead_auth_failed` where the customer's own input is decoded, on the worker
+and on the receipt/ticket paths). No hold is left behind and nothing is billed
+for an unfinished stream, so retrying the same request — normally landing on a
+different worker — is safe. The OpenAI-compatible surface reports it as a 503
+`server_error` (or an SSE error event with the same code when headers were
+already sent), which is retryable; the Python SDK maps it to
+`StoreUnavailableError` and retries with backoff. `worker_stream_failed` (500)
+is the same class for a non-`AIError` failure after headers.
 
 **Transient store outages are retryable.** `503 ticket_store_unavailable` (the
 ticket replay store could not be reached, so single use cannot be proven) and

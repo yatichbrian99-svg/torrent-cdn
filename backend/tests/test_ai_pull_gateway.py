@@ -207,7 +207,19 @@ async def test_a_client_disconnect_deletes_the_stream_and_never_reoffers(gateway
     )
 
 
-async def test_a_tampered_token_frame_is_a_stable_failure(gateway_env):
+async def test_a_frame_that_does_not_authenticate_is_a_retryable_upstream_failure(
+    gateway_env,
+):
+    """F1-f: the *worker's* stream is at fault, so the customer can retry.
+
+    A frame that does not authenticate looks identical whether the worker died
+    mid-answer or sent something this session cannot open. Returning 400 told an
+    SDK never to retry a request that another worker could have answered; the
+    gateway now answers with the retryable ``worker_stream_incomplete`` (503) the
+    dead-stream paths already use, and keeps the crypto code as the named cause.
+    """
+    from app.ai.errors import UnavailableError
+
     env = gateway_env
     stream = await _stream(env)
     # Not encrypted with this session: the decoder must refuse it.
@@ -215,10 +227,26 @@ async def test_a_tampered_token_frame_is_a_stable_failure(gateway_env):
         stream.job_id, encode_frame(TOKEN_FRAME, b"not-ciphertext")
     )
 
-    with pytest.raises(crypto.CryptoError):
+    with pytest.raises(UnavailableError) as info:
         async for _event in stream.events:
             pass
+    assert info.value.status_code == 503
+    assert info.value.code == "worker_stream_incomplete"
+    assert info.value.details["cause"] == "aead_auth_failed"
     assert await env.ai.coordinator.pull_frames.exists(stream.job_id) is False
+
+
+async def test_a_genuine_aead_failure_is_still_a_client_error():
+    """F1-f's other half: the crypto class itself did not become retryable.
+
+    Only the gateway's relay of a worker frame is an upstream failure. Where the
+    customer's own input is decoded (the worker's request decrypt, tickets,
+    receipts) an unauthentic ciphertext is still a 400 ``aead_auth_failed``.
+    """
+    with pytest.raises(crypto.CryptoError) as info:
+        crypto.aead_decrypt(b"k" * 32, b"not-ciphertext", b"")
+    assert info.value.status_code == 400
+    assert info.value.code == "aead_auth_failed"
 
 
 async def test_a_pull_placement_through_the_gateway_is_scheduled_once(gateway_env):

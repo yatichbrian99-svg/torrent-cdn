@@ -2132,3 +2132,57 @@ the body is capped at `max_tokens * gateway_output_bytes_per_token`. That case i
 pull upload's body middleware caps the whole completion at 1 MiB, below the
 kernel send buffer, so a pull stream cannot be made to stall deterministically
 with a 1 KiB receive window.
+
+## §5d F1-f — a worker's broken stream is retryable, not a bad request
+
+**The finding.** §5a's dead-stream case exited `400 aead_auth_failed`, 50/50. The
+customer's request was valid; the worker's frame did not authenticate. Returning
+`400 invalid_request_error` told an OpenAI-compatible SDK never to retry, so a
+customer lost an answer another worker could have produced.
+
+**Reproduction first.** `tests/test_ai_pull_gateway.py` appends a well-formed
+token frame whose ciphertext was not produced for this session and drains the
+gateway's stream. Before the fix it raised `CryptoError` (400
+`aead_auth_failed`); after it raises `UnavailableError` with status 503, code
+`worker_stream_incomplete` and `details.cause == "aead_auth_failed"`. The
+"failing first" run at the parent commit failed exactly this assertion
+(`1 failed, 5 passed`), and the companion test that pins the crypto class — a
+direct `crypto.aead_decrypt` of a non-authentic ciphertext is still 400
+`aead_auth_failed` — passed before and after.
+
+**Why the gateway cannot keep 400 for this.** A frame that does not authenticate
+is identical whether the worker died mid-answer or sent something this session
+cannot open: AEAD gives one answer. What the gateway *can* classify is whose
+stream failed, and that is the worker's. The retryable 503 is the same code the
+other dead-stream paths already use (stream ended without its receipt, frame
+stream idle). Genuine AEAD failures are untouched where the customer's own input
+is decoded — the worker's request decrypt, ticket verification, receipt
+signatures — and the crypto error class and code are unchanged; only the
+gateway's relay of a worker frame is re-classified, with the original crypto code
+carried as `details.cause`.
+
+**SDK behaviour (documented in `docs/tcdn-ai/API.md`).** `_error_from` mapped
+*every* 503 to `NoEligibleWorkerError`, which would have reported this new code as
+"routing found no worker" — a misleading answer that invites the caller to widen
+its routing criteria. The SDK now maps `worker_stream_incomplete` /
+`worker_stream_failed` to `WorkerUnavailableError` and leaves every other 503
+alone. It is not retried automatically (only the two store-outage codes are, R2a);
+the caller re-issues the same request, which normally lands on another worker and
+carries no billing, because an unfinished stream settles nothing. The stock
+`openai` client retries 5xx by its own policy; a failure after the SSE headers is
+delivered as an error event with the same code in a 200 stream, which that client
+surfaces as an `APIError`.
+
+**Result.**
+
+```
+tests/test_ai_pull_gateway.py ............ 6 passed
+tests/test_sdk_store_outage_retry.py ..... 9 passed (2 new, parametrized)
+focused rerun with the stalled-reader and OpenAI-compat suites: 31 passed
+full AI lane after F1-f: 1134 passed, 13 skipped, 0 failed (1168.88 s)
+```
+
+**What this does not cover.** A mid-stream (headers already sent) failure cannot
+change the HTTP status; the error event carries `worker_stream_incomplete`, and
+whether a given client library retries from mid-stream is the library's policy,
+not the coordinator's — not measured here.

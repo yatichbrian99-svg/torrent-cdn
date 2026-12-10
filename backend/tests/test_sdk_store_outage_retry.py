@@ -12,7 +12,11 @@ import httpx
 import pytest
 
 from tcdn_ai_sdk.client import Client
-from tcdn_ai_sdk.errors import NoEligibleWorkerError, StoreUnavailableError
+from tcdn_ai_sdk.errors import (
+    NoEligibleWorkerError,
+    StoreUnavailableError,
+    WorkerUnavailableError,
+)
 
 
 def _client(handler) -> Client:
@@ -71,6 +75,37 @@ def test_a_generic_503_is_not_retried():
 
     with pytest.raises(NoEligibleWorkerError):
         _client(handler)._request("GET", "/api/ai/v1/status")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("code", ["worker_stream_incomplete", "worker_stream_failed"])
+def test_a_broken_worker_stream_is_not_a_routing_answer(code):
+    """F1-f: the worker's stream broke, so say that, not `no_eligible_worker`.
+
+    The request was valid and routing did find a worker. The SDK raises
+    ``WorkerUnavailableError``, which a caller can retry by re-issuing the same
+    request (it lands on a different worker); it is not retried automatically —
+    only the two store-outage codes are — so the failure surfaces immediately.
+    """
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            503,
+            json={
+                "error": {
+                    "code": code,
+                    "message": "worker frame did not authenticate",
+                }
+            },
+        )
+
+    with pytest.raises(WorkerUnavailableError) as info:
+        _client(handler)._request("GET", "/api/ai/v1/status")
+    assert not isinstance(info.value, NoEligibleWorkerError)
+    assert info.value.code == code
+    assert info.value.status_code == 503
     assert len(calls) == 1
 
 
