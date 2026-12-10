@@ -133,3 +133,110 @@ F1-a (§5a), F1-d (§5b), F1-e (§5c), F1-f (§5d) and F1-b (§5e) are done, eac
 with a full-lane run of zero failures, a secret scan and a watched CI (19 pass,
 4 skipping, ZAP pass).
 
+## Lane results so far
+
+| After | Full AI lane |
+|---|---|
+| Z2 fix (98c233f) | 1012 passed, 12 skipped, 0 failed (272.90 s) |
+| D1 (222a5cc) | 1017 passed, 12 skipped, 0 failed (286.92 s) |
+| D2 (c56af6e) | 1029 passed, 12 skipped, 0 failed (284.15 s) |
+| X1 (e74d78b) | 1042 passed, 12 skipped, 0 failed (286.33 s) |
+| X2 (0c57a33) | 1054 passed, 12 skipped, 0 failed (417.32 s) |
+| X3 (fa61454) | 1065 passed, 12 skipped, 0 failed (365.95 s) |
+| X4 (a0fdbc3) | 1071 passed, 12 skipped, 0 failed (516.93 s) |
+| R9 (919d13a) | 1077 passed, 12 skipped, 0 failed (656.48 s) |
+| STEP 0 Addendum 1 (3302f27) | docs only |
+| C-PRIV first run (50efd9c tree) | 1093 passed, **3 failed**, 13 skipped (708.67 s) — see below |
+| C-PRIV rerun (879b74b tree) | 1095 passed, **1 failed**, 13 skipped (766.78 s) — the X4 claim-theft test, see below |
+| X4 first attempt (gather) | 1097 passed, **2 failed**, 13 skipped (912.68 s) — claim-theft 5/20 flake + dispatch-delay |
+| X4 final (d963b74) | 1099 passed, **1 failed**, 13 skipped (921.56 s) — `test_a_canary_convicts_a_worker_whose_output_changed` (deferred re-probe, see below) |
+| Canary obligations + pull restart fixes (eede4a5) | **1108 passed, 13 skipped, 0 failed** (976.82 s) |
+| X5 HTTP fuzz + NUL fix (20aed3a) | first run: 1112 passed, **2 failed**, 13 skipped (1261.72 s) — both timing, root-caused (below) |
+| X5 final (e96cc3b) | **1114 passed, 13 skipped, 0 failed** (1258.07 s) |
+| F1-d (5738ecc) | **1129 passed, 13 skipped, 0 failed** (998.63 s) |
+| F1-e (7a53e64) | **1131 passed, 13 skipped, 0 failed** (1105.40 s) |
+| F1-f (4a6d8ac) | **1134 passed, 13 skipped, 0 failed** (1168.88 s) |
+| F1-b + fuzz classification (1350bfe) | **1137 passed, 13 skipped, 0 failed** (1263.14 s) |
+
+### C-PRIV lane detail
+
+The three failures in that run were not all product defects:
+
+1. `test_ai_schema_contract.py::test_every_table_has_a_primary_key` — real:
+   `ai_canary_probe_uses` had no primary key. Fixed in 50efd9c
+   (`id BIGSERIAL PRIMARY KEY` plus an idempotent ALTER/DO block for databases
+   that already have the table).
+2. `test_ai_canary_live.py::test_fifty_canaries_over_pull_with_zero_transport_failures`
+   — suspended=False after the 50-probe burst. The suspicion is the extra
+   synchronous store round trip added to `_issue_canary_run` (use counting),
+   which delays the re-probe that turns a first mismatch into a strike. Fix in
+   50efd9c: the use row and counter now ride in `save_canary_run`'s single
+   statement (a data-modifying CTE), so the dispatch path has the same round
+   trips as before. **Not re-run locally** (see 3).
+3. `test_ai_pull_redis_outage.py::test_redis_restart_past_park_ttl_recovers_every_phase`
+   — `worker frame stream went idle` 503 after the container restart. This test
+   stops and restarts `c10-redis`; the run was already under unusual load.
+   **Not re-run locally** (see below).
+
+The rerun of 1-3 was blocked: the Docker daemon on this host stopped
+(`Cannot connect to the Docker daemon`; `systemctl is-active docker` →
+`inactive`, no sudo, user-level `dockerd` refuses without root), so the
+isolated PG/Redis containers could not be started. CI on 50efd9c — which runs
+with real services — is **19 pass, 0 fail, 4 skipping, `tests` pass (2m48s),
+ZAP pass (19m27s)**. The two live tests above therefore have no local green
+run on this tree; that is recorded in the report as a limitation, not a pass.
+
+### C-PRIV leftovers (this session, containers restored)
+
+Docker was restarted (`systemctl unmask docker.socket docker.service` then
+`systemctl start docker`), `c10-pg`/`c10-redis` brought up (`accepting
+connections`, `PONG`).
+
+* Full AI lane on the C-PRIV tree: **1095 passed, 1 failed, 13 skipped
+  (766.78 s)**. Both previously-unverified live tests **passed** in that run:
+  `test_fifty_canaries_over_pull_with_zero_transport_failures` and
+  `test_redis_restart_past_park_ttl_recovers_every_phase`.
+* Privacy suite with the private bank configured
+  (`TCDN_AI_CANARY_BANK_FILE=/home/yatich/.tcdn-canary/canary_bank.json`):
+  **16 passed in 8.15s**. Bank path is outside the repo (`readlink -f` says
+  `OUTSIDE`), mode `0600`, owner `yatich`; contents never read or printed.
+* The one failure was `test_another_node_cannot_take_the_handoff`, caused by the
+  first version of the X4 fix (three concurrent lookups per claim); root-caused
+  from `ai_audit_log` (`pull.early_fail`, reason `pull_no_frames`, 0.29-0.89 s
+  after handoff, against that test's 0.2 s gateway idle window), 5/20 isolated
+  failures, 0/8 at `879b74b`, 20/20 after the single-query resolver.
+* 20 isolated runs each, on the final code:
+  `test_redis_restart_past_park_ttl_recovers_every_phase` **19 passed, 1 failed**
+  (503 `worker_stream_incomplete` after the container restart);
+  `test_fifty_canaries_over_pull_with_zero_transport_failures` **11 passed,
+  9 failed**. The 9 are one finding, not nine: a canary is only *confirmed*
+  after a re-probe with a different probe, and a re-probe is deferred to the
+  periodic loop when the worker is between parks (`canary.deferred`,
+  reason `not_parked` — 38 of them in one 50-canary burst), so the node reaches
+  1-2 confirmed failures instead of the 3 the test asserts. Open work for F1:
+  either the tests wait for the deferral (bounded) or the confirmation path
+  re-probes on the next park rather than on the next interval.
+
+## CI on c7bec2c (X3 pushed)
+
+`gh pr checks 89`: ruff check, ruff format + mypy, dependency-audit (green since
+`f950413`), ai-store, container-scan, frontend-checks, fullstack-audit, fuzz,
+gitleaks, sast, secret-scan, static-audit, storage-publicity, Semgrep OSS and
+`tests`: **pass**. ZAP: still running when this was written (~20 min job).
+
+## CI on 1fe0189 and 55c32e9 (R9 pushed)
+
+`gh pr checks 89` on 1fe0189: 18 pass, 0 fail, 4 skipping (the live-only lanes),
+`tests` pass (2m55s), **ZAP pass (19m42s)** — no pending checks left. The docs
+follow-up 55c32e9 re-ran the suite: 18 pass, 0 fail, 4 skipping, **ZAP pass
+(18m42s)**.
+
+## CI on 50efd9c (C-PRIV pushed)
+
+`gh pr checks 89`: **19 pass, 0 fail, 4 skipping** (the live-only lanes),
+`tests` pass (2m48s), **ZAP pass (19m27s)** — no pending checks left.
+
+## CI on f9bfab0 (X4 pushed)
+
+`gh pr checks 89`: 18 pass, 0 fail, 4 skipping (the live-only lanes),
+`tests` pass (2m52s), ZAP pass (19m29s) — no pending checks left.
