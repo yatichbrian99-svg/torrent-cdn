@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
@@ -181,7 +181,7 @@ def _sse(payload: dict[str, Any] | str) -> str:
 
 
 async def _measured_on_every_exit(
-    source: AsyncIterator[str],
+    source: AsyncGenerator[str, None],
     gateway: Gateway,
     stream: GatewayStream,
     delivered: list[str],
@@ -274,7 +274,9 @@ class _BoundedStreamingResponse(StreamingResponse):
                 break
         # Runs on completion, on a stall, and on a cancelled request: the
         # wrapper's ``finally`` is what measures an abandoned completion.
-        await self.body_iterator.aclose()
+        closer = getattr(self.body_iterator, "aclose", None)
+        if closer is not None:
+            await closer()
         if self.stalled:
             # Do not wait for a peer that is not reading. Returning without the
             # completing event makes uvicorn close the transport.
@@ -329,7 +331,7 @@ async def chat_completions(
     # delivered when a disconnect tears the generator down (F1-a).
     delivered: list[str] = []
 
-    async def event_stream() -> AsyncIterator[str]:
+    async def event_stream() -> AsyncGenerator[str, None]:
         pieces = delivered
         receipt: dict[str, Any] = {}
         yield _sse(
