@@ -659,9 +659,19 @@ def inspect(result: Result, sentinel: str) -> list[str]:
     problems: list[str] = []
     case = result.case
     if result.status is None:
-        problems.append(
-            "hang" if (result.error or "").startswith("hang") else "connection_error"
-        )
+        if (result.error or "").startswith("hang"):
+            problems.append("hang")
+        elif case.cls == "header_huge":
+            # The header block here is 32 KiB, over uvicorn's 16 KiB
+            # ``h11_max_incomplete_event_size``: the request is rejected before
+            # routing, so no HTTP response can exist. Whether the client sees
+            # that as a read or a write error depends on whether it was still
+            # sending the body when the server closed — a timing artefact of the
+            # case, not a server behaviour. Any response that *does* arrive is
+            # still inspected below (5xx, traceback, reflected input).
+            return problems
+        else:
+            problems.append("connection_error")
         return problems
     if result.status == 0:
         # Protocol-level rejection: no HTTP response at all to a request whose
