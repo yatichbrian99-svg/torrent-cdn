@@ -28,6 +28,8 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
 | F1 prep — soak aggregates R9 deferrals, D2 coverage, per-event parks recovery | DONE | 9e3486e | `tests/test_ai_soak_report.py` (8 tests), `tests/test_ai_gateway_measurement_authority.py::test_a_deferred_receipt_is_audited_with_its_window`; lane 1123 passed |
 | F1-a finding — an aborted handoff bills zero output for an honest worker | DONE | e2cf522 | report §5a; 3 exit paths × 50 runs on two replicas, all green, ledgers PASS; lane 1126 passed; CI 19 pass + ZAP 18m48s |
+| F1-f — a worker's unauthentic frame was a 400, so SDKs never retried | DONE | 4a6d8ac | report §5d; `tests/test_ai_pull_gateway.py` (6 passed), `tests/test_sdk_store_outage_retry.py` (9, 2 new); lane 1134 passed; API.md retry table |
+| F1-e typing repair (mypy on the streaming wrapper) | DONE | f524af9 | CI ruff-format+mypy job was red on 7a53e64; `mypy --config-file mypy-ai.ini` clean (52 files) |
 | F1-e — a stalled reader pinned a request, a worker stream and a hold | DONE | 7a53e64 | report §5c; `tests/test_ai_gateway_stalled_reader.py` (2 tests, 50 runs across two replicas: 50/50 measurement + EOF + settled + no open hold; fairness 429/200); lane 1131 passed |
 | F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | OPEN (next) | — | report §5 |
 | F1-c — canary stats absent without `--canaries`; detection run still owed | OPEN | — | report §5 |
@@ -110,20 +112,25 @@ configuration".
 
 ## Next item
 
-**F1-f** — a dead worker stream must not look like a broken request. The F1-a
-dead-stream case exits with `400 aead_auth_failed` (pasted in report §5a, 50/50),
-which is the code for a *tampered frame*; a worker that dies mid-answer is a
-retryable upstream failure. Replace the dead-stream path's code with the stable
-retryable 5xx the codebase already uses (`worker_stream_incomplete`), keep
-`aead_auth_failed` for genuine AEAD failures, add a test for each, and document
-the SDK retry behaviour in `docs/tcdn-ai/API.md`.
+**F1-b** — the soak must run with deterministic sampling by default and say so.
+S-a sampled 8 % and every one of the 1312 samples was skipped as
+`skipped_nondeterministic` because the client ran at temperature 1.0, so the D2
+coverage number does not exist yet. The harness needs `--temperature 0` as the
+default for S-a and S-b, the report needs to state the temperature it used and
+the eligible-versus-skipped counts, and a run whose every sample was skipped must
+fail loudly instead of reporting 0 % coverage.
 
-After F1-f: F1-b (soak defaults to `--temperature 0`, reports the temperature
-and eligible/skipped counts, fails loudly when every sample was skipped), F1-c
-(private canary bank outside the repo + the detection run with 3 solo cheaters on
-separate owners, 1 intermittent 20 %, 1 colluding same-owner pair, aged eligible
-owners, owner gate ENABLED, canary tallies), then the full-duration S-a/S-b at
-the final commit, F2, F3, F4 and `C10_FINAL.md`.
+After F1-b: F1-c (private canary bank outside the repo + the detection run with 3
+solo cheaters on separate owners, 1 intermittent 20 %, 1 colluding same-owner
+pair, aged eligible owners, owner gate ENABLED, canary tallies), then the
+full-duration S-a/S-b at the final commit, F2, F3, F4 and `C10_FINAL.md`.
+
+F1-e (report §5c) and F1-f (§5d) are done. F1-f changed the customer-facing code
+for a frame that does not authenticate from `400 aead_auth_failed` to the
+retryable `503 worker_stream_incomplete` (the crypto code is kept as
+`details.cause`, and the `CryptoError` class stays 400 wherever the customer's own
+input is decoded); the SDK now raises `WorkerUnavailableError` for the stream
+codes instead of mislabelling every 503 `NoEligibleWorkerError`.
 
 F1-e (report §5c) is done: a client that stops reading is bounded by
 `gateway_client_drain_timeout_seconds` (default 30 s), the abandoned stream is
@@ -183,6 +190,7 @@ to be added to the soak report before F1's evidence can be pasted.
 | X5 final (e96cc3b) | **1114 passed, 13 skipped, 0 failed** (1258.07 s) |
 | F1-d (5738ecc) | **1129 passed, 13 skipped, 0 failed** (998.63 s) |
 | F1-e (7a53e64) | **1131 passed, 13 skipped, 0 failed** (1105.40 s) |
+| F1-f (4a6d8ac) | **1134 passed, 13 skipped, 0 failed** (1168.88 s) |
 
 ### C-PRIV lane detail
 
