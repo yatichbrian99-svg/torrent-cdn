@@ -35,6 +35,7 @@ from .database import (
     close_db,
     close_redis,
     get_db_pool,
+    pool_wait_budget,
 )
 from .log_redaction import install_access_log_redaction
 from .routes import (
@@ -1036,9 +1037,36 @@ class _ServerHeaderMiddleware:
         await self.app(scope, receive, send_with_server)
 
 
+class _DbPoolWaitBudgetMiddleware:
+    """One bounded DB-pool wait per HTTP request (C10 P0).
+
+    A pure-ASGI middleware on purpose: it must run in the same task as the
+    downstream app so the ContextVar it sets is visible to every acquire the
+    request makes, including ones made after BaseHTTPMiddleware has spawned its
+    child task (contexts are inherited). Before this, a route that acquires
+    twice — ``/admin/health/status`` — waited the full
+    ``db_pool_acquire_timeout`` per acquire, so an exhausted pool turned one
+    request into a 20 s stall with no 5xx to show for it. Background loops and
+    the lifespan never pass through here, so they keep the per-acquire bound.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        with pool_wait_budget():
+            await self.app(scope, receive, send)
+
+
 # Added after CSPMiddleware, and add_middleware prepends, so this is outermost:
 # the short-circuiting 429/413 rejections carry it too.
 app.add_middleware(_ServerHeaderMiddleware)
+# The pool-wait budget wraps everything above it (added last = outermost), so
+# no middleware or route can spend more than one request's pool wait.
+app.add_middleware(_DbPoolWaitBudgetMiddleware)
 # Outermost of all: a NUL in the path is refused before routing, auth or SQL.
 app.add_middleware(_NulPathMiddleware)
 
@@ -1078,7 +1106,12 @@ async def _timeout_handler(request: Request, exc):
     # or gunicorn's --timeout 120 gives up.
     return JSONResponse(
         status_code=503,
-        content={"detail": "Service is busy — please retry in a moment."},
+        # A stable machine code (docs/tcdn-ai/API.md): capacity, not a defect.
+        # Without it a saturated pool and a real bug were both "a 5xx".
+        content={
+            "code": "db_pool_exhausted",
+            "detail": "Service is busy — please retry in a moment.",
+        },
         headers={"Retry-After": "5"},
     )
 

@@ -2255,3 +2255,82 @@ the app's per-replica DB pool makes health endpoints "queue on the pool and look
 like hangs"; that is what this is. It is recorded as a harness capacity limit,
 not a product defect — it is not silently retried and the failure was not
 skipped.
+
+### 5f. P0 — a saturated DB pool stalled a request for TWO pool waits
+
+The residual finding above was left as a "harness capacity limit". It is a
+product defect, and the arithmetic names it exactly: `db_pool_acquire_timeout`
+was **per acquire**, and `GET /admin/health/status` acquires twice (`SELECT 1`
+for the database check, then the 30-day malware count). With the 10 s default
+that is **2 × 10 s = 20.0 s inside one request** — the 20 s timeout the fuzz
+logged with zero 5xx, because the health handler catches each check's failure
+and answers 200 while it waits.
+
+Fix (`backend/app/database.py`, `backend/app/main.py`, `backend/app/config.py`):
+
+* `db_pool_acquire_timeout` default 10 s → **5 s**, and it is now the **total**
+  wait for ONE REQUEST, not per acquire.
+* `pool_wait_budget()` is a ContextVar deadline entered by
+  `_DbPoolWaitBudgetMiddleware` (pure ASGI, outermost) for every HTTP request.
+  `_TimedPool.acquire` hands asyncpg whatever is LEFT of that budget, and raises
+  `TimeoutError` immediately when it is spent — so a second acquire cannot
+  queue again. Explicit `timeout=` call sites still win.
+* Background loops and the lifespan never pass through the middleware, so they
+  keep the per-acquire bound and can never inherit a stale deadline.
+* The 503 carries a stable code: `{"code": "db_pool_exhausted", "detail": ...}`
+  with `Retry-After: 5` (`docs/tcdn-ai/API.md`, error-format section). Capacity
+  can now be told from a defect in a 5xx histogram.
+
+Failing test first (`backend/tests/test_db_pool_budget.py`, new, 7 tests; and
+the existing `TestPoolSaturation` now asserts the code):
+
+```
+$ .venv/bin/python -m pytest tests/test_db_pool_budget.py \
+      tests/test_files.py::TestPoolSaturation -q --tb=line     # parent tree
+6 failed, 2 passed
+  AttributeError: module 'app.database' has no attribute 'pool_wait_budget'  (x3)
+  AssertionError: assert 10.0 <= 5.0                                        (default)
+  KeyError: 'code'                                                          (503 body)
+  assert 403 == 200 / the wiring test (now patches both get_db_pool bindings)
+```
+
+After the fix, the same selection: **8 passed in 1.35 s**. The wiring test is
+not vacuous: with `app.add_middleware(_DbPoolWaitBudgetMiddleware)` commented
+out it fails on `assert 5.0 < 5.0` ("both acquires were handed the full
+configured timeout"), and passes with it restored.
+
+**Reproduction attempt through the harness, honestly.** `scripts/http_fuzz.py`
+boots two replicas with `pool_size=6` each, so `--concurrency` above 6 is above
+the pool. Run against the **parent** tree (`3c3b4bd`, worktree
+`.worktrees/p0base`):
+
+| seed | concurrency | requests | 5xx | hangs | findings |
+|---|---|---|---|---|---|
+| 20261206 | 24 | 3124 | 0 | 0 | none |
+| 20261206 | 64 | 3124 | 0 | 0 | none |
+
+The 20 s stall did **not** reproduce at harness scale: it needs six idle
+pull-stream requests holding the pool for the ~10 s idle window while the health
+baseline is in flight, which a seeded corpus hits about once in twenty runs
+(§5e addendum) and not at all in these two. So the symptom was pinned
+deterministically instead, in `test_a_saturated_pool_cannot_stack_two_waits_into_one_request`:
+a real Starlette app with the real middleware and a pool that never frees a
+connection, two acquires in one request, wall-clock asserted below 1.6 × the
+budget (with the parent's per-acquire budget it costs 2 × the budget).
+
+**After the fix**, 3 seeds at `--concurrency 24` (two replicas, pool 6 each):
+
+| seed | requests | 5xx | hangs | `db_pool_exhausted` count | findings |
+|---|---|---|---|---|---|
+| 20261206 | 3124 | 0 | 0 | 0 | none |
+| 20261207 | 3124 | 0 | 0 | 0 | none |
+| 20261208 | 3124 | 0 | 0 | 0 | none |
+
+Zero 5xx of any kind, so the count of the stable pool-exhaustion code is **0**
+in 9,372 requests — the fuzz could not saturate the pool long enough to reach
+the bound, and no other 5xx appeared. The code itself is proven by
+`tests/test_files.py::TestPoolSaturation::test_db_acquire_timeout_returns_503`
+(503 + `code` + `Retry-After: 5`) and by the wall-clock test above.
+
+Full AI lane after the change: **1164 passed, 13 skipped, 0 failed
+(1136.55 s)**.

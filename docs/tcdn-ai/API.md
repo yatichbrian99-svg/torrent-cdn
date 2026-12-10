@@ -330,7 +330,7 @@ Stable codes: `unauthenticated`, `forbidden`, `not_found`, `invalid_request`,
 `worker_not_attested`, `unsupported_currency`, `burn_disabled`, `pull_capacity`,
 `pull_store_unavailable`, `pull_handoff_failed`, `pull_start_timeout`,
 `pull_nonce_replayed`, `stale_pull_request`, `pull_unverified`,
-`job_failed`.
+`job_failed`, `db_pool_exhausted`.
 
 Canonical token counting (Phase B2) adds these. They describe counting, not
 billing: a counting failure is recorded and the request proceeds. In shadow
@@ -391,6 +391,17 @@ different worker — is safe. The OpenAI-compatible surface reports it as a 503
 already sent), which is retryable; the Python SDK maps it to
 `StoreUnavailableError` and retries with backoff. `worker_stream_failed` (500)
 is the same class for a non-`AIError` failure after headers.
+
+**A saturated DB pool is a 503 with a code, never a hang.** One HTTP request
+gets ONE bounded wait of `DB_POOL_ACQUIRE_TIMEOUT` (default 5 s) for a
+database-pool connection, shared by every acquire it makes. When that budget is
+spent the request is answered **`503 db_pool_exhausted`** with
+`Retry-After: 5` instead of queueing again — before this, a route that acquires
+twice (`/admin/health/status`) waited the full bound twice, which surfaced as a
+20 s stall with no 5xx to classify. Retry after the header's delay: a request
+refused this way created no hold, no job and no charge. The code applies to
+every route, the AI surface included, and its response shape is
+`{"code": "db_pool_exhausted", "detail": ...}`.
 
 **Transient store outages are retryable.** `503 ticket_store_unavailable` (the
 ticket replay store could not be reached, so single use cannot be proven) and

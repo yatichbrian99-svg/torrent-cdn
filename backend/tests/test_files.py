@@ -258,6 +258,9 @@ class TestPoolSaturation:
         assert resp.status_code == 503
         assert resp.headers.get("retry-after") == "5"
         assert "busy" in resp.json()["detail"].lower()
+        # A stable machine code, so a caller and the fuzz's 5xx budget can tell
+        # capacity from a defect (C10 P0; documented in docs/tcdn-ai/API.md).
+        assert resp.json()["code"] == "db_pool_exhausted"
 
     def test_get_db_pool_wraps_raw_pool_in_timed_proxy(self, monkeypatch):
         """Regression: get_db_pool must return a proxy that injects
