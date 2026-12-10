@@ -31,7 +31,8 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | F1-f — a worker's unauthentic frame was a 400, so SDKs never retried | DONE | 4a6d8ac | report §5d; `tests/test_ai_pull_gateway.py` (6 passed), `tests/test_sdk_store_outage_retry.py` (9, 2 new); lane 1134 passed; API.md retry table |
 | F1-e typing repair (mypy on the streaming wrapper) | DONE | f524af9 | CI ruff-format+mypy job was red on 7a53e64; `mypy --config-file mypy-ai.ini` clean (52 files) |
 | F1-e — a stalled reader pinned a request, a worker stream and a hold | DONE | 7a53e64 | report §5c; `tests/test_ai_gateway_stalled_reader.py` (2 tests, 50 runs across two replicas: 50/50 measurement + EOF + settled + no open hold; fairness 429/200); lane 1131 passed |
-| F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | OPEN (next) | — | report §5 |
+| F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | DONE | cd889e4 | report §5e; `tests/test_ai_soak_report.py` (14 passed, 3 new; fail-first 3 failed/11 passed on the parent); `--temperature` default 0.0, eligible/skipped split, loud failure |
+| F1-b lane finding — fuzz counted an over-limit header's closure as a lost connection | DONE | 1350bfe | report §5e addendum; 20 isolated seeds: 19 clean, 1 run with a 20 s timeout on one health route (harness capacity, 0 5xx) |
 | F1-c — canary stats absent without `--canaries`; detection run still owed | OPEN | — | report §5 |
 | F1-d — 3 `APIError` failures classified `unknown` | DONE | 5738ecc | report §5b; `tests/test_ai_soak_report.py` (3 new, 11 total), lane 1129 passed; CI 19 pass + ZAP 18m47s |
 | F1 — soak S-a / S-b at final commit | PARTIAL | — | report §5 (S-a attempt 1 pasted: 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, parks recovery 16.3/29.6/25.5/6.4 s; not a pass: F1-a) |
@@ -191,6 +192,7 @@ to be added to the soak report before F1's evidence can be pasted.
 | F1-d (5738ecc) | **1129 passed, 13 skipped, 0 failed** (998.63 s) |
 | F1-e (7a53e64) | **1131 passed, 13 skipped, 0 failed** (1105.40 s) |
 | F1-f (4a6d8ac) | **1134 passed, 13 skipped, 0 failed** (1168.88 s) |
+| F1-b + fuzz classification (1350bfe) | **1137 passed, 13 skipped, 0 failed** (1263.14 s) |
 
 ### C-PRIV lane detail
 
