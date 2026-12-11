@@ -541,8 +541,10 @@ def _classify(code: str) -> str:
         return "fault"
     # Client-side connection resets are the harness surviving a restart, not a
     # server fault; everything unrecognised is reported as unknown, never as a
-    # pass.
-    if code in {"APIConnectionError", "ReadError", "ConnectError"}:
+    # pass. F1-d appends the client's message to the code, so match the class
+    # name before the colon -- otherwise the same abort is ``fault`` now and
+    # ``chaos`` in the attempt that predates the message.
+    if code.split(":", 1)[0] in {"APIConnectionError", "ReadError", "ConnectError"}:
         return "chaos"
     # F1-d: never ``unknown``. A code that reaches here is either an SDK
     # ``APIError`` (no status: the exchange produced no usable response, so the

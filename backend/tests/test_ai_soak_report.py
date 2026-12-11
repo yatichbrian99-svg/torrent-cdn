@@ -157,6 +157,24 @@ def test_a_failed_job_is_not_a_honest_loss_capped_below_its_receipt():
     assert summary["honest_capped_job_ids"] == ["settled"]
 
 
+def test_a_client_transport_abort_stays_chaos_when_it_carries_its_message():
+    """F1-d appended the message to the code; the chaos class must survive it.
+
+    S-a's second run reported 35 ``APIConnectionError: Connection error.``
+    codes classified ``fault``; attempt 1, before F1-d carried the client's
+    message, classified the bare class name ``chaos``. The abort is the client's
+    connection dying with the coordinator it was talking to during a kill or a
+    restart -- the named cause the report shows F1 -- so the class must not
+    depend on whether the message is carried.
+    """
+    assert pull_soak._classify("APIConnectionError") == "chaos"
+    assert pull_soak._classify("APIConnectionError: Connection error.") == "chaos"
+    assert pull_soak._classify("ReadError") == "chaos"
+    assert pull_soak._classify("ConnectError: refused") == "chaos"
+    assert pull_soak._classify("no_eligible_worker") == "capacity"
+    assert pull_soak._classify("APIError: worker frame stream went idle") == "fault"
+
+
 # ── D2: verification coverage with loss reasons ─────────────────────────────
 
 
