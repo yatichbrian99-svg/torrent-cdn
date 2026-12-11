@@ -1414,12 +1414,18 @@ def deferral_summary(
     ``rows`` are per-job: the first ``job.settlement_deferred`` audit row (the
     moment the receipt arrived without a measurement), the first
     ``job.gateway_measured`` row (when the count landed, if it ever did), the
-    receipt's claimed output and what was actually billed.
+    job's final status, the receipt's claimed output and what was actually billed.
 
     A cap below the receipt's claim is the R9 rule doing its job on a worker that
     overclaimed, so only honest nodes count towards the loss this reports: F1
     requires that number to be 0. ``honest_nodes=None`` means "every node is
     honest", which is the right reading for a soak that seeded no cheaters.
+
+    Only a settled job can be a cap. A job that failed before settlement (the
+    first S-a run's five: ``pull.early_fail`` after chaos killed their worker)
+    billed 0 because the gateway delivered 0, so its ``charged < claimed`` is a
+    correct zero, not output lost below the receipt; the rows still count in
+    the deferral tallies above.
     """
     delays: list[float] = []
     capped: list[dict[str, Any]] = []
@@ -1432,7 +1438,12 @@ def deferral_summary(
                 delays.append(delay)
         claimed = row.get("receipt_output_tokens")
         charged = row.get("charged_output_tokens")
-        if claimed is not None and charged is not None and int(charged) < int(claimed):
+        if (
+            row.get("job_status") == "settled"
+            and claimed is not None
+            and charged is not None
+            and int(charged) < int(claimed)
+        ):
             capped.append(row)
     honest_capped = [
         row
@@ -1578,7 +1589,7 @@ async def deferral_stats(
                WHERE event = 'job.gateway_measured' AND subject IS NOT NULL
                GROUP BY subject
            )
-           SELECT d.job_id, j.node_id, d.deferred_at, m.measured_at,
+           SELECT d.job_id, j.node_id, d.deferred_at, m.measured_at, j.status AS job_status,
                   d.receipt_output_tokens, j.output_tokens AS charged_output_tokens
            FROM deferred d
            LEFT JOIN measured m ON m.job_id = d.job_id

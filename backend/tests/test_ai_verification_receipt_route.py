@@ -235,6 +235,78 @@ async def test_the_http_route_answers_200_with_the_comparison_state(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result", "expected_reason"),
+    [
+        (
+            {
+                "status": "awaiting_extra",
+                "executions": 3,
+                "detail": "needs 3 independent owners; best hash has 2",
+            },
+            "needs 3 independent owners; best hash has 2",
+        ),
+        (
+            {
+                "status": "completed",
+                "outcome": "inconclusive",
+                "faulty_nodes": [],
+                "detail": "owner_majority_not_reached",
+            },
+            "owner_majority_not_reached",
+        ),
+    ],
+)
+async def test_a_comparison_shape_with_extra_keys_does_not_500_the_route(
+    ai_env, ai_worker_factory, ai_http, monkeypatch, result, expected_reason
+):
+    """C10/S-a: every verification receipt of the run got ``500 unknown``.
+
+    ``_reconcile_verification`` answers ``awaiting_extra`` with ``executions``
+    and ``detail``, and ``completed`` with ``detail``. Neither key is a field of
+    the strict ``VerificationReceiptResponse``, so the wrap
+    ``VerificationReceiptResponse(**result)`` raised a pydantic ValidationError
+    inside the request: the worker saw a 500 with no stable code (52 of 52
+    verification receipts in S-a) while the frame path settled the run anyway.
+    The response is built from the model's own fields, and the reconciler's
+    diagnostic is carried in ``reason`` -- the one free-text field the model
+    has -- rather than crashing on it.
+    """
+    primary = await ai_worker_factory()
+    verifier = await ai_worker_factory()
+    customer_job = uuid.uuid4().hex
+    shadow_job = uuid.uuid4().hex
+    await ai_env.store.save_verification(
+        VerificationRecord(
+            job_id=customer_job,
+            account_id=ai_env.account_id,
+            primary_node_id=primary.identity.node_id,
+            verification_job_id=shadow_job,
+            verification_node_id=verifier.identity.node_id,
+            status="dispatched",
+        )
+    )
+
+    async def reconciler(job_id: str) -> dict:
+        assert job_id == customer_job
+        return dict(result)
+
+    monkeypatch.setattr(ai_env.coordinator, "_reconcile_verification", reconciler)
+    envelope = _signed_receipt(verifier, job_id=shadow_job, output_sha256="e" * 64)
+    async with ai_http() as client:
+        response = await client.post(
+            f"/api/ai/v1/jobs/{shadow_job}/receipt",
+            json=envelope.model_dump(),
+        )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == result["status"]
+    assert body["reason"] == expected_reason
+    assert "payout_micro" in body
+    assert "executions" not in body
+
+
+@pytest.mark.asyncio
 async def test_an_unknown_job_is_still_not_found(ai_env, ai_worker_factory):
     """Accepting shadow receipts must not turn the route into a wildcard."""
     verifier = await ai_worker_factory()

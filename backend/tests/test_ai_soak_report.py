@@ -46,6 +46,7 @@ def test_deferral_summary_counts_the_delay_to_the_measurement():
             "node_id": "n1",
             "deferred_at": _t(0),
             "measured_at": _t(1),
+            "job_status": "settled",
             "receipt_output_tokens": 8,
             "charged_output_tokens": 8,
         },
@@ -54,6 +55,7 @@ def test_deferral_summary_counts_the_delay_to_the_measurement():
             "node_id": "n1",
             "deferred_at": _t(10),
             "measured_at": _t(13),
+            "job_status": "settled",
             "receipt_output_tokens": 8,
             "charged_output_tokens": 8,
         },
@@ -62,6 +64,7 @@ def test_deferral_summary_counts_the_delay_to_the_measurement():
             "node_id": "n2",
             "deferred_at": _t(20),
             "measured_at": None,
+            "job_status": "settled",
             "receipt_output_tokens": 8,
             "charged_output_tokens": 0,
         },
@@ -90,6 +93,7 @@ def test_deferral_summary_separates_honest_reductions_from_cheaters():
             "node_id": "honest",
             "deferred_at": _t(0),
             "measured_at": _t(1),
+            "job_status": "settled",
             "receipt_output_tokens": 8,
             "charged_output_tokens": 8,
         },
@@ -98,6 +102,7 @@ def test_deferral_summary_separates_honest_reductions_from_cheaters():
             "node_id": "cheat",
             "deferred_at": _t(0),
             "measured_at": _t(1),
+            "job_status": "settled",
             "receipt_output_tokens": 8,
             "charged_output_tokens": 2,
         },
@@ -111,6 +116,45 @@ def test_deferral_summary_separates_honest_reductions_from_cheaters():
     unfiltered = pull_soak.deferral_summary(rows)
     assert unfiltered["honest_jobs_with_output_capped_below_receipt"] == 1
     assert unfiltered["honest_capped_job_ids"] == ["x"]
+
+
+def test_a_failed_job_is_not_a_honest_loss_capped_below_its_receipt():
+    """C10/S-a: a job whose pull worker died was never billed, so 0 is correct.
+
+    The first S-a run printed ``R9 output capped below receipt: 5 jobs,
+    honest=5 (must be 0)``. All five were ``failed`` with ``pull.early_fail /
+    pull_worker_failed`` (their worker was killed at 540 s and 840 s), so the
+    gateway delivered no frame, charged nothing, and the customer got an error
+    -- the receipt's claim was never delivered output. Counting that as a cap
+    reads a correct zero as a loss and would keep F1 red forever. The cap is
+    about *billing* a delivery below what the receipt claims, which only a
+    settled job can do; the failed rows stay in the deferral tallies.
+    """
+    rows = [
+        {
+            "job_id": "failed",
+            "node_id": "honest",
+            "deferred_at": _t(0),
+            "measured_at": None,
+            "job_status": "failed",
+            "receipt_output_tokens": 3,
+            "charged_output_tokens": 0,
+        },
+        {
+            "job_id": "settled",
+            "node_id": "honest",
+            "deferred_at": _t(0),
+            "measured_at": _t(0.2),
+            "job_status": "settled",
+            "receipt_output_tokens": 3,
+            "charged_output_tokens": 0,
+        },
+    ]
+    summary = pull_soak.deferral_summary(rows, honest_nodes={"honest"})
+    assert summary["jobs_deferred"] == 2
+    assert summary["jobs_closed_without_measurement"] == 1
+    assert summary["jobs_with_output_capped_below_receipt"] == 1
+    assert summary["honest_capped_job_ids"] == ["settled"]
 
 
 # ── D2: verification coverage with loss reasons ─────────────────────────────

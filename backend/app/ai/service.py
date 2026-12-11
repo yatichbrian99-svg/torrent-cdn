@@ -3870,8 +3870,20 @@ class Coordinator:
             # coordinator, not the worker, decides which ledger it belongs to.
             # A shadow id has no ``ai_jobs`` row, only a verification record.
             if await self.store.get_verification_by_shadow(job_id) is not None:
+                # Build the response from the model's own fields. The
+                # reconciliation dict also carries diagnostics (``executions``,
+                # ``detail``) for the audit log, and the model is strict: a
+                # direct ``**result`` turned every comparison that needed more
+                # owners into a 500 with no stable code (C10/S-a: 52 of 52
+                # verification receipts). ``reason`` is the model's one
+                # free-text field, so the diagnostic goes there instead.
+                result = await self.submit_verification_receipt(envelope)
                 return VerificationReceiptResponse(
-                    **await self.submit_verification_receipt(envelope)
+                    status=str(result.get("status") or "unknown"),
+                    outcome=result.get("outcome"),
+                    faulty_nodes=list(result.get("faulty_nodes") or []),
+                    payout_micro=int(result.get("payout_micro") or 0),
+                    reason=result.get("reason") or result.get("detail"),
                 )
             # A known-answer probe is a run on this transport too, with no
             # customer row either -- the source of the C10/Z2 soak's remaining
