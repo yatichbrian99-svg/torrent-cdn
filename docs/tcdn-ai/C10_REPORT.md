@@ -2383,3 +2383,96 @@ killed by the host (a machine sleep, then the session ending); one ran 83 of
 110 minutes and one 27 minutes of load before dying, and a third completed its
 load but stalled in the check above. None of them is pasted as a result; the
 F1-c evidence is the run reported in §5h, made after this fix, in full.
+
+### 5h. F1-c — canary detection run (full 110 minutes, default schedule)
+
+Command (from `backend/`, isolated PG 55432 / Redis 56379, bank on a private
+path outside the repo — generated there by the soak, path never printed):
+
+```
+pull_soak.py --workers 20 --clients 10 --duration 6600 --owners 6 \
+  --age-owners-seconds 90000 --cheaters 4 --cheat-probs 1.0,1.0,1.0,0.2 \
+  --cheat-shared-salt --colluding-pairs 1 --canaries --canary-schedule default \
+  --canary-bank-file <private path> --verification-sample-pct 0 \
+  --chaos-after 100000
+```
+
+* 20 workers: **3 solo cheaters on separate owners** forging identical text
+  (`--cheat-shared-salt`, the three-owner collusion rule's target), **1
+  intermittent 20 % cheater**, **1 colluding same-owner pair** (2 nodes, one
+  owner), 14 honest nodes on the honest account; all 6 owners backdated
+  (`owners_aged = 6`, older than the 86 400 s owner-gate minimum; the owner gate
+  is on by default and was not overridden).
+* Canaries on the **default** schedule: interval 600 s, jitter 0.1, batch 4 per
+  tick (D1's derived bound is `600 × 1.1 + 60 = 720 s` per probe opportunity).
+* Verification sampling 0 % on purpose, so a conviction can only come from the
+  canary lane — not from a majority re-execution.
+* No chaos (that is S-a's job), so the detection numbers are not entangled with
+  kills/restarts.
+
+Derived bound and duration. A conviction needs the strike weight to reach
+`verification_strike_suspend_threshold = 3.0`, and one confirmed canary failure
+contributes one strike, at most one per scheduled probe: worst case
+`3 × 720 s = 2160 s` from becoming cheatable to suspension. Load duration
+**6600.0 s (110 min) = 3.05 × that bound**, and the run's own worst conviction
+was 1400 s, so the measurement covers the bound more than three times.
+
+Canary tallies (from `ai_canary_runs`, the run's retained database):
+
+| issued | passed | failed (mismatch, unconfirmed) | confirmed (conviction) | transport-failed (`dispatch_failed`) | `unverifiable_for_confirmation` (expired) | in flight |
+|---|---|---|---|---|---|---|
+| 182 | 149 | 17 | 16 | 0 | 0 | 0 |
+
+Detection table (per node; `det_s` = suspension − that node's first canary):
+
+| kind | owner | forged outputs | probes issued | passed | mismatch | confirmations | suspended | det_s |
+|---|---|---|---|---|---|---|---|---|
+| cheater | 1 | 6 | 6 | 0 | 6 | 3 | yes | 1343 |
+| cheater | 2 | 89 | 6 | 0 | 6 | 3 | yes | 1341 |
+| cheater | 3 | 171 | 6 | 0 | 6 | 3 | yes | 1400 |
+| colluding-pair | 5 | 33 | 6 | 0 | 6 | 3 | yes | 1341 |
+| colluding-pair | 5 | 117 | 6 | 0 | 6 | 3 | yes | 1342 |
+| cheater (20 %) | 4 | 95 of 532 | 12 | 9 | 3 | 1 | no | — |
+| honest ×14 | 0 | 0 | 10 each | 10 each | 0 | 0 | no | — |
+
+Pass criteria:
+
+* **every solo cheater convicted by canary confirmation within the derived
+  bound — 3/3**, at 1341, 1343 and 1400 s against 2160 s.
+* the **colluding same-owner pair** was convicted the same way (1341, 1342 s):
+  the owner-distinct pairing rule does not need to catch it, because its two
+  forgeries agree and its canaries do not.
+* **intermittent 20 % cheater**: 12 probes, 9 passed, 3 mismatches, 1 confirmed
+  failure — detection rate 1/12 probes, strike weight 1.0 of 3.0, not suspended.
+  A 20 % forger is convicted only after ~15 lapse cycles at that rate; the run's
+  11 intervals are not enough, and the number reported is the measured rate, not
+  a pass.
+* **honest penalties 0** (`honest.penalties = 0`, `penalty_events = 0`) and
+  **suspended honest nodes 0** (`honest.suspended = 0`); 14 honest nodes answered
+  140 probes correctly. One further registered node (`node_739a277a…`, no worker
+  slot, 0 probes) never entered the schedule.
+* time-to-detection distribution (solo): 1341, 1343, 1400 → p50 1343, max 1400.
+
+Soak health over the 110 minutes (`/tmp/c10-evidence/f1c-run4.log`):
+
+```
+soak: 20 workers, 10 clients, 6600.0s load + 1.5s drain
+client attempts=51672 ok=51581 failed=1 retried=90
+first-token ms {'p50': 623.4, 'p95': 1007.4, 'p99': 1312.4, 'n': 51581}
+total ms {'p50': 875.5, 'p95': 1366.1, 'p99': 1799.4, 'n': 51581}
+jobs by status: {'failed': 91, 'settled': 51581}
+open holds after sweep: 0 (0 micro)
+duplicate gate: PASS (customer duplicates 0, split-paid 0, duplicate receipts 0)
+ledger invariants: PASS ([])
+R9: measured=51581 closed_without_measurement=0 zero_output_closures=0
+R9 output capped below receipt: 0 jobs, honest=0
+redis clients start/max/end: 55/70/70   parks start/max/end: 20/20/19
+rss coordinator_0 kB 115264/170496/169356, coordinator_1 115176/164416/164328
+worker kills: 0  heartbeat failures: 0  receipt submission failures: {}
+app log lines: 0 error, 0 warning
+```
+
+Zero 5xx: no error code appears in the run's failure classes, and the only
+client failure is `failed=1` with no code recorded; 51,581 of 51,672 attempts
+settled. The ledger check the previous attempt stalled in (§5g) finished, and
+its verdict is PASS.

@@ -35,7 +35,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | F1-b lane finding — fuzz counted an over-limit header's closure as a lost connection | DONE | 1350bfe | report §5e addendum; 20 isolated seeds: 19 clean, 1 run with a 20 s timeout on one health route (harness capacity, 0 5xx) |
 | P0 — a saturated DB pool stalled one request for TWO pool waits (20 s, no 5xx) | DONE | (this commit) | report §5f; `tests/test_db_pool_budget.py` (7 tests) + `TestPoolSaturation` code assertion; fail-first 6 failed/2 passed; fuzz 3 seeds @ concurrency 24: 0 5xx, 0 hangs, `db_pool_exhausted` 0; lane 1164 passed |
 | F1-c blocker — the ledger invariant check could not finish at soak scale | DONE | (this commit) | report §5g; `ai_ledger_entries(job_id, kind)` was unindexed, so the check did 3 seq scans per settled job (35+ min at 41k jobs); `tests/test_ai_ledger_index.py` fail-first 3 failed (71.3 s) → 3 passed (9.09 s); lane 1140 passed |
-| F1-c — canary stats absent without `--canaries`; detection run still owed | OPEN | — | report §5 |
+| F1-c — canary detection run (20 workers, cheater mix, owner gate on) | DONE | (this commit) | report §5h; 6600 s = 3.05 × the 2160 s conviction bound; 3/3 solo cheaters + both pair nodes convicted by confirmation at 1341-1400 s; intermittent 20 % = 1 confirmed/12 probes; honest penalties 0, honest suspensions 0; tallies issued 182 / passed 149 / failed 17 / confirmed 16 / transport 0 / unverifiable 0; ledger PASS, duplicates 0, holds 0 |
 | F1-d — 3 `APIError` failures classified `unknown` | DONE | 5738ecc | report §5b; `tests/test_ai_soak_report.py` (3 new, 11 total), lane 1129 passed; CI 19 pass + ZAP 18m47s |
 | F1 — soak S-a / S-b at final commit | PARTIAL | — | report §5 (S-a attempt 1 pasted: 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, parks recovery 16.3/29.6/25.5/6.4 s; not a pass: F1-a) |
 | F2 — slice standalone proof | NOT DONE | — | — |
@@ -115,7 +115,15 @@ configuration".
 
 ## Next item
 
-**F1-c** — the detection run. Load the private canary bank from its path outside
+**The full-duration proof runs from a fresh worktree at the final commit** —
+S-a (30 min, 15 clients, full chaos, verification 8 %, `--temperature 0`,
+default canaries, cheaters present), S-b (10 min, 50 clients), and the two D2
+50-client runs with the reserved floor ON and OFF (coverage + loss reasons).
+Then F2, F3, F4, `C10_FINAL.md` and STATE.md.
+
+**F1-c is DONE** (report §5h).
+
+Obsolete text kept for context — **F1-c** — the detection run. Load the private canary bank from its path outside
 the repo (generate a fresh one into that path if missing; the path goes in the
 report, the content never does), run the canary schedule on its DEFAULT setting
 with 20 workers: 3 solo cheaters on separate owners forging identical text, 1
@@ -160,7 +168,7 @@ with a full-lane run of zero failures, a secret scan and a watched CI (19 pass,
 | F1-f (4a6d8ac) | **1134 passed, 13 skipped, 0 failed** (1168.88 s) |
 | F1-b + fuzz classification (1350bfe) | **1137 passed, 13 skipped, 0 failed** (1263.14 s) |
 | P0 pool-wait budget | **1164 passed, 13 skipped, 0 failed** (1136.55 s); CI 19 pass / 4 skipping / ZAP pass (20m41s) |
-| F1-c ledger index | **1140 passed, 13 skipped, 0 failed** (1198.89 s) |
+| F1-c ledger index | **1140 passed, 13 skipped, 0 failed** (1198.89 s); CI 19 pass / 4 skipping / ZAP pass (18m43s) |
 
 ### C-PRIV lane detail
 
