@@ -2334,3 +2334,52 @@ the bound, and no other 5xx appeared. The code itself is proven by
 
 Full AI lane after the change: **1164 passed, 13 skipped, 0 failed
 (1136.55 s)**.
+
+### 5g. F1-c blocker — the ledger invariant check could not finish on a soak ledger
+
+The F1-c detection soak ran its full 110 minutes of load (41,126 customer jobs,
+122,922 ledger rows) and then never wrote a report: `ledger_invariants` was
+still running **35 minutes** after the load ended. `pg_stat_activity` on the
+soak database:
+
+```
+pid 16438  running 00:34:45  state active
+SELECT j.job_id, j.total_micro, j.compute_micro, j.seeder_micro,
+       j.platform_micro, j.split_compute_pct, ...
+       COALESCE((SELECT SUM(amount_micro) FROM ai_ledger_entries e
+                  WHERE e.job_id = j.job_id AND e.kind = 'job_compute'), 0) ...
+```
+
+`_check_splits` (and `_check_job_totals`) reads the ledger by
+`(job_id, kind)`, and `ai_ledger_entries` had indexes only on `entry_id`,
+`idempotency_key` and `(debit_account, credit_account)`. So the check planned
+**three sequential scans of the whole ledger per settled job** — 41k × 3 × 123k
+≈ 15 billion row reads. The soak is the acceptance instrument for every F-item,
+so a check that cannot finish is a pass-criterion blocker, not a tuning nit.
+
+Failing test first — `backend/tests/test_ai_ledger_index.py` (3 tests, real
+Postgres):
+
+```
+before: 3 failed in 78.05 s
+  no index covers ai_ledger_entries(job_id, kind)
+  the predicate still plans as a sequential scan
+  2,000 lookups took 71.3 s — the ledger check still scans the table per job
+after (`CREATE INDEX IF NOT EXISTS idx_ai_ledger_job ON ai_ledger_entries(job_id, kind)`):
+  3 passed in 9.09 s
+```
+
+The three tests pin the schema (the index exists), the plan (`EXPLAIN` with
+`enable_seqscan=off` must resolve the check's predicate through an index) and
+the wall clock (2,000 lookups over 200,000 ledger rows under 10 s). The index
+also serves the production read at `store.py` `FROM ai_ledger_entries WHERE
+job_id = ...`.
+
+Full AI lane after the change: **1140 passed, 13 skipped, 0 failed
+(1198.89 s)** — 1137 before plus these 3.
+
+**Runs that are not evidence.** Two earlier attempts at the same F1-c soak were
+killed by the host (a machine sleep, then the session ending); one ran 83 of
+110 minutes and one 27 minutes of load before dying, and a third completed its
+load but stalled in the check above. None of them is pasted as a result; the
+F1-c evidence is the run reported in §5h, made after this fix, in full.

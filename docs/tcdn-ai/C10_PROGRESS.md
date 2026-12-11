@@ -34,6 +34,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | DONE | cd889e4 | report §5e; `tests/test_ai_soak_report.py` (14 passed, 3 new; fail-first 3 failed/11 passed on the parent); `--temperature` default 0.0, eligible/skipped split, loud failure |
 | F1-b lane finding — fuzz counted an over-limit header's closure as a lost connection | DONE | 1350bfe | report §5e addendum; 20 isolated seeds: 19 clean, 1 run with a 20 s timeout on one health route (harness capacity, 0 5xx) |
 | P0 — a saturated DB pool stalled one request for TWO pool waits (20 s, no 5xx) | DONE | (this commit) | report §5f; `tests/test_db_pool_budget.py` (7 tests) + `TestPoolSaturation` code assertion; fail-first 6 failed/2 passed; fuzz 3 seeds @ concurrency 24: 0 5xx, 0 hangs, `db_pool_exhausted` 0; lane 1164 passed |
+| F1-c blocker — the ledger invariant check could not finish at soak scale | DONE | (this commit) | report §5g; `ai_ledger_entries(job_id, kind)` was unindexed, so the check did 3 seq scans per settled job (35+ min at 41k jobs); `tests/test_ai_ledger_index.py` fail-first 3 failed (71.3 s) → 3 passed (9.09 s); lane 1140 passed |
 | F1-c — canary stats absent without `--canaries`; detection run still owed | OPEN | — | report §5 |
 | F1-d — 3 `APIError` failures classified `unknown` | DONE | 5738ecc | report §5b; `tests/test_ai_soak_report.py` (3 new, 11 total), lane 1129 passed; CI 19 pass + ZAP 18m47s |
 | F1 — soak S-a / S-b at final commit | PARTIAL | — | report §5 (S-a attempt 1 pasted: 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, parks recovery 16.3/29.6/25.5/6.4 s; not a pass: F1-a) |
@@ -158,7 +159,8 @@ with a full-lane run of zero failures, a secret scan and a watched CI (19 pass,
 | F1-e (7a53e64) | **1131 passed, 13 skipped, 0 failed** (1105.40 s) |
 | F1-f (4a6d8ac) | **1134 passed, 13 skipped, 0 failed** (1168.88 s) |
 | F1-b + fuzz classification (1350bfe) | **1137 passed, 13 skipped, 0 failed** (1263.14 s) |
-| P0 pool-wait budget | **1164 passed, 13 skipped, 0 failed** (1136.55 s) |
+| P0 pool-wait budget | **1164 passed, 13 skipped, 0 failed** (1136.55 s); CI 19 pass / 4 skipping / ZAP pass (20m41s) |
+| F1-c ledger index | **1140 passed, 13 skipped, 0 failed** (1198.89 s) |
 
 ### C-PRIV lane detail
 

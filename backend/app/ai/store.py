@@ -171,6 +171,11 @@ CREATE TABLE IF NOT EXISTS ai_ledger_entries (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_ledger_accounts ON ai_ledger_entries(debit_account, credit_account);
+-- C10: every ledger read in the invariant check is by (job_id, kind), and
+-- without this index that check did three sequential scans per settled job.
+-- At 41k jobs / 123k entries it ran 35+ minutes without finishing and the
+-- 110-minute detection soak never wrote its report.
+CREATE INDEX IF NOT EXISTS idx_ai_ledger_job ON ai_ledger_entries(job_id, kind);
 
 CREATE TABLE IF NOT EXISTS ai_receipts (
     id BIGSERIAL PRIMARY KEY,
