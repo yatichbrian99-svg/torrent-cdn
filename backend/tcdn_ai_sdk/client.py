@@ -40,6 +40,7 @@ from .errors import (
     NoEligibleWorkerError,
     PartialResultError,
     RateLimitError,
+    StoreUnavailableError,
     TCDNAIError,
     TicketVerificationError,
     WorkerUnavailableError,
@@ -193,6 +194,7 @@ class Client:
     def _request(self, method: str, path: str, *, json_body: dict | None = None) -> Any:
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
+            response: httpx.Response | None = None
             try:
                 response = self._http.request(
                     method,
@@ -207,24 +209,65 @@ class Client:
             else:
                 if response.status_code < 400:
                     return response.json()
-                self._raise_for_error(response)
+                error = self._error_from(response)
+                # A store outage is transient and retryable (R2a): the job was
+                # never judged, so neither a placement retry nor its idempotency
+                # key has been consumed. Everything else raises immediately.
+                if not isinstance(error, StoreUnavailableError) or (
+                    attempt >= self.max_retries
+                ):
+                    raise error
+                last_error = error
             if attempt < self.max_retries:
-                time.sleep(self._backoff(attempt))
+                time.sleep(self._retry_delay(attempt, response))
         raise last_error or WorkerUnavailableError("coordinator request failed")
+
+    @staticmethod
+    def _retry_delay(attempt: int, response: httpx.Response | None) -> float:
+        """Retry-After when the coordinator sent one, else exponential jitter."""
+        if response is not None:
+            raw = response.headers.get("Retry-After")
+            if raw:
+                try:
+                    return min(30.0, max(0.0, float(raw)))
+                except ValueError:
+                    pass
+        return Client._backoff(attempt)
 
     @staticmethod
     def _backoff(attempt: int) -> float:
         # Jitter only, never a security decision: ``random`` is deliberate here.
         return min(8.0, 0.2 * (2**attempt)) + random.uniform(0, 0.1)  # nosec B311
 
+    #: 503 codes that mean "the shared store is down", not "no worker".
+    STORE_OUTAGE_CODES = frozenset(
+        {"rate_limit_unavailable", "ticket_store_unavailable"}
+    )
+
+    #: 503 codes that mean "the assigned worker's stream broke", not "routing
+    #: found no worker". F1-f: a frame that does not authenticate is the worker's
+    #: failure, so it must not be reported as ``no_eligible_worker`` — that would
+    #: tell the caller to widen its routing criteria for a transient fault.
+    WORKER_STREAM_CODES = frozenset(
+        {"worker_stream_incomplete", "worker_stream_failed"}
+    )
+
     @staticmethod
-    def _raise_for_error(response: httpx.Response) -> None:
+    def _error_from(response: httpx.Response) -> TCDNAIError:
         try:
             error = response.json().get("error", {})
         except (ValueError, AttributeError):
             error = {}
         code = error.get("code", "error")
         message = error.get("message", f"HTTP {response.status_code}")
+        if response.status_code == 503 and code in Client.STORE_OUTAGE_CODES:
+            return StoreUnavailableError(
+                message, code=code, status_code=response.status_code
+            )
+        if response.status_code >= 500 and code in Client.WORKER_STREAM_CODES:
+            return WorkerUnavailableError(
+                message, code=code, status_code=response.status_code
+            )
         mapping: dict[int, type[TCDNAIError]] = {
             401: AuthenticationError,
             402: InsufficientCreditsError,
@@ -235,9 +278,13 @@ class Client:
             429: RateLimitError,
             503: NoEligibleWorkerError,
         }
-        raise mapping.get(response.status_code, TCDNAIError)(
+        return mapping.get(response.status_code, TCDNAIError)(
             message, code=code, status_code=response.status_code
         )
+
+    @staticmethod
+    def _raise_for_error(response: httpx.Response) -> None:
+        raise Client._error_from(response)
 
     # ── coordinator keys ───────────────────────────────────────────────────
 

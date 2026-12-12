@@ -252,6 +252,9 @@ jobs:
           python -m venv .venv
           .venv/bin/pip install --quiet --require-hashes -r requirements.lock
           .venv/bin/pip install --quiet --require-hashes -r requirements-dev.lock
+          # Isolated runtime-only wheel; the AI suite imports it directly.
+          .venv/bin/pip install --quiet --require-hashes --no-deps \
+            -r requirements-tokenizers.lock
 
       # The paths below are relative to backend/ (the step's cwd). They used to
       # be prefixed with `backend/`, which pytest resolved to

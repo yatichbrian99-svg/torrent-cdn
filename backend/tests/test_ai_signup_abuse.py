@@ -304,6 +304,7 @@ class TestFarmingAttempts:
             "allow_simulated_attestation": False,
             "allow_dev_stub_backend": False,
             "payment_provider": "paystack",
+            "allow_in_process_stores": True,
         }
         with pytest.raises(ValueError, match="staging-only"):
             AISettings(**production)

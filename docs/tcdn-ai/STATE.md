@@ -1,13 +1,204 @@
 # TCDN-AI — STATE (single source of truth)
 
-Last updated: **2026-10-30** (failure-injection matrix, signup-abuse gates,
-cold start, compose walkthrough, capacity run, and the security scanners — the
-blocking image gate is now green)
-Branches: **`fix/tcdn-ai-redis-replay-nonce`** (TCDN-AI, pushed, no PR) and
-**`fix/product-security-hardening`** (the CDN-side fixes, branched off `main` at
-`200109e`, pushed, no PR). `main` still carries no TCDN-AI code and **not** the F-10 fix.
-Last committed revision: **`3b3c588`** on the feature branch (`7d3c8d2` on the product
-branch). The two branches carry byte-identical product fixes.
+Last updated: **2026-11-28** (Phase C5: pull state moved to a dedicated
+noeviction Redis with a startup policy gate, a decoded-output cap on the push
+relay, and a local CI runner; no billing, flag or deploy change)
+
+Previous: **2026-11-27** (Phase B2 closure K1–K6 plus K5b/K3b: EOS delta
+root-caused, `ai_jobs.dispatched_at` dispatch marker, shedding tokenizer gate,
+artifact-load hardening, container-proven image, isolated tokenizer lock,
+shadow skips for capacity refusals, admin error/skip breakdown; no billing
+change. Phase C2 transport plumbing: signed `nodes.transport`, server-derived
+health, scheduler transport filters, admin worker counts. Also this date:
+V-12 hardening)
+
+Previous: **2026-11-26** (audit refresh: AI code confirmed on `main`, V-12
+store posture, deprecated `TCDN_AI_ENABLED` removed)
+
+**Where it lives.** TCDN-AI is on **`main` @ `cef4b43`** — merged as `284d1fd`
+(recorded as PR #47 in `PUSH_CHECKLIST.md`), including the F-10 fix. Production
+nevertheless serves it **dark**: `ENABLE_TCDN_AI` is not set in `render.yaml`, so
+`/api/ai/v1/*` and `/v1/*` are not mounted there. Earlier revisions of this file
+said `main` carried no AI code and no F-10 fix; that was true before `284d1fd`
+and is not true now. The feature branches named in older notes
+(`fix/tcdn-ai-redis-replay-nonce`, `fix/product-security-hardening`) are merged
+and are history, not current work.
+
+**Measured 2026-11-26** on a worktree whose `app/ai` and `tcdn_ai_sdk` trees are
+identical to `main` (`898a7b1`, a CDN auth-only branch): AI subset with the flag
+on — **580 passed, 33 skipped, 0 failed**, 30 s, exit 0. Every skip is one of the
+real-service lanes (`TEST_POSTGRES_URL` / `TEST_REDIS_URL` unset), not a
+disabled test. `scripts/dead_code_audit.py` **passes** with 0 findings. Level 1
+status recomputed from `PUSH_CHECKLIST.md` (not copied): **56 P1 rows — 47
+clean `VERIFIED`, 7 `VERIFIED` carrying a qualifier, 2 `PARTIAL` (4.4 live
+Paystack, 6.1 verification)**; 0 `MISSING`. The seven qualifier cells, verbatim:
+`**VERIFIED (scope in notes)**` (1.9), `**VERIFIED (limited)**` (3.1),
+`**VERIFIED (self-review)**` (5.1), `**VERIFIED (limited)**` (5.3),
+`**VERIFIED (one HIGH accepted on evidence)**` (5.5), `**VERIFIED** (real swarm
+still absent)` (7.1), `**VERIFIED (limit found)**` (10.2).
+
+*Corrected 2026-11-27:* this paragraph previously said 55 rows / 53 verified.
+The parser had dropped **2.4b**, the only P1 row with a non-numeric id. No row
+status changes: the same file parsed correctly gives 56, and the old figure is
+withdrawn.
+
+**Launch-relevant qualifiers (2026-11-27).** Two of those seven rows are
+launch-relevant rather than hygiene, and are flagged here so a launch review
+cannot miss them: **5.5** `**VERIFIED (one HIGH accepted on evidence)**` — an
+accepted HIGH plus no ZAP run against a live stack; and **7.1** `**VERIFIED**
+(real swarm still absent)` — the origin fallback is shipped and tested, a real
+peer-to-peer swarm is not. **No status changes:** the cells are quoted exactly as
+`PUSH_CHECKLIST.md` has them.
+
+**Phase C4 — pull transport end to end (2026-11-28, branch
+`fix/tcdn-ai-phase-a`, pushed as draft PR #89).** The listener-less worker loop, streaming
+frame upload and gateway consumer now exist behind the same
+`TCDN_AI_PULL_TRANSPORT` flag (default **off**; off means the routes are absent).
+`scripts/ai_worker.py --transport pull` parks with jittered backoff, signs a
+start ack over `{job_id, claim_id}`, uploads the worker's sealed frames, and
+reports a job it cannot run; nothing listens. The gateway `XREAD`s the same
+sealed frames from Redis and produces the same SSE/JSON, gateway measurement and
+tokenizer-shadow row as push. Frames are bounded at 8 MiB each and 4 MiB per
+upload, and an unread or stalled stream is aborted `pull_backpressure`. A worker
+that dies after ack fails the job once (no re-offer, no billing); a replica can
+be killed while a worker is parked and it re-parks. The real Redis
+stop/start matrix passes for park, claim, upload and consume, and the canary
+scan is clean across completion, cancel, expiry, worker kill and replica kill.
+Admin status reports `frames_in_flight`, `backpressure_aborts` and
+`idle_timeouts` alongside strikes. Stock OpenAI-client runs (stream and
+non-stream) settle through Echo and through a real Ollama `qwen2.5:0.5b`
+engine. Still absent: verification or confidential work over pull, lease/requeue,
+and any `render.yaml` enablement.
+
+*Correction (2026-11-28):* this paragraph used to call the branch "unpushed".
+It is pushed — `fix/tcdn-ai-phase-a` at `53ffd04`, opened as **draft PR #89**
+against `main` and deliberately left unmerged. The commits added after
+`53ffd04` by Phase C5 are local to the worktree until someone pushes them.
+
+**Phase C5 — pull state is not cache (2026-11-28, branch
+`fix/tcdn-ai-phase-a`, after `53ffd04`, unpushed).** Three closure items that
+change what a deployment must provide, and no change to how a job is priced:
+
+* **The pull store is its own Redis database.** `TCDN_AI_REDIS_URL` must be
+  set, and must not equal `REDIS_URL`: parks, claims, queue entries, frame
+  streams, strikes, nonces and tickets are live work, and the CDN's cache URL
+  is a database whose keys are allowed to disappear. The mount decision
+  refuses pull without it, naming both settings.
+* **Its eviction policy is verified at startup.** `CONFIG GET
+  maxmemory-policy` must answer `noeviction`; anything else refuses to boot
+  with an ERROR naming the setting, including `volatile-*` (a TTL does not stop
+  eviction before expiry, and a claim lives 900 s). A provider that forbids
+  `CONFIG` is supported through `TCDN_AI_REDIS_NOEVICTION_ACK=true`, which is
+  logged as an OPERATOR ASSERTION and cannot override a policy it can read.
+  Both Render spellings seen on this account are refused as shipped:
+  `render.yaml` declares `volatile-lru` for `torrentcdn-redis`, and the live
+  service reported `allkeys_lru` in the Nov 2026 inventory.
+* **The push relay bounds decoded output.** A worker that streams token frames
+  and never sends a receipt used to make the coordinator buffer an unbounded
+  completion. The cap is the smaller of 4 MiB (the pull upload cap) and
+  `max_tokens * 32` bytes, refuses with `worker_output_too_large`, and bills
+  nothing because no receipt is read.
+
+Making the pull store its own database also fixed a latent split: park keys
+were written through the coordinator's shared client while `BLPOP` read the
+pull client, so the two agreed only while both pointed at one database. Both of the store's pools now live on the pull URL, which is also why the G2 budget
+formula changed twice: from `park_pool * workers + reserved` to
+`(park_pool + reserved) * workers` (the reserve is per process too), and then
+to `2 * park_pool * workers` after a real 40-park run showed that a smaller
+side pool starves the fleet (36 of 40 parks reached the nonce stage within the
+parks' own 10 s window), and finally to `2 * park_pool * workers + reserve`
+when the ruling restored the reserve to the formula. The defaults are sized to
+the plan production runs on: `TCDN_AI_PULL_PARK_POOL_SIZE=20` and
+`TCDN_AI_REDIS_MAX_CONNECTIONS=50`, so 2 × 20 × 1 worker + 10 reserve = 50,
+exactly the free plan's allowance.
+
+**Phase C5 measured (2026-11-28, this worktree).** Real Postgres 16.4 + Redis
+7.4.2, flag on: the AI subset (`tests/test_ai_*.py`, part3 coverage,
+authorization matrix) is **965 passed, 6 skipped, 1 flaky** — the flake is
+`test_ai_pull_real_app.py::test_the_default_pool_saturates_at_forty`, which
+passed standalone twice and is timing-bound (10 s deadline for 40 parks), not
+assertion-bound. Full suite without the service lanes: **1832 passed, 87
+skipped, 0 failed**. `ruff check`, `ruff format --check`, `mypy-ai.ini`,
+`dead_code_audit.py`, `sql_injection_audit.py`, `security_audit.py`,
+`check_lockfile.py` (runtime and dev), the full-tree secret scan and the
+blocking image build are all green locally.
+
+**Phase C3 — pull channel (2026-11-27, branch `fix/tcdn-ai-phase-a`, unpushed).**
+A Redis-backed park/claim/wake path now exists behind
+`TCDN_AI_PULL_TRANSPORT` (default **off**; off means the routes are absent).
+`POST /api/ai/v1/nodes/{id}/pull` long-polls up to 25 s, returns 204 on timeout,
+and holds no DB connection; parks are random `park_id` keys (no `SET NX`), so a
+zombie request can never receive a later job. Claim is DB-first (`dispatched_at`
+conditional update) then LPUSH; a failed push or a missing start ack within 30 s
+fails the job early, releases the hold, and refuses a late receipt `job_failed`.
+Auth is a worker-scope API key plus a signed envelope in `tcdn-ai/pull/v1` with
+a single-use nonce. Pull nodes are gateway-only and excluded from verification
+(`pull_unverified`) until C4. Redis is mandatory: pull on without `REDIS_URL`
+refuses the AI mount with an ERROR naming both settings. The free Render Key
+Value plan allows 50 connections; the dedicated park pool defaults to 40 and the
+per-instance cap is lowered to that. Verified with a live Redis lane, an opt-in
+container outage test, and two real uvicorn processes against one Postgres and
+one Redis. No frame upload, gateway consumer, worker loop, or `render.yaml`
+enablement. `ENABLE_TCDN_AI` remains unset in `render.yaml`.
+
+**Phase B2 — canonical token counting is shadow-only (2026-11-27, branch
+`fix/tcdn-ai-phase-a`, unpushed).** The gateway now counts the chat-rendered,
+profile-normalized prompt and the delivered text with the pinned
+`tokenizers==0.23.3` reference tokenizer, stores both on `ai_jobs`
+(`tokenizer_id`, `profile_hash`, `shadow_prompt_tokens`, `shadow_output_tokens`
+and their deltas), and reports the distribution on the admin-only
+`GET /api/ai/v1/admin/tokenizer-shadow`. **It changes no money:** a settlement
+test runs the same overclaiming job with and without shadow rows and asserts
+identical status, hold, billed tokens, split, ledger entries and review flag. A
+profile is a manifest artifact: fetched through the existing SSRF-safe path at
+registration, verified against the manifest hash, refused with
+`tokenizer_profile_mismatch`; a model without one is refused with
+`unknown_tokenizer_profile` unless `TCDN_AI_GATEWAY_UNKNOWN_TOKENIZER=experimental`.
+The go/no-go bar is ≥2000 requests, prompts exact, outputs within +1 token, none
+beyond 1 % past that tolerance; the local 76-request corpus (prompt 76/76 exact,
+output delta 0 or −1) and the K1 52-request re-run are **not** a go/no-go, and
+the runner says so. Enforcement remains a later phase. `ENABLE_TCDN_AI` is
+still unset in `render.yaml`.
+
+**Phase B2 closure (K1–K6, 2026-11-27, same branch).** K1 root-caused the −1:
+re-running the corpus with `done_reason` and an ends-at-EOS check gives delta
+exactly −1 for all 42 natural stops and exactly 0 for all 10 length stops, and
+adding one EOS reproduces the engine's count in every group — the tolerance is
+unchanged and now explained. K2 replaced the receipt/measurement proxy for
+abandonment with `ai_jobs.dispatched_at`, set atomically before the first byte
+to a worker (gateway) or before the ticket is returned (direct mode);
+`abandon_placement` refuses a dispatched job and the TTL sweep owns it. K3 made
+the counting gate shed load (`tokenizer_busy`, 503 + `Retry-After`) and released
+a slot only when the tokenizer thread ends. K3b then changed what the *shadow
+path* does with that refusal: `tokenizer_busy` and `tokenizer_timeout` no longer
+fail a chat request. The count is skipped, `tokenizer.shadow_skipped` records
+the reason and the UTF-8 context bound that stood in for `prompt_too_long`, and
+the request proceeds. `prompt_too_long` is still refused before a hold when a
+count proves it; when the counter is unavailable, bytes ≤ `max_context` prove
+the prompt fits and the existing `max_prompt_chars`/body limits guard the rest.
+K4 hardened artifact loading (bare-digest names, no symlink escape, no-follow
+non-blocking open, 64 MiB cap before parse, hash check before parse). K5 built
+the real image and counted in it, which exposed that the T0 lock was unbuildable
+for missing transitive pins. K5b audited those nine pins: four were uploaded
+within 14 days of the audit, the closure is declared by `tokenizers` only for
+`from_pretrained` (never called here), and the image now installs `tokenizers`
+alone from `requirements-tokenizers.lock` with `--no-deps --require-hashes`.
+K6 added the shadow-error breakdown by reason; the report also counts skips by
+reason. The suite on this tree is **793 passed, 5 skipped** with real
+Postgres+Redis (no lanes: 743/38 earlier on this branch) against a `b22de03`
+baseline of 680/4.
+
+**Phase C2 — transport plumbing, no push behaviour change (2026-11-27, same
+branch).** `ai_nodes.transport` is a signed registration field (`push` default,
+`pull` accepted), added by an idempotent `ALTER`, with `node.transport_changed`
+audited when it changes. Placement applies hard filters before scoring: a pull
+node is rejected as `pull_requires_gateway` for SDK/direct placement and
+`pull_not_parked` for the gateway until a parked registry exists (so pull nodes
+are never selected today); a push node with no endpoint is `no_endpoint`.
+Push-node winners, scores and counts are pinned unchanged. Heartbeat health is
+now derived from heartbeat age, not the worker-supplied `relay_reachable`, and
+the public status payload keeps its existing keys; push/pull counts live behind
+`GET /api/ai/v1/admin/workers` (`require_admin_jwt`).
 
 **Measured 2026-10-30, the security scanners** (CI run **41013374030**, all three
 jobs green on `3b3c588`): the blocking Trivy gate reports **0** fixed CRITICAL/HIGH
@@ -81,8 +272,9 @@ New files: `render.staging.yaml`, `docs/tcdn-ai/STAGING.md`,
 - Official **JavaScript** OpenAI client: **19/19 checks** against a live uvicorn
   gateway (`evidence/09-openai-gateway/js-client.json`), now a committed, CI-gated check.
 - Boundary contracts: `CONTRACTS.md` TB1–TB7 + **23** contract tests.
-- Open blockers for Level 1: see `PUSH_CHECKLIST.md` — **5** unfinished [P1] rows
-  (0 `MISSING`; 3 `PARTIAL`: 4.4, 6.1, 12.4). Rows 3.3, 4.5, 7.2, 10.1, 10.2 and 12.5 closed on
+- Open blockers for Level 1 **at that date** (see the 2026-11-26 block at the top
+  for the current count): **5** unfinished [P1] rows (0 `MISSING`; 3 `PARTIAL`:
+  4.4, 6.1, 12.4). Rows 3.3, 4.5, 7.2, 10.1, 10.2 and 12.5 closed on
   2026-10-29/30, then 5.5, 12.3 and 12.4 on 2026-10-30; 2.3, 2.6 and 3.2 closed on 2026-10-28.
 - Release shape: **PR #46 (draft)** carries the CDN fixes **alone** — no `app/ai`, no
   `tcdn_ai_sdk`, no `render.staging.yaml` — for a dark merge; **PR #47 (draft)** carries the AI
@@ -239,9 +431,10 @@ each, no hang: `925 passed, 11 skipped` (flag on) and `879 passed, 57 skipped`
 
 ## 6. Known problems (current, ordered)
 
-1. **Nothing is on `main`**: the AI code is committed on
-   `fix/tcdn-ai-redis-replay-nonce` (`7b4df67`); a fresh clone of `main` has no
-   AI code. Owner action O4 (branch protection) governs how it gets there.
+1. ~~Nothing is on `main`~~ **Fixed**: the AI code is on `main` (`284d1fd`,
+   recorded as PR #47) and `main` is at `cef4b43`. What remains is not code —
+   it is that production has never had the flag on, so none of it has served a
+   real request there.
 2. ~~Feature flag is ineffective~~ **Fixed**: `ENABLE_TCDN_AI` defaults **off**,
 gates the `/api/ai/v1` routes, and now also gates the startup `ai_*` schema
 migration — a flag-off deployment no longer creates 17 AI tables
@@ -272,24 +465,53 @@ statements startup issues in both positions; break-tested).
    `0360b10`; the caveat is that the *scheduled* run is red until O1 is done.
    Coverage below gate (84 % < 85 %). Ollama-served jobs carry no verification transcript
    (its logprobs have no token ids) — see `LIMITATIONS.md` §8.
-8. Missing: host onboarding, payout issuance, consoles, legal drafts,
-   production deploy manifests, alerting, Redis-backed ephemeral state.
+8. Missing: host onboarding, payout issuance, legal drafts, alerting, and the
+   hosted staging deployment. (The old "Redis-backed ephemeral state" clause is
+   stale: `RedisNonceStore`, `RedisReplayCache` and `RedisRateLimiter` ship, and
+   since V-12 a production deployment must use them or explicitly opt out of
+   shared state — see §6.11.)
 9. Docs overclaim: `RedactingFilter` does not exist; suspension is unreachable
-   in the normal sample; dead-code audit is failing. (The journey's PASS-on-404
-   probe is gone: it now asserts the real gateway with the official client.)
+   in the normal sample. The dead-code audit clause is **stale**: the audit runs
+   clean (`[OK] No dead code found`, 0 findings, 2026-11-26). (The journey's
+   PASS-on-404 probe is gone: it now asserts the real gateway with the official
+   client.)
 10. Junk in the tree: `backend/.coverage` (gitignored build artefact), frontend
     debug scripts.
+11. ~~Ephemeral state falls back silently~~ **Fixed (V-12, 2026-11-26;
+    hardened 2026-11-27)**: the nonce store, ticket replay cache, rate limiter and
+    daily verification counter each used to fall back to per-process state
+    without a word. A construction failure now logs at ERROR, and production
+    refuses to boot without Redis unless
+    `TCDN_AI_ALLOW_IN_PROCESS_STORES=true` is set (a real limiter, never a no-op,
+    is used in that opted-in case). The rule binds only when `ENABLE_TCDN_AI` is
+    on: a flag-off CDN is never refused a boot by an AI-only requirement, and the
+    mount decision (`app/ai/mount.py`) reads the flag before it constructs any AI
+    settings, logging an ERROR that names the setting to fix when a flag-on
+    deployment is refused. The detailed posture (`ephemeral_state`,
+    `redis_failures`) is **admin-only** at `GET /api/ai/v1/admin/stores`;
+    `/api/ai/v1/status` keeps only what it exposed before V-12. Runtime Redis loss
+    after a successful boot now fails closed with a stable code on every path —
+    `ticket_store_unavailable`, `nonce_store_unavailable`,
+    `rate_limit_unavailable` — with no fallback to a per-process dictionary, and
+    recovery is automatic (no restart). **Residual:** an opted-in single-instance
+    production deployment still has per-process replay protection; the ERROR log
+    and the admin posture route make it visible but cannot make it safe across
+    instances.
 
 ## 7. Next three actions
 
-1. Section C item 3: Redis-backed rate limits / replay cache / attestation
-   nonces, a Postgres service in CI so `PostgresStore` is tested for real, and
-   the full suite green in one invocation (already achieved locally).
-2. Commit the work on a feature branch, separated from pre-existing CDN changes
-   (audit item B1.1) — do not push to `main`.
-3. Section C item 4 follow-up: make the verification sample unpredictable and
-   commitment-derived, and give SDK jobs a path (a commitment-only re-scoring run
-   is the only one available without the plaintext).
+Dependency order from the 2026-11-26 audit. The first two items this list used to
+carry — Redis-backed ephemeral state and “get the code onto `main`” — are done.
+
+1. Apply the hosted staging blueprint (`render.staging.yaml`) and run
+   `scripts/staging_bootstrap.py` + `scripts/staging_smoke.py` against it. Until
+   that run exists, every production-shaped claim is local-host evidence only.
+2. Checklist 3.4: outbound worker mode per `WORKER_NETWORKING.md`. Today a worker
+   behind NAT registers, heartbeats, looks healthy and then fails every placement
+   with `worker_unreachable` — a liveness lie the scheduler cannot see through.
+3. Checklist 2.8: canonical token counting at the gateway (a real tokenizer per
+   model, not `len(text)//4`), because billing authority currently rests on an
+   estimate that favours the client.
 
 ## 8. Exact commands
 
@@ -342,7 +564,7 @@ TCDN_AI_ENGINE_URL=http://127.0.0.1:11434 TCDN_AI_ENGINE_MODEL=qwen2.5:0.5b \
 ENABLE_TCDN_AI=true .venv/bin/python -m pytest tests/test_ai_openai_compat.py -q
 # live check with the official JS client: see evidence/09-openai-gateway/README.md
 .venv/bin/python scripts/sql_injection_audit.py
-.venv/bin/python scripts/dead_code_audit.py          # currently FAILS (7)
+.venv/bin/python scripts/dead_code_audit.py          # passes: [OK] no dead code
 .venv/bin/python scripts/secret_scan.sh --full       # via bash
 bash scripts/secret_scan.sh --full
 gitleaks git --no-banner --redact

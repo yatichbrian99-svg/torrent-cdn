@@ -76,6 +76,11 @@ def _validate_money(value: int, field: str) -> int:
         raise TypeError(f"{field} must be an integer number of micro-credits")
     if value < 0:
         raise ValueError(f"{field} must be >= 0")
+    if value > 2**63 - 1:
+        # The ledger column is BIGINT. Without this the insert failed inside
+        # the store and an admin's oversized amount surfaced as a 500 (C10/X2)
+        # instead of a refusal naming the field.
+        raise ValueError(f"{field} must fit a signed 64-bit integer")
     return value
 
 
@@ -159,6 +164,11 @@ class WorkerRegistrationPayload(_Strict):
     confidentiality: Confidentiality = Confidentiality.NONE
     software_version: str = Field(default="0.1.0", max_length=32)
     endpoint: str = Field(default="", max_length=255)
+    #: How the coordinator reaches this node. `push` means the worker serves an
+    #: endpoint the coordinator dials (everything that works today). `pull` is
+    #: the outbound mode: the worker parks a request and the coordinator answers
+    #: it (C3). Defaulting to `push` keeps existing workers working unchanged.
+    transport: Literal["push", "pull"] = "push"
 
     @field_validator("models")
     @classmethod
@@ -181,6 +191,35 @@ class HeartbeatPayload(_Strict):
     loaded_models: list[str] = Field(default_factory=list, max_length=64)
     queue_depth: int = Field(default=0, ge=0, le=1024)
     relay_reachable: bool = True
+    sent_at: int
+
+
+class PullRequestPayload(_Strict):
+    """Signed park request (Phase C3). Domain ``tcdn-ai/pull/v1``.
+
+    ``park_nonce`` is single-use: it is spent in Redis after the signature is
+    verified, so a replayed body is refused before a park key exists. The node
+    id here must match both the path and the authenticated key's node owner.
+    """
+
+    node_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    park_nonce: str = Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+    wait_seconds: int = Field(default=25, ge=1, le=60)
+    sent_at: int
+
+
+class PullStartPayload(_Strict):
+    """Signed proof for a pull handoff (Phase C4, G3).
+
+    ``claim_id`` is the coordinator's random id for this specific handoff; both
+    the start-ack and the later frame upload prove possession of it with the
+    node's identity key, so a bare API key cannot act for a node and a node
+    cannot act on another node's claim. Domain ``tcdn-ai/pull-start/v1``.
+    """
+
+    node_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    job_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    claim_id: str = Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
     sent_at: int
 
 
@@ -247,8 +286,11 @@ class ReceiptPayload(_Strict):
     account_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     model: str
     manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    input_tokens: int = Field(ge=0, le=10**9)
-    output_tokens: int = Field(ge=0, le=10**9)
+    #: ``strict``: a receipt is a signed claim about money. "10" or True is not
+    #: 10, and coercing it here made the value the coordinator billed differ in
+    #: type from the value the worker signed (C10/X2).
+    input_tokens: int = Field(ge=0, le=10**9, strict=True)
+    output_tokens: int = Field(ge=0, le=10**9, strict=True)
     output_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     started_at: int
     finished_at: int
@@ -322,6 +364,22 @@ class SettlementResponse(_Strict):
     compute_micro: int
     seeder_micro: int
     platform_micro: int
+    reason: str | None = None
+
+
+class VerificationReceiptResponse(_Strict):
+    """What a receipt for a verification run gets back.
+
+    A verification run reports on the customer receipt route because the wire
+    must not tell the run apart from a customer job (C9/X4). Nothing settles
+    and no customer money moves, so the answer carries the comparison state
+    and the verifier's payout instead of a settlement.
+    """
+
+    status: str
+    outcome: str | None = None
+    faulty_nodes: list[str] = Field(default_factory=list)
+    payout_micro: int = 0
     reason: str | None = None
 
 
@@ -413,7 +471,7 @@ class RefundRequest(_Strict):
     """An admin credit adjustment. Money only moves as a ledger entry (4.6)."""
 
     account_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
-    amount_micro: int
+    amount_micro: int = Field(strict=True)
     reason: str = Field(min_length=3, max_length=500)
     #: Operator reference (ticket id). Required because it is the idempotency
     #: key: a retried refund must not credit the account twice.

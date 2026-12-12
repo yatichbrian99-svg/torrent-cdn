@@ -29,14 +29,27 @@ RUN apt-get update \
 # Regenerate with: docs/security/ASSESSMENT.md §V-04 (pip-compile with the
 # Python 3.11 base image). `scripts/check_lockfile.py` fails CI if the two files
 # disagree, so the lock cannot silently drift behind the ranges.
-COPY requirements.txt requirements.lock constraints.txt ./
+COPY requirements.txt requirements.lock requirements-tokenizers.lock \
+     constraints.txt ./
 # pip/setuptools/wheel come from the base image and age with it (the blocking
 # scan flagged wheel 0.44.0); upgrade the toolchain before installing anything.
 # The lock carries the security floors from constraints.txt as concrete versions
 # (pip-compile was run with -c constraints.txt), so nothing here is a range.
+#
+# `tokenizers` is installed on its own, with --no-deps, from its own hash lock
+# (K5b). Its metadata requires huggingface-hub, but the Python package does not
+# import it: the coordinator loads the verified artifact from disk with
+# Tokenizer.from_str, and no code path here calls from_pretrained or any Hub
+# download. Resolving that unused closure pulled nine packages into the image
+# (huggingface-hub, httpx2/httpcore2, hf-xet, fsspec, filelock, PyYAML, tqdm,
+# truststore), several of them brand new on PyPI and one compiled. --no-deps is
+# what keeps the image to the one package the code actually imports; the
+# separate lock is what keeps the version and hashes pinned.
 RUN pip install --upgrade pip setuptools wheel \
     && pip install --no-cache-dir --default-timeout=120 --require-hashes \
-        -r requirements.lock
+        -r requirements.lock \
+    && pip install --no-cache-dir --default-timeout=120 --no-deps \
+        --require-hashes -r requirements-tokenizers.lock
 
 # Drop the installer from the runtime image. The service installs nothing at
 # run time, so pip is dead weight — and it is what the blocking Trivy gate kept

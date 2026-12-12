@@ -1,9 +1,13 @@
+import contextlib
 import logging
+import os
+import time
+from contextvars import ContextVar
 
 import asyncpg
-from redis.asyncio import Redis
+from redis.asyncio import BlockingConnectionPool, Redis
 from redis.backoff import ExponentialWithJitterBackoff
-from redis.exceptions import ConnectionError
+from redis.exceptions import ConnectionError, MaxConnectionsError
 from redis.retry import Retry
 
 from .config import Settings, get_settings
@@ -246,6 +250,12 @@ redis_client: Redis | None = None
 last_redis_error: str | None = None
 
 
+# Per-request pool wait deadline (monotonic clock). ``None`` outside a request.
+_pool_wait_deadline: ContextVar[float | None] = ContextVar(
+    "db_pool_wait_deadline", default=None
+)
+
+
 class _TimedPool:
     """Thin proxy over an asyncpg.Pool that injects ``db_pool_acquire_timeout``
     into every ``acquire()`` call.
@@ -266,6 +276,13 @@ class _TimedPool:
     still win. ``acquire()`` is intentionally NOT async: asyncpg's own
     ``Pool.acquire()`` returns the async context-manager directly (call sites
     do ``async with pool.acquire() as conn:``), so this must mirror that.
+
+    Inside an HTTP request the timeout is not the full configured bound but
+    whatever is LEFT of that request's single wait budget
+    (``pool_wait_budget``, installed by the ASGI middleware in main.py). That
+    is the C10 P0 fix: ``/admin/health/status`` acquires twice, and two full
+    waits in one request was the 20 s "hang" the fuzz harness reported with
+    zero 5xx.
     """
 
     __slots__ = ("_pool",)
@@ -274,11 +291,40 @@ class _TimedPool:
         object.__setattr__(self, "_pool", pool)
 
     def acquire(self, *args, **kwargs):
-        kwargs.setdefault("timeout", settings.db_pool_acquire_timeout)
+        if "timeout" not in kwargs:
+            deadline = _pool_wait_deadline.get()
+            if deadline is None:
+                kwargs["timeout"] = settings.db_pool_acquire_timeout
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # The request already spent its whole wait budget. Queueing
+                    # again is exactly the unbounded stacking this prevents, so
+                    # fail now; main.py turns this into a 503 + Retry-After.
+                    raise TimeoutError("db pool wait budget exhausted for this request")
+                kwargs["timeout"] = remaining
         return self._pool.acquire(*args, **kwargs)
 
     def __getattr__(self, name):
         return getattr(self._pool, name)
+
+
+@contextlib.contextmanager
+def pool_wait_budget(seconds: float | None = None):
+    """Give the current request ONE deadline for every pool acquire it makes.
+
+    Entered by the ASGI middleware in main.py around each HTTP request and
+    exited (and therefore reset) when the response is done. The value lives in
+    a ContextVar, so it follows the request into the response generator's task
+    and never leaks into the server's other tasks (background loops run outside
+    the middleware, so they keep the per-acquire bound).
+    """
+    budget = settings.db_pool_acquire_timeout if seconds is None else seconds
+    token = _pool_wait_deadline.set(time.monotonic() + budget)
+    try:
+        yield
+    finally:
+        _pool_wait_deadline.reset(token)
 
 
 async def get_db_pool(*, settings: Settings | None = None) -> asyncpg.Pool:
@@ -311,8 +357,21 @@ async def get_redis() -> Redis | None:
     global redis_client, last_redis_error
     if redis_client is None:
         try:
-            redis_client = await Redis.from_url(
+            # A waiting pool, deliberately. A plain pool raises the instant the
+            # last connection is checked out, and this function's per-call ping
+            # then saw that as "Redis is gone": it closed the client and built
+            # a new one, so fifty concurrent requests created dozens of pools
+            # and 67 connections under a cap of 4 (C6b/A2). Waiting is the
+            # right answer for a burst of sub-millisecond commands.
+            pool = BlockingConnectionPool.from_url(
                 settings.redis_url,
+                # A hard cap and a role name. The cap is counted in the AI pull
+                # connection budget (C6b/A2); the name is what CLIENT LIST
+                # shows, so a connection can be attributed to this process
+                # instead of guessed at from a total.
+                max_connections=int(os.environ.get("TCDN_AI_REDIS_APP_POOL_SIZE", "8")),
+                timeout=2.0,
+                client_name=f"app-cdn:{os.getpid()}",
                 decode_responses=True,
                 # Bound every connection attempt and command. redis-py's
                 # defaults are NO timeouts: a connection that accepts but
@@ -336,6 +395,7 @@ async def get_redis() -> Redis | None:
                 retry=Retry(ExponentialWithJitterBackoff(cap=1.0, base=0.1), 3),
                 retry_on_error=[ConnectionError],
             )
+            redis_client = Redis(connection_pool=pool)
             await redis_client.ping()
             last_redis_error = None
         except Exception as e:
@@ -349,6 +409,10 @@ async def get_redis() -> Redis | None:
     # on the caller's first command).
     try:
         await redis_client.ping()
+        return redis_client
+    except MaxConnectionsError:
+        # Busy is not dead. Resetting here was the amplification: every waiter
+        # threw away the pool and opened another one.
         return redis_client
     except Exception as e:
         logger.warning(

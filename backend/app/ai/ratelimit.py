@@ -27,6 +27,7 @@ import time
 from typing import Any, Protocol
 
 from .clock import now_unix
+from .errors import UnavailableError
 from .redis_cache import note_redis_failure
 
 
@@ -151,10 +152,15 @@ class RedisRateLimiter:
     """Redis-backed fixed-window counter per key.
 
     Window is approximated by a Redis key expiry; the coordinator uses short
-    windows (60s) so the approximation is acceptable for gating bursts. When
-    Redis is down the limiter fails open (allows) rather than blocking honest
-    traffic; that is intentional — rate limiting is defence-in-depth, not the
-    only guard.
+    windows (60s) so the approximation is acceptable for gating bursts.
+
+    **Fails closed.** With Redis configured, the limiter is a security control
+    (per-key/per-model budgets); quietly allowing everything when it cannot
+    reach Redis turns an outage into an unlimited-quota window. A failure is
+    logged, counted and raised as ``rate_limit_unavailable`` (503) instead. This
+    reverses the original fail-open choice: the same outage already fails ticket
+    replay and nonce consumption closed, so placement cannot succeed anyway, and
+    a distinct code is more honest than an occasional unbounded burst.
     """
 
     def __init__(
@@ -189,9 +195,9 @@ class RedisRateLimiter:
                 )
             return RateLimitResultValue(allowed=True, retry_after_seconds=None)
         except Exception as exc:
-            # Fail OPEN here (documented: a Redis blip must not stop honest
-            # traffic) — but never silently. This is the one Redis path where a
-            # failure weakens the control instead of refusing, so it must be
-            # visible in logs and counters rather than looking like `allowed`.
+            # Fail closed. The caller (placement, nonce issuance) must not run
+            # with an unbounded budget just because the shared counter is gone.
             note_redis_failure("rate_limit", key, exc)
-            return RateLimitResultValue(allowed=True, retry_after_seconds=None)
+            raise UnavailableError(
+                "rate limit store is unavailable", code="rate_limit_unavailable"
+            ) from exc

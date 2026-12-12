@@ -1,0 +1,254 @@
+# C10 progress
+
+Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
+[C10_REPORT.md](C10_REPORT.md) unless the row says otherwise.
+
+| Item | Status | Commit | Evidence |
+|------|--------|--------|----------|
+| STEP 0 — spec persisted | DONE | 5251d2e | this file + C10_SPEC.md |
+| ws HIGH advisory (GHSA-37g9-w4hg-h9qr) | DONE | f950413 | report §3b; CI dependency-audit green on f950413 |
+| Z1 — duplicate-execution counter | DONE | d86f452 | report §2.1; `tests/test_ai_soak_duplicate_counter.py` (4 tests) |
+| Z2 — receipt route review + attacks | DONE | 6188e71, 03a8e63, 98c233f | report §2.2; `tests/test_ai_verification_receipt_route.py` (13 tests) |
+| Z3 — ZAP + CI table | DONE | 5251d2e / 98c233f | report §3, §8 |
+| X1 — header/body injection, double-settle replay | DONE | e74d78b | report §3c; `tests/test_ai_injection_boundary.py` (13 tests) |
+| X2 — money races, two uvicorn processes | DONE | 0c57a33 | report §3e; `tests/test_ai_money_races.py` (12 tests, 50 runs per race); 2 defects fixed (refund 2**63 → 500; string token coercion) |
+| X3 — hostile coordinator vs pull loop | DONE | fa61454 | report §3f; `tests/test_ai_hostile_coordinator.py` (11 tests); 2 availability defects fixed (instant-204 hot loop; refused pull-start killed the loop); policy-lane readiness flake fixed |
+| X4 — verification-path attacks | DONE | a0fdbc3 | report §3g; `tests/test_ai_verification_paths.py` (6 tests, 50 runs per attack); 2 fixes (verification ticket TTL tell; canary bank fingerprint) + 1 lane flake root-caused (canary no-frame idle) |
+| STEP 0 (Addendum 1) — rulings persisted | DONE | 3302f27 | C10_SPEC.md "Addendum 1" |
+| R9 (Addendum 1, item 1) — gateway-measurement authority | DONE | 919d13a | report §3h; `tests/test_ai_gateway_measurement_authority.py` (6 tests, 50 runs per case across two replicas); zero-frame claim billed 8 → 0 output; strict output ceiling; deferred settlement + bounded window knob |
+| C-PRIV (Addendum 1, item 2) — canary bank privacy | DONE | 50efd9c | report §3i; `tests/test_ai_canary_bank_privacy.py` (16 tests); bank removed from tree, private loader + admin route, rotation/cooldown, parametric generator, history scan (45 commits / 823, old bank burned), scanner block proof, re-measured shape; CI 19 pass + ZAP pass |
+| X4 — dispatch-delay timing channel | DONE | d963b74 | report §3j; `tests/test_ai_dispatch_delay.py` (2 count invariants + 200-sample KS per class) |
+| Lane finding — suspend threshold unreachable | DONE | d963b74 | report §4; `tests/test_ai_adversary_c8.py::TestTheSuspendThresholdIsReachable` (failed on 2.99998, passes after) |
+| Lane finding — canary conviction was timing-lucky | DONE | 486fb75 | report §4a; `tests/test_ai_canary_confirmation.py` (5 tests), `tests/test_ai_postgres.py::test_only_one_dispatcher_takes_a_scheduled_canary`; burst 18/20 → **20/20** |
+| Lane finding — delivered pull handoff failed after a store restart | DONE | eede4a5 | report §4a; `tests/test_ai_pull.py` (2 new tests); restart test 19/20 → **40/40** |
+| X5 — HTTP fuzz of every route | DONE | d689198, 20aed3a | report §3d; `scripts/http_fuzz.py`, `tests/test_ai_http_fuzz.py`; 142 routes, 1,562 cases/seed, 3 seeds, 0 5xx/0 hangs; 1 finding (NUL path 500) fixed |
+| Lane finding — claim-theft early-fail window (test artefact) | DONE | e96cc3b | report §3d; idle window 0.2 s → 2 s; before 18/20, after **20/20** |
+| Lane finding — real-Ollama cold-load timeout (test artefact) | DONE | e96cc3b | report §3d; engine warmed, client timeout 120 s; 1 passed in 9.53 s |
+| D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
+| D2 — reserved verification capacity | DONE | c56af6e, 01ff2a4 | report §4, §5i; 12 tests; floor ON 0.1 vs OFF 0.0 at 50 clients: **0.0 % both**, all `verification_slot_busy` — the floor governs free parks and 50/20 leaves none (measured limit, §5i) |
+| F1 prep — soak aggregates R9 deferrals, D2 coverage, per-event parks recovery | DONE | 9e3486e | `tests/test_ai_soak_report.py` (8 tests), `tests/test_ai_gateway_measurement_authority.py::test_a_deferred_receipt_is_audited_with_its_window`; lane 1123 passed |
+| F1-a finding — an aborted handoff bills zero output for an honest worker | DONE | e2cf522 | report §5a; 3 exit paths × 50 runs on two replicas, all green, ledgers PASS; lane 1126 passed; CI 19 pass + ZAP 18m48s |
+| F1-f — a worker's unauthentic frame was a 400, so SDKs never retried | DONE | 4a6d8ac | report §5d; `tests/test_ai_pull_gateway.py` (6 passed), `tests/test_sdk_store_outage_retry.py` (9, 2 new); lane 1134 passed; API.md retry table |
+| F1-e typing repair (mypy on the streaming wrapper) | DONE | f524af9 | CI ruff-format+mypy job was red on 7a53e64; `mypy --config-file mypy-ai.ini` clean (52 files) |
+| F1-e — a stalled reader pinned a request, a worker stream and a hold | DONE | 7a53e64 | report §5c; `tests/test_ai_gateway_stalled_reader.py` (2 tests, 50 runs across two replicas: 50/50 measurement + EOF + settled + no open hold; fairness 429/200); lane 1131 passed |
+| F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | DONE | cd889e4 | report §5e; `tests/test_ai_soak_report.py` (14 passed, 3 new; fail-first 3 failed/11 passed on the parent); `--temperature` default 0.0, eligible/skipped split, loud failure |
+| F1-b lane finding — fuzz counted an over-limit header's closure as a lost connection | DONE | 1350bfe | report §5e addendum; 20 isolated seeds: 19 clean, 1 run with a 20 s timeout on one health route (harness capacity, 0 5xx) |
+| P0 — a saturated DB pool stalled one request for TWO pool waits (20 s, no 5xx) | DONE | 03862c8 | report §5f; `tests/test_db_pool_budget.py` (7 tests) + `TestPoolSaturation` code assertion; fail-first 6 failed/2 passed; fuzz 3 seeds @ concurrency 24: 0 5xx, 0 hangs, `db_pool_exhausted` 0; lane 1164 passed |
+| F1-c blocker — the ledger invariant check could not finish at soak scale | DONE | fbe5f72 | report §5g; `ai_ledger_entries(job_id, kind)` was unindexed, so the check did 3 seq scans per settled job (35+ min at 41k jobs); `tests/test_ai_ledger_index.py` fail-first 3 failed (71.3 s) → 3 passed (9.09 s); lane 1140 passed |
+| F1-c — canary detection run (20 workers, cheater mix, owner gate on) | DONE | ab3f175 | report §5h; 6600 s = 3.05 × the 2160 s conviction bound; 3/3 solo cheaters + both pair nodes convicted by confirmation at 1341-1400 s; intermittent 20 % = 1 confirmed/12 probes; honest penalties 0, honest suspensions 0; tallies issued 182 / passed 149 / failed 17 / confirmed 16 / transport 0 / unverifiable 0; ledger PASS, duplicates 0, holds 0 |
+| F1-d — 3 `APIError` failures classified `unknown` | DONE | 5738ecc | report §5b; `tests/test_ai_soak_report.py` (3 new, 11 total), lane 1129 passed; CI 19 pass + ZAP 18m47s |
+| F1 — soak S-a / S-b at final commit | DONE | 01ff2a4 | report §5i; S-a 1800 s: 26 046 settled, 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, capped 0, parks 4.2/137.5*/25.2/7.9 s; S-b 600 s @50 clients: 7 525 settled, 0 5xx, holds 0, ledger PASS; 30/195 transport aborts, all in chaos windows |
+| S-a finding — every verification receipt answered 500 (strict model vs `executions`/`detail`) | DONE | ed5df24 | report §5j; 52/52 receipts, `pydantic ValidationError` at `service.py:3873`; fail-first 2 failed → 200 + `reason`; lane 1143 |
+| S-a finding — R9 counted failed early pulls as honest caps | DONE | ed5df24 | report §5j; 5 jobs, worker killed, 0 frames, 0 billed; cap now requires `job_status=settled`; fail-first; lane 1143 |
+| F1-d follow-on — chaos transport aborts classified `fault` | DONE | 4fc47e8 | report §5j; `APIConnectionError: Connection error.` 35×; name matched before the colon; fail-first `'fault' == 'chaos'`; lane 1144 |
+| S-b finding — shed codes `too_many_concurrent_jobs` / `db_pool_exhausted` classified `fault` | DONE | 068cec4 | report §5j; 1855 in S-b; capacity class + detail string; fail-first; lane 1145 |
+| Fuzz flake — admin dashboard inherited boto3's 60 s timeout | DONE | 01ff2a4 | report §5j; 20 isolated fuzz runs: 19 clean, 1 with 4 hangs on authenticated `/admin/health[/status]` only, 0 5xx; probe bounded to 5 s; fail-first; lane 1145; CI 15 pass / 4 skipping / ZAP pass |
+| F2 — slice standalone proof | NOT DONE | — | — |
+| F3 — ci_local.sh full run | NOT DONE | — | — |
+| F4 — all gates | NOT DONE | — | — |
+
+## Lane configuration (needed to reproduce any number here)
+
+Isolated containers, not the dev stack:
+
+```
+docker run -d --name c10-pg    -e POSTGRES_USER=c10 -e POSTGRES_PASSWORD=c10pw \
+       -e POSTGRES_DB=c10 -p 55432:5432 postgres:16-alpine
+docker run -d --name c10-redis -p 56379:6379 redis:7-alpine
+```
+
+```
+TEST_POSTGRES_URL=postgresql://c10:c10pw@127.0.0.1:55432/c10
+TEST_REDIS_URL=redis://127.0.0.1:56379/0
+TCDN_TEST_REDIS_CONTAINER=c10-redis   # tests/test_ai_pull_redis_outage.py stops/restarts this container
+TCDN_AI_ENVIRONMENT=development TCDN_AI_API_KEY_PEPPER=... JWT_SECRET=... ENABLE_TCDN_AI=true
+```
+
+`TCDN_TEST_REDIS_CONTAINER` is required: without it those four outage tests
+stop a container that is not serving the lane's Redis and fail with
+"Redis is still answering after docker stop". That failure is a lane-setup
+error, not a product defect (pasted in report §7).
+
+## CI on 9b2fbf5 (watched to completion, this session)
+
+`gh pr checks 89` on the tip `9b2fbf5`: **19 pass, 0 fail, 0 pending,
+4 skipping** (api-key-live, dedup-live, import-live, upload-live — the lanes
+that need deployed hosts). `tests` pass (2m46s), **ZAP pass (19m28s)**. No check
+is still running. This closes the run that was pushed but not watched at the
+end of the X5 session.
+
+## BLOCKER: Docker daemon was down (9b2fbf5 / df6d80a session)
+
+`docker info` → `Cannot connect to the Docker daemon at
+unix:///var/run/docker.sock`. `systemctl is-active docker` → `inactive`;
+`/var/run/docker.sock` does not exist. The isolated lane containers (`c10-pg`
+on 55432, `c10-redis` on 56379) are containers, so they are gone with the
+daemon.
+
+F1, F2, F3 and F4 all require real Postgres and Redis on isolated ports, and
+the standing rule is to run the full AI lane after every code change — none of
+that can run. Per the owner's host rule ("if Docker is down, STOP and say so;
+do not use sudo"), no F-item was started and nothing was changed in the tree.
+**Needed to unblock:** the owner restarts the Docker daemon and brings up
+`c10-pg` / `c10-redis`. Nothing else is required.
+
+## BLOCKER again: Docker daemon is down at tip 72f0af4
+
+After the S-a run and the docs commit the daemon went away a second time. The
+same STEP 0 check, re-run, with every non-sudo escape route tried:
+
+- `docker info` → `Cannot connect to the Docker daemon at
+  unix:///var/run/docker.sock. Is the docker daemon running?`
+- `systemctl is-active docker` → `inactive`; `systemctl is-enabled docker` →
+  `disabled`; `/var/run/docker.sock` → `No such file or directory`, so
+  `c10-pg` (55432) and `c10-redis` (56379) no longer exist.
+- `systemctl --user is-active docker` → `inactive`; no rootless socket at
+  `/run/user/1000/docker.sock`; `podman` is not installed; `docker context ls`
+  shows only the default socket; the account is in the `docker` group, which
+  does not help when the socket is absent.
+- `systemctl start docker --no-ask-password` → `Failed to start docker.service:
+  Access denied as the requested operation requires interactive
+  authentication.` Exit 1. Per the host rule (`never use sudo`) this was not
+  escalated, so nothing in F1 could run: the lane needs the isolated Postgres
+  and Redis, and every F1 item's first step is a failing test on that lane.
+
+Nothing was changed in the tree beyond this note. **Needed to unblock:** the
+owner starts the daemon (and ideally `systemctl enable docker`, since it is
+`disabled` — that is why it does not come back after a reboot), then
+`c10-pg` / `c10-redis` are recreated with the two commands in "Lane
+configuration".
+
+## Next item
+
+**F2 — the five slices standalone on `origin/main`.** F1 (S-a/S-b/D2) is now
+DONE at `01ff2a4` (report §5i), with its four defects fixed in `ed5df24`,
+`4fc47e8`, `068cec4` and `01ff2a4` (report §5j). Remaining: F2, F3
+(`scripts/ci_local.sh`), F4 (all gates: `break_tests` 32/32 + controls, secret
+scan `--all-refs`, `dark_boot_proof.sh`, http_fuzz two seeds), then
+`docs/tcdn-ai/C10_FINAL.md` and STATE.md.
+
+Backlog recorded while proving F1 (not started; one line each):
+
+* `_error_code` should prefer a top-level `{"code": …}` before `detail`, so a P0
+  `db_pool_exhausted` 503 is keyed by its code instead of its message.
+* Run the D2 floor comparison at a client count that leaves idle parks (e.g. 15)
+  to observe the reservation's effect; at 50 clients/20 workers it is 0.0 % on
+  both sides (§5i).
+* The `verification_daily_cap` is per process when AI Redis is absent, so a
+  30-min run with cheaters spends it on escalations and reports
+  `daily_cap_reached` as the dominant loss reason (§5i S-a, 1898 of 2115).
+* The 840 s park-recovery figure of 137.5 s is a definition artefact: the
+  pre-event level was 18/20 parked at ~26 k jobs/30 min (§5i).
+
+## Lane results so far
+
+| After | Full AI lane |
+|---|---|
+| Z2 fix (98c233f) | 1012 passed, 12 skipped, 0 failed (272.90 s) |
+| D1 (222a5cc) | 1017 passed, 12 skipped, 0 failed (286.92 s) |
+| D2 (c56af6e) | 1029 passed, 12 skipped, 0 failed (284.15 s) |
+| X1 (e74d78b) | 1042 passed, 12 skipped, 0 failed (286.33 s) |
+| X2 (0c57a33) | 1054 passed, 12 skipped, 0 failed (417.32 s) |
+| X3 (fa61454) | 1065 passed, 12 skipped, 0 failed (365.95 s) |
+| X4 (a0fdbc3) | 1071 passed, 12 skipped, 0 failed (516.93 s) |
+| R9 (919d13a) | 1077 passed, 12 skipped, 0 failed (656.48 s) |
+| STEP 0 Addendum 1 (3302f27) | docs only |
+| C-PRIV first run (50efd9c tree) | 1093 passed, **3 failed**, 13 skipped (708.67 s) — see below |
+| C-PRIV rerun (879b74b tree) | 1095 passed, **1 failed**, 13 skipped (766.78 s) — the X4 claim-theft test, see below |
+| X4 first attempt (gather) | 1097 passed, **2 failed**, 13 skipped (912.68 s) — claim-theft 5/20 flake + dispatch-delay |
+| X4 final (d963b74) | 1099 passed, **1 failed**, 13 skipped (921.56 s) — `test_a_canary_convicts_a_worker_whose_output_changed` (deferred re-probe, see below) |
+| Canary obligations + pull restart fixes (eede4a5) | **1108 passed, 13 skipped, 0 failed** (976.82 s) |
+| X5 HTTP fuzz + NUL fix (20aed3a) | first run: 1112 passed, **2 failed**, 13 skipped (1261.72 s) — both timing, root-caused (below) |
+| X5 final (e96cc3b) | **1114 passed, 13 skipped, 0 failed** (1258.07 s) |
+| F1-d (5738ecc) | **1129 passed, 13 skipped, 0 failed** (998.63 s) |
+| F1-e (7a53e64) | **1131 passed, 13 skipped, 0 failed** (1105.40 s) |
+| F1-f (4a6d8ac) | **1134 passed, 13 skipped, 0 failed** (1168.88 s) |
+| F1-b + fuzz classification (1350bfe) | **1137 passed, 13 skipped, 0 failed** (1263.14 s) |
+| P0 pool-wait budget | **1164 passed, 13 skipped, 0 failed** (1136.55 s); CI 19 pass / 4 skipping / ZAP pass (20m41s) |
+| F1-c ledger index | **1140 passed, 13 skipped, 0 failed** (1198.89 s); CI 19 pass / 4 skipping / ZAP pass (18m43s) |
+| Verification-receipt 500 + R9 cap (ed5df24) | **1143 passed, 13 skipped, 0 failed** (1328.42 s); CI 15 pass / 4 skipping / ZAP pass |
+| Chaos classifier (4fc47e8) | **1144 passed, 13 skipped, 0 failed** (1098.15 s); CI 15 pass / 4 skipping / ZAP pass |
+| Capacity codes + bounded storage probe (068cec4, 01ff2a4) | **1145 passed, 13 skipped, 0 failed** (1200.95 s); CI 15 pass / 4 skipping / 0 fail / ZAP pass |
+
+### C-PRIV lane detail
+
+The three failures in that run were not all product defects:
+
+1. `test_ai_schema_contract.py::test_every_table_has_a_primary_key` — real:
+   `ai_canary_probe_uses` had no primary key. Fixed in 50efd9c
+   (`id BIGSERIAL PRIMARY KEY` plus an idempotent ALTER/DO block for databases
+   that already have the table).
+2. `test_ai_canary_live.py::test_fifty_canaries_over_pull_with_zero_transport_failures`
+   — suspended=False after the 50-probe burst. The suspicion is the extra
+   synchronous store round trip added to `_issue_canary_run` (use counting),
+   which delays the re-probe that turns a first mismatch into a strike. Fix in
+   50efd9c: the use row and counter now ride in `save_canary_run`'s single
+   statement (a data-modifying CTE), so the dispatch path has the same round
+   trips as before. **Not re-run locally** (see 3).
+3. `test_ai_pull_redis_outage.py::test_redis_restart_past_park_ttl_recovers_every_phase`
+   — `worker frame stream went idle` 503 after the container restart. This test
+   stops and restarts `c10-redis`; the run was already under unusual load.
+   **Not re-run locally** (see below).
+
+The rerun of 1-3 was blocked: the Docker daemon on this host stopped
+(`Cannot connect to the Docker daemon`; `systemctl is-active docker` →
+`inactive`, no sudo, user-level `dockerd` refuses without root), so the
+isolated PG/Redis containers could not be started. CI on 50efd9c — which runs
+with real services — is **19 pass, 0 fail, 4 skipping, `tests` pass (2m48s),
+ZAP pass (19m27s)**. The two live tests above therefore have no local green
+run on this tree; that is recorded in the report as a limitation, not a pass.
+
+### C-PRIV leftovers (this session, containers restored)
+
+Docker was restarted (`systemctl unmask docker.socket docker.service` then
+`systemctl start docker`), `c10-pg`/`c10-redis` brought up (`accepting
+connections`, `PONG`).
+
+* Full AI lane on the C-PRIV tree: **1095 passed, 1 failed, 13 skipped
+  (766.78 s)**. Both previously-unverified live tests **passed** in that run:
+  `test_fifty_canaries_over_pull_with_zero_transport_failures` and
+  `test_redis_restart_past_park_ttl_recovers_every_phase`.
+* Privacy suite with the private bank configured
+  (`TCDN_AI_CANARY_BANK_FILE=/home/yatich/.tcdn-canary/canary_bank.json`):
+  **16 passed in 8.15s**. Bank path is outside the repo (`readlink -f` says
+  `OUTSIDE`), mode `0600`, owner `yatich`; contents never read or printed.
+* The one failure was `test_another_node_cannot_take_the_handoff`, caused by the
+  first version of the X4 fix (three concurrent lookups per claim); root-caused
+  from `ai_audit_log` (`pull.early_fail`, reason `pull_no_frames`, 0.29-0.89 s
+  after handoff, against that test's 0.2 s gateway idle window), 5/20 isolated
+  failures, 0/8 at `879b74b`, 20/20 after the single-query resolver.
+* 20 isolated runs each, on the final code:
+  `test_redis_restart_past_park_ttl_recovers_every_phase` **19 passed, 1 failed**
+  (503 `worker_stream_incomplete` after the container restart);
+  `test_fifty_canaries_over_pull_with_zero_transport_failures` **11 passed,
+  9 failed**. The 9 are one finding, not nine: a canary is only *confirmed*
+  after a re-probe with a different probe, and a re-probe is deferred to the
+  periodic loop when the worker is between parks (`canary.deferred`,
+  reason `not_parked` — 38 of them in one 50-canary burst), so the node reaches
+  1-2 confirmed failures instead of the 3 the test asserts. Open work for F1:
+  either the tests wait for the deferral (bounded) or the confirmation path
+  re-probes on the next park rather than on the next interval.
+
+## CI on c7bec2c (X3 pushed)
+
+`gh pr checks 89`: ruff check, ruff format + mypy, dependency-audit (green since
+`f950413`), ai-store, container-scan, frontend-checks, fullstack-audit, fuzz,
+gitleaks, sast, secret-scan, static-audit, storage-publicity, Semgrep OSS and
+`tests`: **pass**. ZAP: still running when this was written (~20 min job).
+
+## CI on 1fe0189 and 55c32e9 (R9 pushed)
+
+`gh pr checks 89` on 1fe0189: 18 pass, 0 fail, 4 skipping (the live-only lanes),
+`tests` pass (2m55s), **ZAP pass (19m42s)** — no pending checks left. The docs
+follow-up 55c32e9 re-ran the suite: 18 pass, 0 fail, 4 skipping, **ZAP pass
+(18m42s)**.
+
+## CI on 50efd9c (C-PRIV pushed)
+
+`gh pr checks 89`: **19 pass, 0 fail, 4 skipping** (the live-only lanes),
+`tests` pass (2m48s), **ZAP pass (19m27s)** — no pending checks left.
+
+## CI on f9bfab0 (X4 pushed)
+
+`gh pr checks 89`: 18 pass, 0 fail, 4 skipping (the live-only lanes),
+`tests` pass (2m52s), ZAP pass (19m29s) — no pending checks left.
