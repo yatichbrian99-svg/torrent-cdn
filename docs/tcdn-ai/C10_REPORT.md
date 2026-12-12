@@ -19,8 +19,8 @@ every number below comes from a run with that configuration.
 | C-PRIV canary bank privacy (Addendum 1) | DONE | §3i |
 | X5 HTTP fuzz of every route | DONE — 142 routes, 1,562 cases/seed, 3 seeds, 0 5xx | §3d |
 | D1 deterministic canary schedule | DONE | §4 |
-| D2 reserved verification capacity | PARTIAL — code+tests DONE, 50-client coverage number missing | §4 |
-| F1 soak S-a / S-b | NOT DONE | — |
+| D2 reserved verification capacity | DONE — code+tests; floor ON/OFF at 50 clients both 0.0 % (`slot_busy`), measured limit | §4, §5i |
+| F1 soak S-a / S-b | DONE — S-a 30 min (26 046 settled, 0 5xx, holds 0, ledger PASS), S-b 50 clients (7 525 settled); 4 defects found+fixed | §5i, §5j |
 | F2 slice standalone proof | NOT DONE | — |
 | F3 ci_local.sh | NOT DONE | — |
 | F4 all gates | NOT DONE | — |
@@ -2476,3 +2476,265 @@ Zero 5xx: no error code appears in the run's failure classes, and the only
 client failure is `failed=1` with no code recorded; 51,581 of 51,672 attempts
 settled. The ledger check the previous attempt stalled in (§5g) finished, and
 its verdict is PASS.
+
+## §5i F1 proof runs at the final commit (01ff2a4)
+
+Fresh worktree `.worktrees/final` checked out at `01ff2a4`, isolated containers
+(`c10-pg` :55432, `c10-redis` :56379), `APP_ENV=development`. The earlier S-a
+runs on the way here (the 52 receipt 500s, the R9 cap count, the chaos
+classifier) are evidence of the fixes that produced `01ff2a4`, not results; §5j
+names each one.
+
+### S-a — 30 min, 15 clients, full chaos, verification 8 %, temperature 0, default canaries, cheaters present
+
+```
+pull_soak.py --duration 1800 --clients 15 --workers 20 --temperature 0 \
+  --verification-sample-pct 8 --canaries --canary-schedule default \
+  --canary-bank-file <private path> --owners 6 --age-owners-seconds 90000 \
+  --cheaters 3 --cheat-probs 1.0,1.0,1.0 --cheat-shared-salt --colluding-pairs 1 \
+  --chaos-after 240 --kill-interval 300 --redis-container c10-redis
+```
+
+Pasted summary (`/tmp/c10-evidence/s-a-final.log`, exit=0, full 1800 s load):
+
+```
+soak: 20 workers, 15 clients, 1800.0s load + 0.9s drain, database soak_1797069051_e71d29
+client attempts=26200 ok=26049 failed=48 retried=103
+error codes: {'APIConnectionError: Connection error.': 30, 'APIError: worker frame
+  stream went idle': 1, 'Service is busy — please retry in a moment.': 12,
+  'no_eligible_worker': 5, 'pull_frame_store_unavailable': 3,
+  'pull_handoff_failed': 98, 'pull_store_unavailable': 2}
+failure classes: {'pull_handoff_failed': 'capacity', 'no_eligible_worker': 'capacity',
+  'Service is busy — please retry in a moment.': 'capacity',
+  'APIConnectionError: Connection error.': 'chaos',
+  'APIError: worker frame stream went idle': 'fault',
+  'pull_store_unavailable': 'capacity', 'pull_frame_store_unavailable': 'fault'}
+first-token ms {'p50': 412.5947, 'p95': 664.1855, 'p99': 988.398, 'n': 26049}
+total ms {'p50': 565.3819, 'p95': 898.0634, 'p99': 1398.0497, 'n': 26049}
+jobs by status: {'failed': 118, 'settled': 26046}
+settled 26046 for 1140231 micro
+open holds after sweep: 0 (0 micro)
+customer duplicate executions: 0 (split-paid jobs: 0, duplicate receipts: 0)
+verification re-executions: 113 jobs / 226 paid runs (expected)
+duplicate gate: PASS
+ledger invariants: PASS ([])
+redis clients start/max/end: 56/80/80
+parks start/max/end: 20/20/15
+rss coordinator_0 kB start/max/end: 111776/166900/166900
+rss coordinator_1 kB start/max/end: 111640/163356/150120
+worker kills: 3
+worker supervisor restarts: 0
+heartbeat failures: 30 by type {'ConnectError': 30}
+R9 deferrals: jobs=26052 measured=26046 closed_without_measurement=6
+  zero_output_closures=0 late_measurement_flags=0
+R9 deferral-to-measurement s: {'p50': 0.0637, 'p95': 0.1158, 'p99': 0.1619, 'n': 26046}
+R9 output capped below receipt: 0 jobs, honest=0 (must be 0) []
+temperature: 0.0 (verification eligibility requires 0)
+D2 verification coverage: reserved floor=None (enabled=None) sampled=2115
+  eligible=2115 skipped_nondeterministic=0 completed=115 (5.4%) lost=42
+  by_reason={'verification_no_park': 20, 'verification_slot_busy': 22}
+  statuses={'completed': 115, 'daily_cap_reached': 1898, 'dispatch_failed': 58,
+  'lost_sample': 42, 'scheduled': 2}
+parks recovery per chaos event:
+  worker_kill at 540.1s: pre=15 recovered_at=544.3 seconds=4.2 recovered=True
+  worker_kill at 840.2s: pre=18 recovered_at=977.7 seconds=137.5 recovered=True
+  coordinator_restart at 1140.1s: pre=16 recovered_at=1165.3 seconds=25.2 recovered=True
+  worker_kill at 1157.4s: pre=7 recovered_at=1165.3 seconds=7.9 recovered=True
+clients cancelled at drain timeout: 0
+receipt submission failures: {}
+```
+
+Per-node honesty (`/tmp/c10-evidence/s-a-final-report.json`): 15 honest nodes,
+`faults 0`, `suspended 0`, `penalties 0`, `penalty_events 0`; all four cheater
+nodes suspended. Solo cheaters convicted at 124.7 / 187.6 / 307.2 s (detection
+rate 1.0); the colluding pair agreed on 0 of 8 sampled executions (escape
+fraction 0.0); canaries passed 44 / confirmed 15 / failed 15; 13 proven strikes,
+6 unproven.
+
+Against F1's pass list:
+
+| criterion | measured | verdict |
+|---|---|---|
+| zero 5xx | no 5xx code in `error codes`; `receipt submission failures {}` | pass |
+| connection errors | 30 `APIConnectionError`, all in the kill/restart windows (3 kills, 1 restart), retried 103 times, class `chaos`; 0 outside chaos | pass under chaos, and it cannot be 0 by construction — a client talking to a process that is killed sees one |
+| parks recover after every chaos event | 4.2 / 137.5 / 25.2 / 7.9 s, all `recovered=True` | pass, with the 137.5 s artefact below |
+| open holds 0 | 0 (0 micro) after sweep | pass |
+| customer duplicate executions 0 | 0 (split-paid 0, duplicate receipts 0), duplicate gate PASS | pass |
+| ledger invariants | PASS ([]) | pass |
+| suspended honest nodes 0 / honest penalties 0 | 0 / 0 | pass |
+| failures only under stable codes with named causes | 7 codes, each classed capacity/fault/chaos; 4 fault-class failures (1 frame-stream idle, 3 frame store unavailable) with their own named codes | pass |
+| R9 capped below receipt | 0 jobs, honest 0; zero-output closures 0 | pass |
+
+**The 137.5 s recovery is a measurement artefact, not a stall.** The pre-event
+park level was 18 of 20 — nearly the whole fleet parked — at a moment when the
+run was placing ~26 000 jobs in 30 min. After the kill the fleet sat at 15-17
+parked for most of the next 130 s and touched 18 again at 977.7 s during a lull.
+Recovery is defined as the parked count returning to its pre-event level, so a
+pre-event level that high is only re-reached at a lull; the other three events
+(4.2, 25.2, 7.9 s) are the informative numbers. Recorded, not smoothed.
+
+### S-b — 10 min, 50 clients, full chaos, verification 8 %, temperature 0, default canaries
+
+Same flags with `--duration 600 --clients 50` and no cheater flags. Pasted
+summary (`/tmp/c10-evidence/s-b-final.log`, exit=0, full 600 s load):
+
+```
+soak: 20 workers, 50 clients, 600.0s load + 2.0s drain, database soak_1797070990_971624
+client attempts=17631 ok=7526 failed=1957 retried=8148
+error codes: {'APIConnectionError: Connection error.': 195, 'APIError: worker frame
+  stream went idle': 3, 'Service is busy — please retry in a moment.': 6,
+  'no_eligible_worker': 8850, 'pull_handoff_failed': 1051}
+failure classes: {'no_eligible_worker': 'capacity', 'pull_handoff_failed': 'capacity',
+  'Service is busy — please retry in a moment.': 'capacity',
+  'APIConnectionError: Connection error.': 'chaos',
+  'APIError: worker frame stream went idle': 'fault'}
+first-token ms {'p50': 1398.6593, 'p95': 1839.7355, 'p99': 2053.3666, 'n': 7526}
+total ms {'p50': 2108.0016, 'p95': 2811.7647, 'p99': 3109.8958, 'n': 7526}
+jobs by status: {'expired': 17, 'failed': 1053, 'settled': 7525}
+settled 7525 for 330234 micro
+open holds after sweep: 0 (0 micro)
+customer duplicate executions: 0 (split-paid jobs: 0, duplicate receipts: 0)
+duplicate gate: PASS
+sweep passes=2 expired=17
+ledger invariants: PASS ([])
+redis clients start/max/end: 53/77/75
+parks start/max/end: 20/20/11
+rss coordinator_0 kB start/max/end: 112048/158624/158624
+rss coordinator_1 kB start/max/end: 111876/161016/136816
+worker kills: 1
+worker supervisor restarts: 0
+R9 deferrals: jobs=7537 measured=7525 closed_without_measurement=12
+R9 output capped below receipt: 0 jobs, honest=0 (must be 0) []
+temperature: 0.0
+D2 verification coverage: reserved floor=None (enabled=None) sampled=701
+  eligible=701 skipped_nondeterministic=0 completed=0 (0.0%) lost=500
+  by_reason={'verification_slot_busy': 500}
+  statuses={'daily_cap_reached': 201, 'lost_sample': 500}
+parks recovery per chaos event:
+  coordinator_restart at 540.2s: pre=11 recovered_at=585.7 seconds=45.5 recovered=True
+  worker_kill at 540.2s: pre=11 recovered_at=585.7 seconds=45.5 recovered=True
+clients cancelled at drain timeout: 0
+receipt submission failures: {}
+```
+
+50 clients on a 20-worker pool is a 2.5× oversubscription; the run sheds on
+purpose (`no_eligible_worker` 8850, `pull_handoff_failed` 1051, all `capacity`),
+settles 7525, and ends with 0 holds, 0 duplicates, ledger PASS, 0 5xx and 0
+receipt failures. The 195 `APIConnectionError` are the one coordinator restart
+and one worker kill (same second, 540 s); the app answered every other attempt
+with a stable code. `expired 17` are abandoned placements older than the job
+TTL, released by the sweep with their holds.
+
+**D2 at saturation is 0.0 % coverage** (`verification_slot_busy` 500 of 701);
+201 samples were refused by the per-process daily dispatch budget. At 2.5×
+oversubscription there is almost never a free parked node, so no sample can be
+dispatched — the reserved floor governs *free* parks only. That is the D2
+measurement below.
+
+### D2 — reserved floor ON vs OFF, 50 clients, no chaos
+
+Two identical 600 s runs at 50 clients/20 workers, verification 8 %, temperature
+0, no chaos (`--chaos-after 100000`), no canaries, no cheaters; the only
+difference is `--reserved-floor-fraction`.
+
+| run | floor | sampled | completed | coverage | lost by reason | settled | 5xx | open holds |
+|---|---|---|---|---|---|---|---|---|
+| ON | 0.1 (default) | 478 | 0 | **0.0 %** | `verification_slot_busy` 478 | 5215 | 0 | 0 |
+| OFF | 0.0 | 275 | 0 | **0.0 %** | `verification_slot_busy` 275 | 2644 | 0 | 4 (1215 micro) |
+
+```
+ON  soak: 600.0s load + 2.7s drain, db soak_1797071807_40c1f5
+    client attempts=13707 ok=5275 failed=2254 retried=6178
+    codes: no_eligible_worker 6639, pull_handoff_failed 816,
+      too_many_concurrent_jobs 977; all capacity
+    jobs: settled 5215, failed 820, expired 56; holds 0; duplicates 0; ledger PASS
+    coverage: floor=0.1 (enabled=True) sampled=478 completed=0 (0.0%)
+      lost=478 by_reason={'verification_slot_busy': 478}
+OFF soak: 600.0s load + 4.3s drain, db soak_1797072555_cd00bf
+    client attempts=18151 ok=2777 failed=11177 retried=4197
+    codes: no_eligible_worker 4226, pull_handoff_failed 632,
+      too_many_concurrent_jobs 10510, 'Service is busy…' 6; all capacity
+    jobs: settled 2644, failed 730, expired 37, placed 4; holds 4 (1215 micro)
+    coverage: floor=0.0 (enabled=False) sampled=275 completed=0 (0.0%)
+      lost=275 by_reason={'verification_slot_busy': 275}
+```
+
+**The measured result is a null: the floor does not change coverage at 50
+clients, because there are no free parked nodes to reserve.** The reservation
+applies to the free-park set; when 50 customers keep all 20 workers streaming,
+every sample is lost as `verification_slot_busy` before any reservation can
+matter. The ON run's higher throughput (5215 vs 2644 settled) and lower shed
+count are run-to-run variance in a saturated retry loop, not a floor effect —
+the two runs differ in p50 latency (2.86 s vs 4.21 s) in the same direction.
+The unit tests in §4 prove the reservation arithmetic; this measurement proves
+its limit, which is the number F1 asked for.
+
+The OFF run ended with 4 `placed` jobs and 4 open holds (1215 micro) — jobs
+placed in the last seconds whose customers' requests failed, younger than the
+job TTL the sweep uses (`expired 37` earlier in the run). No customer was
+charged and the ledger is balanced, but the "open holds 0" line is not zero for
+this run and is reported as measured.
+
+## §5j The five defects the proof runs found, and their fixes
+
+Every one of these was found by a run, reproduced with a failing test, fixed,
+and re-proven by the run above. They are the reason `01ff2a4`, not `ab3f175`, is
+the final commit.
+
+**1. Every verification receipt answered 500 (fix `ed5df24`).** S-a's first
+full run logged `receipt submission failures: {'500 unknown': 52}` — all 52
+verification receipts of the run. The app log had 52 `Exception in ASGI
+application` blocks, all one `pydantic ValidationError` at `service.py:3873`:
+the reconciler's `awaiting_extra` and `completed` shapes carry `executions` and
+`detail`, and the strict `VerificationReceiptResponse` forbids extra keys, so
+`VerificationReceiptResponse(**result)` raised inside the request and the worker
+saw a 500 with no stable code (the frame path still settled the run, which is
+why nothing else moved). The response is now built from the model's own fields
+and the reconciler's diagnostic is carried in `reason`.
+`test_a_comparison_shape_with_extra_keys_does_not_500_the_route` (2 shapes,
+fail-first 2 failed) pins it; lane 1143 passed, 13 skipped, 0 failed.
+
+**2. The R9 cap counted failed jobs as honest losses (same commit).** The same
+run printed `R9 output capped below receipt: 5 jobs, honest=5 (must be 0)`. All
+five were `failed` with `pull.early_fail / pull_worker_failed`: their worker was
+killed at 540 s or 840 s, no frame reached the gateway, 0 output was billed and
+0 micro charged — a correct zero, not output lost below the receipt. A cap is
+only meaningful for a *settled* job; the summary now requires `job_status ==
+"settled"` (failed rows still count in the deferral tallies).
+`test_a_failed_job_is_not_a_honest_loss_capped_below_its_receipt` (fail-first)
+pins it.
+
+**3. Chaos-class transport aborts became `fault` after F1-d (fix `4fc47e8`).**
+F1-d made the failure code carry the client's message, so `APIConnectionError:
+Connection error.` stopped matching the classifier's exact `APIConnectionError`
+and 35 aborts during kills/restarts were reported as faults — the opposite of
+the named cause F1 reads. `_classify` now matches the exception name before the
+colon. Fail-first: the new test failed with `'fault' == 'chaos'` on the parent,
+16 passed after; lane 1144 passed.
+
+**4. Two shed codes were still `fault` (fix `068cec4`).** S-b and D2 showed
+`too_many_concurrent_jobs` (the per-key in-flight cap, 1855 in S-b) and the P0
+pool answer (`503 db_pool_exhausted`, whose *detail* "Service is busy — please
+retry in a moment." is what the SDK surfaces) falling through to `fault`. Both
+are the system shedding load on purpose; they are now `capacity` with the
+detail string matching the same event. Fail-first, then 17 tests pass.
+
+**5. The admin dashboard inherited boto3's 60 s timeout (fix `01ff2a4`).** After
+the classifier work the lane failed once on
+`test_the_fuzz_corpus_has_no_5xx_and_no_traceback_in_any_body` with 4 hangs and
+0 5xx. 20 isolated runs of the same seed measured it: **19 clean, 1 with the
+same 4 hangs** — every authenticated `/admin/health` and `/admin/health/status`
+call in that run, on both replicas, while plain `/health` was 200 ×4. The only
+unbounded call in that handler is the storage check: `s3.head_bucket` with
+boto3's defaults (60 s read timeout, three retries) against a host that accepts
+the connection and does not answer as S3. It is a best-effort probe, so the
+dashboard's answer is bound to 5 s and the timeout is named in
+`checks.storage`. Fail-first: the new test failed on the parent with the
+constant missing, then 12 passed; lane 1145 passed, 13 skipped, 0 failed; CI on
+`01ff2a4` is 15 pass, 4 skipping, 0 fail, ZAP pass.
+
+One harness limitation is recorded here rather than fixed: `_error_code` reads
+`{"error": {"code": …}}` but not a top-level `{"code": …}` (the P0 body), so a
+`db_pool_exhausted` 503 is keyed by its detail. That is why the classifier
+matches the detail too; a backlog line asks for the reader to prefer the
+top-level code.

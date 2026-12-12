@@ -25,7 +25,7 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | Lane finding — claim-theft early-fail window (test artefact) | DONE | e96cc3b | report §3d; idle window 0.2 s → 2 s; before 18/20, after **20/20** |
 | Lane finding — real-Ollama cold-load timeout (test artefact) | DONE | e96cc3b | report §3d; engine warmed, client timeout 120 s; 1 passed in 9.53 s |
 | D1 — deterministic canary schedule | DONE | 222a5cc | report §4; `tests/test_ai_canary_schedule.py` (5 tests) |
-| D2 — reserved verification capacity | PARTIAL | c56af6e | report §4; `tests/test_ai_verification_capacity.py` (12 tests); 50-client saturation coverage number **deferred into F1** per ruling |
+| D2 — reserved verification capacity | DONE | c56af6e, 01ff2a4 | report §4, §5i; 12 tests; floor ON 0.1 vs OFF 0.0 at 50 clients: **0.0 % both**, all `verification_slot_busy` — the floor governs free parks and 50/20 leaves none (measured limit, §5i) |
 | F1 prep — soak aggregates R9 deferrals, D2 coverage, per-event parks recovery | DONE | 9e3486e | `tests/test_ai_soak_report.py` (8 tests), `tests/test_ai_gateway_measurement_authority.py::test_a_deferred_receipt_is_audited_with_its_window`; lane 1123 passed |
 | F1-a finding — an aborted handoff bills zero output for an honest worker | DONE | e2cf522 | report §5a; 3 exit paths × 50 runs on two replicas, all green, ledgers PASS; lane 1126 passed; CI 19 pass + ZAP 18m48s |
 | F1-f — a worker's unauthentic frame was a 400, so SDKs never retried | DONE | 4a6d8ac | report §5d; `tests/test_ai_pull_gateway.py` (6 passed), `tests/test_sdk_store_outage_retry.py` (9, 2 new); lane 1134 passed; API.md retry table |
@@ -33,11 +33,16 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | F1-e — a stalled reader pinned a request, a worker stream and a hold | DONE | 7a53e64 | report §5c; `tests/test_ai_gateway_stalled_reader.py` (2 tests, 50 runs across two replicas: 50/50 measurement + EOF + settled + no open hold; fairness 429/200); lane 1131 passed |
 | F1-b — D2 coverage unreadable at temperature 1.0 (`skipped_nondeterministic` 1312/1312) | DONE | cd889e4 | report §5e; `tests/test_ai_soak_report.py` (14 passed, 3 new; fail-first 3 failed/11 passed on the parent); `--temperature` default 0.0, eligible/skipped split, loud failure |
 | F1-b lane finding — fuzz counted an over-limit header's closure as a lost connection | DONE | 1350bfe | report §5e addendum; 20 isolated seeds: 19 clean, 1 run with a 20 s timeout on one health route (harness capacity, 0 5xx) |
-| P0 — a saturated DB pool stalled one request for TWO pool waits (20 s, no 5xx) | DONE | (this commit) | report §5f; `tests/test_db_pool_budget.py` (7 tests) + `TestPoolSaturation` code assertion; fail-first 6 failed/2 passed; fuzz 3 seeds @ concurrency 24: 0 5xx, 0 hangs, `db_pool_exhausted` 0; lane 1164 passed |
-| F1-c blocker — the ledger invariant check could not finish at soak scale | DONE | (this commit) | report §5g; `ai_ledger_entries(job_id, kind)` was unindexed, so the check did 3 seq scans per settled job (35+ min at 41k jobs); `tests/test_ai_ledger_index.py` fail-first 3 failed (71.3 s) → 3 passed (9.09 s); lane 1140 passed |
-| F1-c — canary detection run (20 workers, cheater mix, owner gate on) | DONE | (this commit) | report §5h; 6600 s = 3.05 × the 2160 s conviction bound; 3/3 solo cheaters + both pair nodes convicted by confirmation at 1341-1400 s; intermittent 20 % = 1 confirmed/12 probes; honest penalties 0, honest suspensions 0; tallies issued 182 / passed 149 / failed 17 / confirmed 16 / transport 0 / unverifiable 0; ledger PASS, duplicates 0, holds 0 |
+| P0 — a saturated DB pool stalled one request for TWO pool waits (20 s, no 5xx) | DONE | 03862c8 | report §5f; `tests/test_db_pool_budget.py` (7 tests) + `TestPoolSaturation` code assertion; fail-first 6 failed/2 passed; fuzz 3 seeds @ concurrency 24: 0 5xx, 0 hangs, `db_pool_exhausted` 0; lane 1164 passed |
+| F1-c blocker — the ledger invariant check could not finish at soak scale | DONE | fbe5f72 | report §5g; `ai_ledger_entries(job_id, kind)` was unindexed, so the check did 3 seq scans per settled job (35+ min at 41k jobs); `tests/test_ai_ledger_index.py` fail-first 3 failed (71.3 s) → 3 passed (9.09 s); lane 1140 passed |
+| F1-c — canary detection run (20 workers, cheater mix, owner gate on) | DONE | ab3f175 | report §5h; 6600 s = 3.05 × the 2160 s conviction bound; 3/3 solo cheaters + both pair nodes convicted by confirmation at 1341-1400 s; intermittent 20 % = 1 confirmed/12 probes; honest penalties 0, honest suspensions 0; tallies issued 182 / passed 149 / failed 17 / confirmed 16 / transport 0 / unverifiable 0; ledger PASS, duplicates 0, holds 0 |
 | F1-d — 3 `APIError` failures classified `unknown` | DONE | 5738ecc | report §5b; `tests/test_ai_soak_report.py` (3 new, 11 total), lane 1129 passed; CI 19 pass + ZAP 18m47s |
-| F1 — soak S-a / S-b at final commit | PARTIAL | — | report §5 (S-a attempt 1 pasted: 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, parks recovery 16.3/29.6/25.5/6.4 s; not a pass: F1-a) |
+| F1 — soak S-a / S-b at final commit | DONE | 01ff2a4 | report §5i; S-a 1800 s: 26 046 settled, 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, capped 0, parks 4.2/137.5*/25.2/7.9 s; S-b 600 s @50 clients: 7 525 settled, 0 5xx, holds 0, ledger PASS; 30/195 transport aborts, all in chaos windows |
+| S-a finding — every verification receipt answered 500 (strict model vs `executions`/`detail`) | DONE | ed5df24 | report §5j; 52/52 receipts, `pydantic ValidationError` at `service.py:3873`; fail-first 2 failed → 200 + `reason`; lane 1143 |
+| S-a finding — R9 counted failed early pulls as honest caps | DONE | ed5df24 | report §5j; 5 jobs, worker killed, 0 frames, 0 billed; cap now requires `job_status=settled`; fail-first; lane 1143 |
+| F1-d follow-on — chaos transport aborts classified `fault` | DONE | 4fc47e8 | report §5j; `APIConnectionError: Connection error.` 35×; name matched before the colon; fail-first `'fault' == 'chaos'`; lane 1144 |
+| S-b finding — shed codes `too_many_concurrent_jobs` / `db_pool_exhausted` classified `fault` | DONE | 068cec4 | report §5j; 1855 in S-b; capacity class + detail string; fail-first; lane 1145 |
+| Fuzz flake — admin dashboard inherited boto3's 60 s timeout | DONE | 01ff2a4 | report §5j; 20 isolated fuzz runs: 19 clean, 1 with 4 hangs on authenticated `/admin/health[/status]` only, 0 5xx; probe bounded to 5 s; fail-first; lane 1145; CI 15 pass / 4 skipping / ZAP pass |
 | F2 — slice standalone proof | NOT DONE | — | — |
 | F3 — ci_local.sh full run | NOT DONE | — | — |
 | F4 — all gates | NOT DONE | — | — |
@@ -115,33 +120,25 @@ configuration".
 
 ## Next item
 
-**The full-duration proof runs from a fresh worktree at the final commit** —
-S-a (30 min, 15 clients, full chaos, verification 8 %, `--temperature 0`,
-default canaries, cheaters present), S-b (10 min, 50 clients), and the two D2
-50-client runs with the reserved floor ON and OFF (coverage + loss reasons).
-Then F2, F3, F4, `C10_FINAL.md` and STATE.md.
+**F2 — the five slices standalone on `origin/main`.** F1 (S-a/S-b/D2) is now
+DONE at `01ff2a4` (report §5i), with its four defects fixed in `ed5df24`,
+`4fc47e8`, `068cec4` and `01ff2a4` (report §5j). Remaining: F2, F3
+(`scripts/ci_local.sh`), F4 (all gates: `break_tests` 32/32 + controls, secret
+scan `--all-refs`, `dark_boot_proof.sh`, http_fuzz two seeds), then
+`docs/tcdn-ai/C10_FINAL.md` and STATE.md.
 
-**F1-c is DONE** (report §5h).
+Backlog recorded while proving F1 (not started; one line each):
 
-Obsolete text kept for context — **F1-c** — the detection run. Load the private canary bank from its path outside
-the repo (generate a fresh one into that path if missing; the path goes in the
-report, the content never does), run the canary schedule on its DEFAULT setting
-with 20 workers: 3 solo cheaters on separate owners forging identical text, 1
-intermittent 20 % cheater, 1 colluding same-owner pair, aged eligible owners, and
-the owner gate ENABLED. Paste the canary tallies (issued / passed / failed /
-transport-failed / unverifiable_for_confirmation) and the detection table in
-report §5. Pass: every solo cheater convicted by canary confirmation within the
-derived bound, honest penalties 0, suspended honest nodes 0.
-
-After F1-c: the full-duration proof runs from a fresh worktree at the FINAL
-commit (S-a 30 min / 15 clients / full chaos, S-b 10 min / 50 clients, and the
-two D2 50-client runs with the reserved floor on and off), then F2 (five slices
-standalone on origin/main), F3 (`scripts/ci_local.sh`), F4 (all gates), and
-`docs/tcdn-ai/C10_FINAL.md` + STATE.md.
-
-F1-a (§5a), F1-d (§5b), F1-e (§5c), F1-f (§5d) and F1-b (§5e) are done, each
-with a full-lane run of zero failures, a secret scan and a watched CI (19 pass,
-4 skipping, ZAP pass).
+* `_error_code` should prefer a top-level `{"code": …}` before `detail`, so a P0
+  `db_pool_exhausted` 503 is keyed by its code instead of its message.
+* Run the D2 floor comparison at a client count that leaves idle parks (e.g. 15)
+  to observe the reservation's effect; at 50 clients/20 workers it is 0.0 % on
+  both sides (§5i).
+* The `verification_daily_cap` is per process when AI Redis is absent, so a
+  30-min run with cheaters spends it on escalations and reports
+  `daily_cap_reached` as the dominant loss reason (§5i S-a, 1898 of 2115).
+* The 840 s park-recovery figure of 137.5 s is a definition artefact: the
+  pre-event level was 18/20 parked at ~26 k jobs/30 min (§5i).
 
 ## Lane results so far
 
@@ -169,6 +166,9 @@ with a full-lane run of zero failures, a secret scan and a watched CI (19 pass,
 | F1-b + fuzz classification (1350bfe) | **1137 passed, 13 skipped, 0 failed** (1263.14 s) |
 | P0 pool-wait budget | **1164 passed, 13 skipped, 0 failed** (1136.55 s); CI 19 pass / 4 skipping / ZAP pass (20m41s) |
 | F1-c ledger index | **1140 passed, 13 skipped, 0 failed** (1198.89 s); CI 19 pass / 4 skipping / ZAP pass (18m43s) |
+| Verification-receipt 500 + R9 cap (ed5df24) | **1143 passed, 13 skipped, 0 failed** (1328.42 s); CI 15 pass / 4 skipping / ZAP pass |
+| Chaos classifier (4fc47e8) | **1144 passed, 13 skipped, 0 failed** (1098.15 s); CI 15 pass / 4 skipping / ZAP pass |
+| Capacity codes + bounded storage probe (068cec4, 01ff2a4) | **1145 passed, 13 skipped, 0 failed** (1200.95 s); CI 15 pass / 4 skipping / 0 fail / ZAP pass |
 
 ### C-PRIV lane detail
 
