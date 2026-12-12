@@ -43,6 +43,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import sys
@@ -1539,18 +1540,34 @@ def park_recovery(
     events: list[dict[str, Any]],
     samples: list[Sample],
     *,
+    workers: int,
     kinds: tuple[str, ...] = CHAOS_KINDS,
 ) -> list[dict[str, Any]]:
-    """Seconds from each chaos event until the parked count is back.
+    """Seconds from each chaos event until 90 % of the living fleet is parked.
 
-    The reference level is the last sample taken at or before the event, so the
-    interval is event-to-recovery and a dip that shows up late cannot shrink it.
-    A run whose parks never return says ``recovered: False`` rather than
-    measuring a level that was never reached.
+    Recovery is measured against the fleet that is alive *at that moment*, not
+    against whatever level happened to be parked just before the event:
+    ``parked >= ceil(0.9 * (workers - worker_kills so far))``. The earlier
+    definition (back to the pre-event level) made the number depend on how busy
+    the fleet was when chaos struck — a pre-event level of 18/20 needed a lull
+    to be re-reached (a 137.5 s "recovery" in S-a) while a pre-event level of
+    11/20 reported 45.5 s without the fleet ever getting healthy (S-b). Alive
+    workers fall with every kill, so the target follows the fleet down.
+
+    The interval is event-to-recovery: only samples strictly after the event can
+    satisfy it, so a dip that shows up late cannot shrink the number. A run that
+    never reaches the target says ``recovered: False`` rather than measuring a
+    level that was never reached. ``pre_parks`` is kept as context, not as the
+    reference level.
     """
     ordered = sorted(
         (sample for sample in samples if sample.parks is not None),
         key=lambda sample: sample.at,
+    )
+    kill_times = sorted(
+        float(event["at"])
+        for event in events
+        if str(event.get("kind") or "") == "worker_kill"
     )
     rows: list[dict[str, Any]] = []
     for event in events:
@@ -1562,16 +1579,22 @@ def park_recovery(
         if not before:
             continue
         pre = int(before[-1].parks or 0)
-        after = [
-            sample
-            for sample in ordered
-            if sample.at > at and int(sample.parks or 0) >= pre
-        ]
+        kills_at_event = sum(1 for killed in kill_times if killed <= at)
+        alive_at_event = max(1, int(workers) - kills_at_event)
+        target_at_event = math.ceil(0.9 * alive_at_event)
+
+        def recovered(sample: Sample) -> bool:
+            alive = max(1, int(workers) - sum(1 for k in kill_times if k <= sample.at))
+            return int(sample.parks or 0) >= math.ceil(0.9 * alive)
+
+        after = [sample for sample in ordered if sample.at > at and recovered(sample)]
         rows.append(
             {
                 "kind": kind,
                 "at": at,
                 "pre_parks": pre,
+                "alive_workers": alive_at_event,
+                "target_parks": target_at_event,
                 "recovered_at": round(after[0].at, 1) if after else None,
                 "seconds": round(after[0].at - at, 1) if after else None,
                 "recovered": bool(after),
@@ -1966,7 +1989,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         }
         report["reserved_floor_fraction"] = args.reserved_floor_fraction
         report["canary_schedule"] = args.canary_schedule
-        report["park_recovery"] = park_recovery(events, samples)
+        report["park_recovery"] = park_recovery(events, samples, workers=args.workers)
         report["database_report"] = await _db_report(
             seed.pool,
             sweep_ttl=args.sweep_ttl,
@@ -2090,6 +2113,7 @@ def _summary(report: dict[str, Any]) -> str:
         for row in recuries:
             lines.append(
                 f"  {row['kind']} at {row['at']}s: pre={row['pre_parks']} "
+                f"alive={row['alive_workers']} target={row['target_parks']} "
                 f"recovered_at={row['recovered_at']} "
                 f"seconds={row['seconds']} recovered={row['recovered']}"
             )

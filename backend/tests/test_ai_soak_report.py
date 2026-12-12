@@ -228,21 +228,24 @@ def test_coverage_summary_of_a_floor_off_run_is_labelled_separately():
 
 
 def test_park_recovery_times_each_chaos_event():
+    # 20 workers: one kill before the event leaves 19 alive, target ceil(17.1)=18.
     samples = [
-        _sample(0, 10),
-        _sample(5, 10),
+        _sample(0, 20),
+        _sample(5, 20),
         _sample(10, 3),
         _sample(15, 6),
-        _sample(20, 10),
-        _sample(25, 10),
+        _sample(20, 18),
+        _sample(25, 18),
     ]
     events = [{"kind": "worker_kill", "at": 6.0, "worker": 0}]
-    rows = pull_soak.park_recovery(events, samples)
+    rows = pull_soak.park_recovery(events, samples, workers=20)
     assert rows == [
         {
             "kind": "worker_kill",
             "at": 6.0,
-            "pre_parks": 10,
+            "pre_parks": 20,
+            "alive_workers": 19,
+            "target_parks": 18,
             "recovered_at": 20.0,
             "seconds": 14.0,
             "recovered": True,
@@ -252,29 +255,67 @@ def test_park_recovery_times_each_chaos_event():
 
 def test_park_recovery_measures_from_the_event_not_from_the_first_dip():
     """The seconds are event-to-recovery, so a late dip cannot shrink them."""
-    samples = [_sample(0, 4), _sample(10, 4), _sample(20, 1), _sample(30, 4)]
+    samples = [_sample(0, 5), _sample(10, 5), _sample(20, 1), _sample(30, 5)]
     events = [{"kind": "redis_restart", "at": 12.5}]
-    rows = pull_soak.park_recovery(events, samples)
-    assert rows[0]["pre_parks"] == 4
+    rows = pull_soak.park_recovery(events, samples, workers=5)
+    assert rows[0]["pre_parks"] == 5
+    assert rows[0]["target_parks"] == 5  # ceil(0.9 * 5)
     assert rows[0]["recovered_at"] == 30.0
     assert rows[0]["seconds"] == 17.5
 
 
 def test_park_recovery_says_not_recovered_when_the_count_never_returns():
-    # Every sample after the event is below the pre-event level, so the count
-    # never returns and the run must say so instead of inventing a recovery.
+    # 20 workers need 18 parked; the fleet never gets there, so the run must
+    # say so instead of inventing a recovery from whatever it was doing.
     samples = [_sample(0, 6), _sample(10, 6), _sample(20, 2), _sample(30, 3)]
     events = [{"kind": "coordinator_restart", "at": 12.0}]
-    rows = pull_soak.park_recovery(events, samples)
+    rows = pull_soak.park_recovery(events, samples, workers=20)
     assert rows[0]["recovered"] is False
     assert rows[0]["seconds"] is None
     assert rows[0]["recovered_at"] is None
 
 
+def test_park_recovery_does_not_accept_a_low_pre_event_level():
+    """The S-b artefact: pre=11/20 is not healthy, so 11 parked is not recovery.
+
+    The old definition returned to the pre-event level, which made a busy fleet
+    look recovered at 45.5 s. Under the 90 %-of-alive rule the run has to park
+    18 of the 19 living workers, and a fleet that never does is not recovered.
+    """
+    samples = [_sample(0, 11), _sample(10, 11), _sample(20, 9), _sample(30, 11)]
+    events = [{"kind": "coordinator_restart", "at": 5.0}]
+    rows = pull_soak.park_recovery(events, samples, workers=20)
+    assert rows[0]["pre_parks"] == 11
+    assert rows[0]["alive_workers"] == 20
+    assert rows[0]["target_parks"] == 18
+    # The old definition returned to 11 at 30 s and called that recovery; the
+    # 90 %-of-alive rule does not, because 11 of 20 parked is not a healthy
+    # fleet. This is the S-b 45.5 s artefact in miniature.
+    assert rows[0]["recovered"] is False
+    assert rows[0]["seconds"] is None
+
+
+def test_park_recovery_target_follows_the_workers_left_alive():
+    """Each kill lowers the target, so a 9-worker fleet needs 9 parked, not 18."""
+    samples = [_sample(0, 9), _sample(10, 9), _sample(20, 8), _sample(30, 9)]
+    events = [
+        {"kind": "worker_kill", "at": 1.0, "worker": 0},
+        {"kind": "coordinator_restart", "at": 12.0},
+    ]
+    rows = pull_soak.park_recovery(events, samples, workers=10)
+    assert rows[0]["alive_workers"] == 9
+    assert rows[0]["target_parks"] == 9  # ceil(0.9 * 9)
+    assert rows[0]["recovered_at"] == 10.0
+    assert rows[1]["alive_workers"] == 9
+    assert rows[1]["target_parks"] == 9
+    assert rows[1]["recovered_at"] == 30.0
+    assert rows[1]["seconds"] == 18.0
+
+
 def test_park_recovery_skips_events_with_no_sample_before_them():
     samples = [_sample(10, 5), _sample(20, 5)]
     events = [{"kind": "worker_kill", "at": 2.0}]
-    assert pull_soak.park_recovery(events, samples) == []
+    assert pull_soak.park_recovery(events, samples, workers=20) == []
 
 
 # ── F1-d: every failure carries a cause ─────────────────────────────────────

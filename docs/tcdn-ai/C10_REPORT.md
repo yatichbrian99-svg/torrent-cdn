@@ -2535,11 +2535,13 @@ D2 verification coverage: reserved floor=None (enabled=None) sampled=2115
   by_reason={'verification_no_park': 20, 'verification_slot_busy': 22}
   statuses={'completed': 115, 'daily_cap_reached': 1898, 'dispatch_failed': 58,
   'lost_sample': 42, 'scheduled': 2}
-parks recovery per chaos event:
-  worker_kill at 540.1s: pre=15 recovered_at=544.3 seconds=4.2 recovered=True
-  worker_kill at 840.2s: pre=18 recovered_at=977.7 seconds=137.5 recovered=True
-  coordinator_restart at 1140.1s: pre=16 recovered_at=1165.3 seconds=25.2 recovered=True
-  worker_kill at 1157.4s: pre=7 recovered_at=1165.3 seconds=7.9 recovered=True
+parks recovery per chaos event (recomputed from the stored 10 s series with
+  the 90 %-of-alive definition; the run's own log printed the earlier
+  pre-event-level definition, which reported 4.2 / 137.5 / 25.2 / 7.9 s):
+  worker_kill at 540.1s: pre=15 alive=19 target=18 recovered_at=554.4 seconds=14.3 recovered=True
+  worker_kill at 840.2s: pre=18 alive=18 target=17 recovered_at=846.7 seconds=6.5 recovered=True
+  coordinator_restart at 1140.1s: pre=16 alive=18 target=17 recovered_at=1165.3 seconds=25.2 recovered=True
+  worker_kill at 1157.4s: pre=7 alive=17 target=16 recovered_at=1165.3 seconds=7.9 recovered=True
 clients cancelled at drain timeout: 0
 receipt submission failures: {}
 ```
@@ -2557,7 +2559,7 @@ Against F1's pass list:
 |---|---|---|
 | zero 5xx | no 5xx code in `error codes`; `receipt submission failures {}` | pass |
 | connection errors | 30 `APIConnectionError`, all in the kill/restart windows (3 kills, 1 restart), retried 103 times, class `chaos`; 0 outside chaos | pass under chaos, and it cannot be 0 by construction — a client talking to a process that is killed sees one |
-| parks recover after every chaos event | 4.2 / 137.5 / 25.2 / 7.9 s, all `recovered=True` | pass, with the 137.5 s artefact below |
+| parks recover after every chaos event | 14.3 / 6.5 / 25.2 / 7.9 s, all `recovered=True` (90 % of the alive fleet; the 137.5 s figure was the old definition's artefact, below) | pass |
 | open holds 0 | 0 (0 micro) after sweep | pass |
 | customer duplicate executions 0 | 0 (split-paid 0, duplicate receipts 0), duplicate gate PASS | pass |
 | ledger invariants | PASS ([]) | pass |
@@ -2565,13 +2567,20 @@ Against F1's pass list:
 | failures only under stable codes with named causes | 7 codes, each classed capacity/fault/chaos; 4 fault-class failures (1 frame-stream idle, 3 frame store unavailable) with their own named codes | pass |
 | R9 capped below receipt | 0 jobs, honest 0; zero-output closures 0 | pass |
 
-**The 137.5 s recovery is a measurement artefact, not a stall.** The pre-event
-park level was 18 of 20 — nearly the whole fleet parked — at a moment when the
-run was placing ~26 000 jobs in 30 min. After the kill the fleet sat at 15-17
-parked for most of the next 130 s and touched 18 again at 977.7 s during a lull.
-Recovery is defined as the parked count returning to its pre-event level, so a
-pre-event level that high is only re-reached at a lull; the other three events
-(4.2, 25.2, 7.9 s) are the informative numbers. Recorded, not smoothed.
+**The 137.5 s figure is gone because the definition was wrong, not because the
+stall was.** Recovery used to mean "the parked count returns to its pre-event
+level", which made the number depend on how busy the fleet was when chaos
+struck: at 840 s the pre-event level was 18 of 20 parked, so 18 was only
+re-reached at a lull 137.5 s later, while S-b's pre-event level of 11 of 20
+below called an unhealthy fleet recovered at 45.5 s. Recovery is now the first
+sample after the event at which `parked >= ceil(0.9 × workers alive then)`, with
+alive = workers − kills so far, so a kill lowers the target with the fleet and
+the pre-event level is kept only as context. Recomputed from the stored series:
+14.3 / 6.5 / 25.2 / 7.9 s for S-a, and **not recovered within 600 s** for both
+S-b events (target 18 of 19, the run peaked at 17). The harness prints
+`alive=` and `target=` per event, and the definition is pinned by
+`tests/test_ai_soak_report.py` (19 tests, including the low-pre-event case and
+a kill lowering the target).
 
 ### S-b — 10 min, 50 clients, full chaos, verification 8 %, temperature 0, default canaries
 
@@ -2610,9 +2619,10 @@ D2 verification coverage: reserved floor=None (enabled=None) sampled=701
   eligible=701 skipped_nondeterministic=0 completed=0 (0.0%) lost=500
   by_reason={'verification_slot_busy': 500}
   statuses={'daily_cap_reached': 201, 'lost_sample': 500}
-parks recovery per chaos event:
-  coordinator_restart at 540.2s: pre=11 recovered_at=585.7 seconds=45.5 recovered=True
-  worker_kill at 540.2s: pre=11 recovered_at=585.7 seconds=45.5 recovered=True
+parks recovery per chaos event (90 %-of-alive definition, recomputed from the
+  stored series; the run's log printed 45.5 s under the old definition):
+  coordinator_restart at 540.2s: pre=11 alive=19 target=18 recovered_at=None seconds=None recovered=False
+  worker_kill at 540.2s: pre=11 alive=19 target=18 recovered_at=None seconds=None recovered=False
 clients cancelled at drain timeout: 0
 receipt submission failures: {}
 ```
@@ -2669,11 +2679,187 @@ the two runs differ in p50 latency (2.86 s vs 4.21 s) in the same direction.
 The unit tests in §4 prove the reservation arithmetic; this measurement proves
 its limit, which is the number F1 asked for.
 
-The OFF run ended with 4 `placed` jobs and 4 open holds (1215 micro) — jobs
-placed in the last seconds whose customers' requests failed, younger than the
-job TTL the sweep uses (`expired 37` earlier in the run). No customer was
-charged and the ledger is balanced, but the "open holds 0" line is not zero for
-this run and is reported as measured.
+The OFF run ended with 4 `placed` jobs and 4 open holds (1215 micro). They are
+the R9 deferred-settlement tail, not a money leak: the normal TTL sweep expires
+them and releases every hold (proved on a DB copy, §5k).
+
+### D2b — 25 clients on 20 workers, 8 min, no chaos
+
+The 50-client pair above cannot separate ON from OFF because the free-park set
+the floor divides is empty. 25 clients was chosen to leave parks without going
+idle; both runs are 480 s, 25 clients, 20 workers, 8 % sampling, `--temperature
+0`, `--chaos-after 100000`, no canaries, no cheaters. The only difference is
+`--reserved-floor-fraction`. The harness has no RNG-seed flag, so "same seed"
+is not available: these are same-configuration runs.
+
+| run | floor | sampled | completed | coverage | lost by reason | settled | 5xx | open holds |
+|---|---|---|---|---|---|---|---|---|
+| ON | 0.1 (default) | 348 | 0 | **0.0 %** | `verification_slot_busy` 348 | 4291 | 0 | 0 |
+| OFF | 0.0 | 322 | 0 | **0.0 %** | `verification_slot_busy` 322 | 3924 | 0 | 0 |
+
+Customer side, same pair (all failures are capacity-class, none fault/chaos):
+
+| run | attempts | ok | failed | retried | first-token p50/p95/p99 ms | total p50/p95/p99 ms | failures by code |
+|---|---|---|---|---|---|---|---|
+| ON | 4495 | 4291 | 2 | 202 | 1482 / 2251 / 2685 | 2279 / 3328 / 3999 | `no_eligible_worker` 95, `pull_handoff_failed` 108, pool 503 1 |
+| OFF | 4065 | 3924 | 2 | 139 | 1672 / 2465 / 2822 | 2559 / 3640 / 4121 | `no_eligible_worker` 41, `pull_handoff_failed` 98, pool 503 2 |
+
+```
+ON  soak: 25 clients, 480.0s load + 2.1s drain, db soak_1797075140_a064b1
+    jobs: settled 4291, failed 109; holds 0; duplicates 0; ledger PASS
+    parks during load (10 s samples, n=46): min 5, median 10, max 17, zero never
+    coverage: floor=0.1 sampled=348 completed=0 lost=348 slot_busy
+OFF soak: 25 clients, 480.0s load + 2.0s drain, db soak_1797075654_828d0f
+    jobs: settled 3924, failed 100; holds 0; duplicates 0; ledger PASS
+    parks during load: min 5, median 11, max 15, zero never
+    coverage: floor=0.0 sampled=322 completed=0 lost=322 slot_busy
+```
+
+**Still a null — and the reason is sharper than the 50-client one.** The 10 s
+sampler shows 5–17 workers idle *between* waves, but a sample is scheduled at
+the instant a job is placed, and at that instant the other 24 clients' jobs are
+assigned to the 19 non-primary workers: every slot is reserved, so
+`_verification_candidates` marks the whole pool not-parked and the sample is
+lost before the floor can reserve anything. The pair does put numbers on the
+customer side of a floor-on run (p50 2.28 s vs 2.56 s, 4291 vs 3924 settled),
+but they point the "wrong" way for a floor cost — the reserving run was the
+faster one — so they are run-to-run variance and nothing is claimed from them.
+
+### D2c — 15 clients on 20 workers: the null is not about parks at all
+
+Same pair one load lower (480 s, 15 clients, 20 workers, 8 % sampling, floor
+0.1 vs 0.0):
+
+| run | floor | sampled | completed | coverage | lost by reason | settled | 5xx | open holds |
+|---|---|---|---|---|---|---|---|---|
+| ON | 0.1 | 407 | 0 | **0.0 %** | `verification_slot_busy` 407 | 5399 | 0 | 0 |
+| OFF | 0.0 | 454 | 0 | **0.0 %** | `verification_slot_busy` 454 | 5865 | 0 | 0 |
+
+```
+ON  db soak_1797077109_1ae9ce: 5399 settled, 18 failed, holds 0, ledger PASS
+    first-token 586/1235/1588 ms, total 836/1756/2166 ms, 0 customer failures
+    parks end=17 of 20
+OFF db soak_1797077623_35bdca: 5865 settled, 12 failed, holds 0, ledger PASS
+    first-token 517/1116/1474 ms, total 714/1595/2027 ms, 0 customer failures
+    parks end=14 of 20
+```
+
+Seventeen of twenty workers were parked at the end of the ON run and still not
+one of 407 samples completed. The reason is not the floor and not park scarcity:
+**the soak registers every honest worker under one account**, and verification
+refuses to let a node verify its own owner. Measured in the ON database:
+
+```
+select owner_id, count(*) from ai_nodes group by 1;
+  b4d01493-db9f-44ba-a4b1-d4c065edf7b2 | 21
+select detail, count(*) from ai_audit_log where event='job.verification_skipped' group by 1;
+  {"model": "real-model-f690c38b", "reason": "verification_slot_busy"} | 407
+```
+
+`_worker_plan` sends every non-cheater to `keys[0]` (only cheater and colluding
+accounts get owners of their own), so `exclude_owners={primary.owner_id}` leaves
+no candidate at all, and the loss is then *reported* as
+`verification_slot_busy` because `busy_slots` counts any reserved slot —
+including the primary's own — so the owner-exclusion path is mislabelled. That
+classifier defect is why the earlier 50- and 25-client rows also read
+`verification_slot_busy` on both sides: with one owner, no sample could ever be
+dispatched, floor or no floor. S-a gets 115 completed of 2115 sampled precisely
+because its three cheaters and one colluding pair add five owners (§5i).
+
+The floor's effect is therefore **not measured at 50, 25 or 15 single-owner
+clients**; a multi-owner honest pool is needed to observe it. Recorded as a
+finding rather than smoothed: the coverage metric was reading "no alternate
+owner" as "no free slot".
+
+A 150 s pilot with eleven owners (ten extra owner accounts whose nodes carry
+cheat probability 0.0 — honest behaviour, separate ownership only) and 100 %
+sampling shows dispatch works in that shape:
+
+```
+db soak_1797078187_17fec9: 1815 settled, 26 failed, holds 0
+coverage: floor=0.1 sampled=1841 completed=208 (11.3%) lost=285
+  by_reason={'verification_no_park': 190, 'verification_slot_busy': 95}
+  statuses={'completed': 208, 'daily_cap_reached': 1341, 'lost_sample': 285,
+  'scheduled': 7}
+```
+
+### D2d — 15 clients, 11 owners, floor ON vs OFF
+
+The pilot proves the sample can be executed, so the same 8 % pair was run with
+that pool (480 s, 15 clients, 20 workers, 8 % sampling, `--temperature 0`, no
+chaos; the only difference is `--reserved-floor-fraction`).
+
+| run | floor | sampled | completed | coverage | lost by reason | settled | 5xx | open holds |
+|---|---|---|---|---|---|---|---|---|
+| ON | 0.1 | 404 | 392 | **97.0 %** | `verification_no_park` 5, `verification_slot_busy` 2 | 5003 | 0 | 0 |
+| OFF | 0.0 | 303 | 302 | **99.7 %** | none | 3612 | 0 | 0 |
+
+Customer side (0 failed attempts on both sides):
+
+| run | attempts | ok | failed | retried | first-token p50/p95/p99 ms | total p50/p95/p99 ms | failures by code |
+|---|---|---|---|---|---|---|---|
+| ON | 5031 | 5003 | 0 | 28 | 689 / 1236 / 1563 | 990 / 1762 / 2119 | `pull_handoff_failed` 26, `no_eligible_worker` 2 |
+| OFF | 3633 | 3612 | 0 | 21 | 1035 / 1700 / 2171 | 1516 / 2437 / 3102 | `pull_handoff_failed` 21 |
+
+```
+ON  db soak_1797078425_4db668: 5003 settled, 26 failed, holds 0, ledger PASS
+    parks during load (10 s, n=45): min 9, median 14, max 19
+    coverage: floor=0.1 sampled=404 completed=392 (97.0%)
+      lost=7 by_reason={'verification_no_park': 5, 'verification_slot_busy': 2}
+OFF db soak_1797078937_2ae129: 3612 settled, 21 failed, holds 0, ledger PASS
+    parks during load: min 8, median 14, max 18
+    coverage: floor=0.0 sampled=303 completed=302 (99.7%) lost=0
+```
+
+**Read honestly, this pair says the floor is not what makes verification work at
+this load.** With 14 of 20 parks free on median, the sampler finds a free
+verifier whether or not the placement path leaves one reserved: 99.7 % OFF vs
+97.0 % ON, i.e. the reserving side lost 7 samples and the non-reserving side
+lost none. The customer-side numbers do not show a floor cost either — the
+floor-on run is both faster (990 vs 1516 ms p50) and higher-throughput (5003 vs
+3612 settled), which is the opposite direction of a reservation cost and is
+recorded as run-to-run variance, not as a benefit. The 25-client multi-owner
+pair below is where parks are scarce enough for the reservation to be the only
+free verifier.
+
+### D2e — 25 clients, 11 owners, floor ON vs OFF
+
+The load the item asked for, with the pool shape that lets a sample run at all
+(480 s, 25 clients, 20 workers, 8 % sampling, no chaos, 11 owners):
+
+| run | floor | sampled | completed | coverage | lost by reason | settled | 5xx | open holds |
+|---|---|---|---|---|---|---|---|---|
+| ON | 0.1 | 253 | 134 | **53.0 %** | `verification_no_park` 97, `verification_slot_busy` 19 | 3270 | 0 | 0 |
+| OFF | 0.0 | 232 | 112 | **48.3 %** | `verification_no_park` 97, `verification_slot_busy` 18 | 2873 | 0 | 1 (312 micro) |
+
+Customer side (all failures capacity-class):
+
+| run | attempts | ok | failed | retried | first-token p50/p95/p99 ms | total p50/p95/p99 ms | failures by code |
+|---|---|---|---|---|---|---|---|
+| ON | 3744 | 3281 | 8 | 455 | 1971 / 3155 / 3716 | 2939 / 4719 / 5138 | `no_eligible_worker` 323, `pull_handoff_failed` 140 |
+| OFF | 3369 | 2902 | 5 | 462 | 2220 / 3346 / 3969 | 3383 / 5049 / 5233 | `no_eligible_worker` 357, `pull_handoff_failed` 109, pool 503 1 |
+
+```
+ON  db soak_1797079533_df901a: 3270 settled, 140 failed, 11 expired, holds 0
+    ledger PASS; parks end=8; total p50 2939 ms
+    coverage: floor=0.1 sampled=253 completed=134 (53.0%) lost=116 =
+      {'verification_no_park': 97, 'verification_slot_busy': 19}
+OFF db soak_1797080050_9179b7: 2873 settled, 135 failed, 3 expired, 1 placed
+    holds 1 (312 micro) — the §5k deferred tail again; ledger PASS; parks end=12
+    coverage: floor=0.0 sampled=232 completed=112 (48.3%) lost=115 =
+      {'verification_no_park': 97, 'verification_slot_busy': 18}
+```
+
+**This is the measurement the item asked for: the floor is worth about five
+points of coverage at 25 clients on 20 workers.** ON completes 53.0 % of
+samples against OFF's 48.3 % (+4.7 pp; the reserving side also loses 45.8 % vs
+49.6 % of its samples). The remaining losses are mostly `verification_no_park`
+(97 on both sides), i.e. the chosen verifier had already un-parked by dispatch
+time — park scarcity, not the floor. Customer cost is not separable from run
+variance: ON is again the faster and higher-throughput side (2.94 s vs 3.38 s
+p50, 3270 vs 2873 settled), so no floor cost is claimed. The honest summary is
+that the reservation buys a small, measured coverage gain exactly where parks
+are scarce, and costs nothing that this pair can distinguish from noise.
 
 ## §5j The five defects the proof runs found, and their fixes
 
@@ -2738,3 +2924,49 @@ One harness limitation is recorded here rather than fixed: `_error_code` reads
 `db_pool_exhausted` 503 is keyed by its detail. That is why the classifier
 matches the detail too; a backlog line asks for the reader to prefer the
 top-level code.
+
+## §5k Recorded gap: a deferred settlement cannot outlive its request's pool budget
+
+The D2b floor-OFF run (25 clients, 480 s) ended with 4 jobs still `placed` and
+4 open holds (1,215 micro). All four are the tail of the R9 deferred-settlement
+path: worker receipt stored, `job.settlement_deferred` audited, and then no
+`job.settled`. **They are not a money leak** — the TTL sweep releases them.
+Proved on a byte copy of the soak database (original untouched):
+
+```
+before: 4 placed / 4 open holds (1215 micro), JOB_TTL_SECONDS=900
+expire_stale_jobs -> 4 jobs: 2271da86…, 289e0833…, 8e190875…, eec80b88…
+after:  status=expired hold=released for all four; open holds: 0 (0 micro)
+```
+
+(`/tmp/c10-evidence/d2-holds-sweep-proof.txt`.) The sweep SQL is
+`status='placed' AND created_at < NOW() - ttl` → `expired` + holds `released`;
+these four were 20–32 s old at the end of the run, which is why the run's own
+sweep (`sweep passes=1 expired=0`) passed them by.
+
+Why the deferred close did not run is now measurable. The window task is
+created inside the receipt request (`_settle_unmeasured_after_window`), so it
+inherits that request's absolute pool-wait deadline through
+`asyncio.create_task`'s context copy; it then sleeps the 5 s window, by which
+time the deadline has passed, and every `pool.acquire()` raises
+`TimeoutError: db pool wait budget exhausted for this request`, which the task
+swallows by design (the job is meant to fall to the sweep). Proved with the
+real proxy (`/tmp/c10-evidence/d2-budget-inheritance-proof.txt`):
+
+```
+inherited-context task: acquire FAILED TimeoutError: db pool wait budget exhausted for this request
+fresh-context task: acquire OK
+```
+
+The cost is visible in the same run: of 2,777 deferred jobs, 2,644 settled (all
+with a gateway measurement), 95 failed, 34 expired and 4 were still `placed`;
+**27 expired and 3 were placed with no measurement at all**, and zero
+`gateway_output_unmeasured` closures were recorded (`zero_output_closures=0`).
+So on this path the designed "close the window at zero billed output" never
+runs: the worker is not paid for the input and the hold waits up to 900 s. For
+the two of the four whose gateway measurement *was* stored (8e19…, eec80b…),
+the settle that follows the measurement never completed either — the stored row
+is followed by no `job.settled` — and nothing retries a failed settle before
+the TTL. The fix is small (give the window task a fresh context, and retry a
+stored measurement's settle) but changes settlement behaviour, so it is left
+for a follow-up with its own lane rather than slipped into C10.

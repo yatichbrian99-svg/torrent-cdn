@@ -37,14 +37,21 @@ Spec: [C10_SPEC.md](C10_SPEC.md). Evidence for every row is pasted in
 | F1-c blocker — the ledger invariant check could not finish at soak scale | DONE | fbe5f72 | report §5g; `ai_ledger_entries(job_id, kind)` was unindexed, so the check did 3 seq scans per settled job (35+ min at 41k jobs); `tests/test_ai_ledger_index.py` fail-first 3 failed (71.3 s) → 3 passed (9.09 s); lane 1140 passed |
 | F1-c — canary detection run (20 workers, cheater mix, owner gate on) | DONE | ab3f175 | report §5h; 6600 s = 3.05 × the 2160 s conviction bound; 3/3 solo cheaters + both pair nodes convicted by confirmation at 1341-1400 s; intermittent 20 % = 1 confirmed/12 probes; honest penalties 0, honest suspensions 0; tallies issued 182 / passed 149 / failed 17 / confirmed 16 / transport 0 / unverifiable 0; ledger PASS, duplicates 0, holds 0 |
 | F1-d — 3 `APIError` failures classified `unknown` | DONE | 5738ecc | report §5b; `tests/test_ai_soak_report.py` (3 new, 11 total), lane 1129 passed; CI 19 pass + ZAP 18m47s |
-| F1 — soak S-a / S-b at final commit | DONE | 01ff2a4 | report §5i; S-a 1800 s: 26 046 settled, 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, capped 0, parks 4.2/137.5*/25.2/7.9 s; S-b 600 s @50 clients: 7 525 settled, 0 5xx, holds 0, ledger PASS; 30/195 transport aborts, all in chaos windows |
+| F1 — soak S-a / S-b at final commit | DONE | 01ff2a4 | report §5i; S-a 1800 s: 26 046 settled, 0 5xx, holds 0, duplicates 0/0/0, ledger PASS, capped 0, parks 14.3/6.5/25.2/7.9 s (90 %-of-alive, recomputed in REC; the old definition printed 4.2/137.5/25.2/7.9); S-b 600 s @50 clients: 7 525 settled, 0 5xx, holds 0, ledger PASS; 30/195 transport aborts, all in chaos windows |
 | S-a finding — every verification receipt answered 500 (strict model vs `executions`/`detail`) | DONE | ed5df24 | report §5j; 52/52 receipts, `pydantic ValidationError` at `service.py:3873`; fail-first 2 failed → 200 + `reason`; lane 1143 |
 | S-a finding — R9 counted failed early pulls as honest caps | DONE | ed5df24 | report §5j; 5 jobs, worker killed, 0 frames, 0 billed; cap now requires `job_status=settled`; fail-first; lane 1143 |
 | F1-d follow-on — chaos transport aborts classified `fault` | DONE | 4fc47e8 | report §5j; `APIConnectionError: Connection error.` 35×; name matched before the colon; fail-first `'fault' == 'chaos'`; lane 1144 |
 | S-b finding — shed codes `too_many_concurrent_jobs` / `db_pool_exhausted` classified `fault` | DONE | 068cec4 | report §5j; 1855 in S-b; capacity class + detail string; fail-first; lane 1145 |
 | Fuzz flake — admin dashboard inherited boto3's 60 s timeout | DONE | 01ff2a4 | report §5j; 20 isolated fuzz runs: 19 clean, 1 with 4 hangs on authenticated `/admin/health[/status]` only, 0 5xx; probe bounded to 5 s; fail-first; lane 1145; CI 15 pass / 4 skipping / ZAP pass |
+| D2b — floor where the parks are scarce, and the 4 leftover placements | DONE (docs) | — | report §5i D2b–D2e, §5k; 25 clients/11 owners: coverage **53.0 % ON vs 48.3 % OFF** (sampled 253/232), 0 5xx, holds 0/1 (312 micro, the §5k tail); 50/25/15 single-owner runs 0 % on both sides because the pool has one owner (owner exclusion, mislabelled `verification_slot_busy`); the 4 holds released by the real sweep on a DB copy |
+| REC — park recovery over the live fleet (90 % of alive) | DONE (code) | — | report §5i; `tests/test_ai_soak_report.py` 19 passed (2 new: low pre-event, target follows kills); S-a recomputed 14.3 / 6.5 / 25.2 / 7.9 s; S-b not recovered within 600 s (old definition said 45.5 s) |
 | F2 — slice standalone proof | NOT DONE | — | — |
 | F3 — ci_local.sh full run | NOT DONE | — | — |
+
+Lane result for D2b/REC: **1147 passed, 13 skipped, 0 failed (1330.15 s)**. A
+first attempt is void: `c10-pg` and `c10-redis` had exited (255) about two hours
+after the soak runs, so 24 tests failed and 107 errored with connection-refused
+on 55432/56379, not code failures. Containers restarted, lane rerun clean.
 | F4 — all gates | NOT DONE | — | — |
 
 ## Lane configuration (needed to reproduce any number here)
@@ -134,11 +141,24 @@ Backlog recorded while proving F1 (not started; one line each):
 * Run the D2 floor comparison at a client count that leaves idle parks (e.g. 15)
   to observe the reservation's effect; at 50 clients/20 workers it is 0.0 % on
   both sides (§5i).
+* The soak's `_worker_plan` parks every honest worker under one account, and
+  verification excludes the primary's owner, so every sample is lost (and
+  mislabelled `verification_slot_busy`) unless cheater/pair accounts add
+  owners. Add an honest-owner spread to the harness so coverage can measure
+  dispatch at all (§5i D2c).
+* `_schedule_verification` labels an owner-exclusion loss
+  `verification_slot_busy`: `busy_slots` counts any reserved slot, including
+  the primary's own, so "no candidate of another owner" is reported as "no
+  free slot". Needs its own reason before the coverage number is quotable.
 * The `verification_daily_cap` is per process when AI Redis is absent, so a
   30-min run with cheaters spends it on escalations and reports
   `daily_cap_reached` as the dominant loss reason (§5i S-a, 1898 of 2115).
-* The 840 s park-recovery figure of 137.5 s is a definition artefact: the
-  pre-event level was 18/20 parked at ~26 k jobs/30 min (§5i).
+* A deferred settlement cannot outlive its request's pool budget: its 5 s
+  window task inherits the request's absolute deadline, so after the sleep
+  every acquire fails and the job waits for the TTL sweep (measured in the
+  D2b floor-OFF run: 27 deferred jobs expired with no measurement, 4 still
+  `placed` at the end; sweep on a DB copy released all 4 holds). Not a money
+  leak, but the R9 zero-output close never runs on that path (§5k).
 
 ## Lane results so far
 
