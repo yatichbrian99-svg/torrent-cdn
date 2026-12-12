@@ -385,6 +385,12 @@ async def admin_analytics(_: UUID = Depends(require_admin_jwt)):
     )
 
 
+#: Upper bound on the dashboard's storage probe. boto3's own default is a 60 s
+#: read timeout with three retries; the dashboard is a status page and must
+#: answer inside a client's deadline instead of inheriting that wait.
+STORAGE_PROBE_TIMEOUT_SECONDS = 5.0
+
+
 class _WafProbeCache:
     """Short-TTL cache for the WAF self-probe.
 
@@ -520,9 +526,22 @@ async def admin_health(_: UUID = Depends(require_admin_jwt)):
     try:
         from .upload import get_minio_client
         s3 = get_minio_client()
-        # boto3 is blocking — never stall the event loop on the dashboard.
-        await asyncio.to_thread(s3.head_bucket, Bucket=settings.minio_bucket)
+        # boto3 is blocking — never stall the event loop on the dashboard — and
+        # it carries 60 s default timeouts with three retries. A storage host
+        # that accepts the connection and then does not answer as S3 therefore
+        # held the whole dashboard past any client deadline (the fuzz corpus: 1
+        # of 20 runs, every authenticated call, both replicas). This is a
+        # best-effort probe, so the *answer* is bounded and the timeout named.
+        await asyncio.wait_for(
+            asyncio.to_thread(s3.head_bucket, Bucket=settings.minio_bucket),
+            timeout=STORAGE_PROBE_TIMEOUT_SECONDS,
+        )
         checks["storage"] = {"status": "ok", "detail": f"bucket {settings.minio_bucket} reachable"}
+    except TimeoutError:
+        checks["storage"] = {
+            "status": "error",
+            "detail": f"storage probe timed out after {STORAGE_PROBE_TIMEOUT_SECONDS:g}s",
+        }
     except Exception as e:
         checks["storage"] = {"status": "error", "detail": str(e)[:200]}
 

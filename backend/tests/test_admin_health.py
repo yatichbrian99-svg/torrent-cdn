@@ -79,6 +79,46 @@ class TestAdminHealthAccess:
         assert isinstance(data["events"], list)
 
 
+class TestAdminHealthStorageProbeIsBounded:
+    """The dashboard must answer even when the storage host does not.
+
+    The fuzz corpus (seed 20261206, 20 isolated runs) hung every authenticated
+    ``/admin/health`` and ``/admin/health/status`` call in 1 of the 20 runs: the
+    storage check called boto3's ``head_bucket`` with its defaults (60 s read
+    timeout, three retries) and an unreachable-but-connected storage host kept
+    the handler waiting past the corpus's 20 s deadline. It is a best-effort
+    probe, so the dashboard's own answer is bounded and the timeout is named.
+    """
+
+    def test_a_stalled_storage_probe_does_not_stall_the_dashboard(
+        self, client, admin_headers, mock_conn, mock_redis, mock_s3_client, monkeypatch
+    ):
+        import time
+
+        from app.routes import admin as admin_mod
+
+        mock_conn.fetchrow.return_value = {"is_admin": True}
+        mock_conn.fetchval.return_value = 1
+        mock_redis.ping = AsyncMock(return_value=True)
+        monkeypatch.setattr(
+            admin_mod._WafProbeCache,
+            "get",
+            AsyncMock(return_value={"status": "unknown", "detail": "stubbed", "headers": {}}),
+        )
+        monkeypatch.setattr(admin_mod, "STORAGE_PROBE_TIMEOUT_SECONDS", 1.0)
+        mock_s3_client.head_bucket.side_effect = lambda **_: time.sleep(10)
+
+        started = time.monotonic()
+        resp = client.get(ADMIN_URL, headers=admin_headers)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 5, f"the dashboard waited {elapsed:.1f}s on storage"
+        assert resp.status_code == 200
+        storage = resp.json()["checks"]["storage"]
+        assert storage["status"] == "error"
+        assert "timed out" in storage["detail"]
+
+
 class TestAdminHealthRedisStates:
     """The Redis check must distinguish 'not configured' (env var absent) from
     'unreachable' (set but connection failed) so the dashboard is actionable."""
