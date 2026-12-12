@@ -175,6 +175,22 @@ def test_a_client_transport_abort_stays_chaos_when_it_carries_its_message():
     assert pull_soak._classify("APIError: worker frame stream went idle") == "fault"
 
 
+def test_a_load_shed_is_capacity_not_a_fault():
+    """S-b's 50 clients over 20 workers: every shed code is the system working.
+
+    ``too_many_concurrent_jobs`` is the per-key concurrency cap (C6b/A5), and
+    the P0 pool fix answers ``503 db_pool_exhausted``. The SDK surfaces the
+    latter's *detail* ("Service is busy — please retry in a moment.") rather
+    than its top-level code, so the message and the code both have to classify;
+    "fault" is reserved for codes the system did not intend to send.
+    """
+    assert pull_soak._classify("too_many_concurrent_jobs") == "capacity"
+    assert pull_soak._classify("db_pool_exhausted") == "capacity"
+    assert (
+        pull_soak._classify("Service is busy — please retry in a moment.") == "capacity"
+    )
+
+
 # ── D2: verification coverage with loss reasons ─────────────────────────────
 
 

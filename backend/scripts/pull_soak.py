@@ -521,6 +521,14 @@ CAPACITY_CODES = {
     # The CDN client's bucket is briefly unavailable while its pool waits; the
     # request is shed with a code and retried, not failed by a defect.
     "rate_limit_unavailable",
+    # The per-key in-flight cap: the client holds more un-settled jobs than the
+    # customer protection allows (S-b's 50 clients share one key).
+    "too_many_concurrent_jobs",
+    # P0: the request's total DB-pool wait was spent; a retryable 503.
+    "db_pool_exhausted",
+    # The SDK reports that 503's detail, not its code, so the detail is the key
+    # the client can see. Same event, same class.
+    "Service is busy — please retry in a moment.",
 }
 FAULT_CODES = {
     "Internal Server Error",
