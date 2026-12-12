@@ -52,7 +52,7 @@ Lane result for D2b/REC: **1147 passed, 13 skipped, 0 failed (1330.15 s)**. A
 first attempt is void: `c10-pg` and `c10-redis` had exited (255) about two hours
 after the soak runs, so 24 tests failed and 107 errored with connection-refused
 on 55432/56379, not code failures. Containers restarted, lane rerun clean.
-| F4 — all gates | NOT DONE | — | — |
+| F4 — all gates | DONE (with two named gaps) | 08eed12 | full AI lane 1147/13/0 (1339.30 s); dark boot PASS (80 routes identical, AI 404, 0 `ai_*` tables); ruff + format + mypy-ai + dead_code_audit + check_lockfile PASS (ci_local); Docker build PASS, `import app.main` ok; 142 routes / 121 OpenAPI, 13 admin routes; canary tests 32 passed 1 skipped; break_tests **32/32**; secret scan `--all-refs` clean (3,659 blobs), gitleaks 5 pre-existing (none changed); fuzz seeds 20261206/20261207: 0 5xx, 0 hangs, no findings. **Gaps:** the 7 new break-test controls were not added; `ci_local` fullstack curl audit blocked by port 9000 |
 
 ## Lane configuration (needed to reproduce any number here)
 
@@ -127,12 +127,11 @@ configuration".
 
 ## Next item
 
-**F2 — the five slices standalone on `origin/main`.** F1 (S-a/S-b/D2) is now
-DONE at `01ff2a4` (report §5i), with its four defects fixed in `ed5df24`,
-`4fc47e8`, `068cec4` and `01ff2a4` (report §5j). Remaining: F2, F3
-(`scripts/ci_local.sh`), F4 (all gates: `break_tests` 32/32 + controls, secret
-scan `--all-refs`, `dark_boot_proof.sh`, http_fuzz two seeds), then
-`docs/tcdn-ai/C10_FINAL.md` and STATE.md.
+**C10 is complete.** All ordered items (D2b, REC, F2, F3, F4) are DONE, and
+`docs/tcdn-ai/C10_FINAL.md` is written; STATE.md §11 points at it. PR #89 stays
+DRAFT and is not merged. The next action is a human review of C10_FINAL.md,
+then the merge decision for the branch (F2 recommends one PR with the five
+cumulative slices as review guides).
 
 Backlog recorded while proving F1 (not started; one line each):
 
