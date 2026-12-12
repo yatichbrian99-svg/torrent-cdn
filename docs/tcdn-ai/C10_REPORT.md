@@ -2970,3 +2970,55 @@ is followed by no `job.settled` — and nothing retries a failed settle before
 the TTL. The fix is small (give the window task a fresh context, and retry a
 stored measurement's settle) but changes settlement behaviour, so it is left
 for a follow-up with its own lane rather than slipped into C10.
+
+## §5m `ci_local.sh` — every step, on isolated containers (F3)
+
+Run: `CI_LOCAL_PG_USER=tcdn CI_LOCAL_PG_PASSWORD=tcdn CI_LOCAL_PG_DB=tcdn
+./scripts/ci_local.sh --infra`, with isolated containers on the ports the CI
+transcription expects (`c10-ci-pg` → 5432/tcdn, `c10-ci-redis` → 6379).
+Full log: `/tmp/c10-evidence/ci-local.log`.
+
+```
+summary: 27 passed, 2 failed, 3 skipped
+
+PASS ruff      Lint backend                           PASS ruff      Lockfiles (runtime)
+PASS ruff      Lockfiles (dev)                        PASS ai-types  Formatting (app/ai + SDK)
+PASS ai-types  Types, non-strict                      PASS secret-scan  changeset
+PASS secret-scan full tree                           PASS tests     Domain guard
+FAIL tests     Run test suite (Postgres + Redis)     PASS tests     Dark-boot lane (flag off)
+PASS static-audit  security headers                  PASS static-audit  SQL injection
+PASS static-audit  dead code audit                   SKIP static-audit  Gitleaks (not installed)
+SKIP sast      Semgrep (not installed)               PASS fuzz      Fuzz to budget
+PASS storage-publicity                               PASS frontend-checks  install/typecheck/test/build/guards
+PASS dependency-audit  pip-audit + npm audit + SBOM PASS container-scan  Build backend image
+SKIP container-scan  Scan image (trivy not installed) FAIL fullstack-audit  stack up + curl audit
+PASS ai-store  Postgres+Redis AI tests (66)          PASS ai-store  AI suite flag on (1147)
+PASS ai-store  Official JS client against a live gateway
+```
+
+**Skip reasons, as the script printed them:** `gitleaks not installed (the
+action supplies it)`, `semgrep not installed (pip install semgrep==1.182.1)`,
+`trivy not installed`. None of the three failed silently.
+
+**`tests` job: 6 failed, 2210 passed, 13 skipped (25:49).** Four are the
+container name: the pull Redis-outage tests stop the Redis container by name
+and, without `TCDN_TEST_REDIS_CONTAINER`, they stop a container that is not the
+one serving the suite ("Redis is still answering after docker stop"). The fifth
+(`test_coordinator_cancellation_records_the_delivery`) failed on a response body
+that was not JSON; its cause is not proven, but it passes with the container
+name set. Re-run of that set with `TCDN_TEST_REDIS_CONTAINER=c10-ci-redis`:
+**7 passed, 1 failed** — only `test_dispatch_delays_are_indistinguishable` still
+fails, with `app.ai.errors.NotFoundError: unknown job` (2 passed, 1 failed in
+that file).
+It passes in the full AI lane (1147 passed, §5i), so the difference is the
+`ci_local` environment for that step, not the product; the cause is **not
+root-caused** and is listed in C10_FINAL.md as open.
+
+**`fullstack-audit` FAIL is a port collision:** `docker compose up postgres
+redis minio` could not bind `127.0.0.1:9000` — `Bind for 127.0.0.1:9000 failed:
+port is already allocated`. The MinIO container of the dev stack owns 9000. The
+step never reached the curl audit; it is recorded as not run, not as a pass.
+
+A first attempt without the 5432/6379 containers is void: every DB lane errored
+with `ConnectionRefusedError` on 5432/6379, because the transcription hardcodes
+those ports. That run was stopped and re-run with the containers above.

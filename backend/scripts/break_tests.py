@@ -80,8 +80,9 @@ MUTATIONS = [
         # operator surface grew (workers, status, kill switch, refunds, API-key
         # creation, verification queue/decision, and their read routes); the
         # mutation still proves the guard is what refuses a client token. Ten to
-        # eleven when the coverage report endpoint was added (C6b/Part 3).
-        "occurrences": 11,
+        # eleven when the coverage report endpoint was added (C6b/Part 3), and
+        # thirteen after C10 added /admin/health and /admin/health/status.
+        "occurrences": 13,
     },
     {
         "control": "a CDN API key cannot spend admin money authority (F-6)",
@@ -356,13 +357,15 @@ MUTATIONS = [
     {
         "control": "a gateway stream cut before the worker receipt is a failure",
         "path": "app/ai/gateway.py",
+        # C10 moved this block one level deeper (12 spaces) when the measurement
+        # path was wrapped; the anchor follows the code, the mutation does not.
         "find": (
-            "        if not receipt:\n"
-            "            # The worker's final frame carries the signed receipt."
+            "            if not receipt:\n"
+            "                # The worker's final frame carries the signed receipt."
         ),
         "replace": (
-            "        if False:\n"
-            "            # The worker's final frame carries the signed receipt."
+            "            if False:\n"
+            "                # The worker's final frame carries the signed receipt."
         ),
         "test": (
             "tests/test_ai_openai_compat.py::TestOfficialClient"
