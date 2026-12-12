@@ -598,3 +598,21 @@ decisions or settings that no commit can make.
 3. Re-run the AI suite and the live journey before trusting any status here.
 4. Do not describe the system as OpenAI-compatible, production-ready, or
    confidential-tier capable until the audit's Phase B items are verified.
+
+## 11. C10 close-out (2026-12-12)
+
+C10 is finished at `08eed12` on `fix/tcdn-ai-phase-a` (PR #89, still DRAFT).
+The one-page result is [C10_FINAL.md](C10_FINAL.md); the evidence is
+[C10_REPORT.md](C10_REPORT.md) §5a–§5m.
+
+* Measured: S-a 30 min (26,046 settled, 0 5xx, holds 0, duplicates 0, ledger
+  PASS), S-b 10 min (7,525 settled), park recovery 14.3/6.5/25.2/7.9 s and S-b
+  not recovered in 600 s, reserved floor 53.0 % vs 48.3 % coverage at 25 clients
+  with an 11-owner pool, the 4 leftover holds released by the real sweep, full
+  AI lane 1147 passed / 13 skipped / 0 failed, `ci_local` 27 passed / 2 failed /
+  3 skipped, break_tests 32/32, fuzz 2 seeds 0 5xx, dark boot PASS.
+* Not measured: S2–S5 standalone lanes (patches do not apply), the full flag-off
+  AI suite at the tip, `ci_local`'s fullstack curl audit (port 9000 busy), and
+  the four launch rows 4.4 / 6.1 / 5.5 / 7.1.
+* No P1 status changed. Backlog and the two money/trust items are listed in
+  C10_FINAL.md.
