@@ -289,14 +289,16 @@ class TestPairing:
         agents = await _two_nodes(ai_env, ai_worker_factory)
         _first, second = list(agents)
         # Same account runs both nodes: one operator cannot verify itself.
+        # C11/B2: with no candidate of a different owner the reason is
+        # ``no_distinct_owner`` -- the design rule, not a capacity problem.
         _own(ai_env, second, "owner-a")
 
         stream, sent = await _run(ai_env, agents)
 
         record = await ai_env.store.get_verification(stream.job_id)
         assert record is not None
-        assert record.status == "no_alternate_node"
-        assert record.reason == "no_alternate_node"
+        assert record.status == "lost_sample"
+        assert record.reason == "no_distinct_owner"
         assert len(sent) == 1  # only the primary ever ran
 
     @pytest.mark.asyncio
