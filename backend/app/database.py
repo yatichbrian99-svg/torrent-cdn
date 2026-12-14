@@ -1,8 +1,9 @@
+import asyncio
 import contextlib
 import logging
 import os
 import time
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 
 import asyncpg
 from redis.asyncio import BlockingConnectionPool, Redis
@@ -254,6 +255,25 @@ last_redis_error: str | None = None
 _pool_wait_deadline: ContextVar[float | None] = ContextVar(
     "db_pool_wait_deadline", default=None
 )
+
+
+def spawn_background(coro, *, name: str | None = None) -> asyncio.Task:
+    """Create a task with a CLEAN context, so it owns its own pool budget.
+
+    ``asyncio.create_task`` copies the caller's context, including the
+    per-request absolute deadline that ``pool_wait_budget`` sets. A task spawned
+    from an HTTP request therefore inherits a deadline that the request has
+    already spent: after its first ``await`` every ``pool.acquire()`` raises
+    ``TimeoutError: db pool wait budget exhausted for this request`` and the
+    work is silently dropped (C10 measured 27 deferred settlements expiring with
+    no measurement and 3 jobs left ``placed`` this way).
+
+    Background work is not part of a request: it must get the per-acquire bound
+    (``db_pool_acquire_timeout``) again, not the request's leftover. A fresh
+    ``Context`` gives every spawned task its own copy, so a later
+    ``pool_wait_budget`` in the caller cannot reach it either.
+    """
+    return asyncio.create_task(coro, context=Context(), name=name)
 
 
 class _TimedPool:

@@ -46,6 +46,7 @@ from tcdn_ai_sdk.protocol import (
     stream_aad,
 )
 
+from ..database import spawn_background
 from . import crypto
 from .chat_templates import render_chat
 from .clock import now_unix
@@ -1254,7 +1255,7 @@ class Gateway:
         """
         if stream.drain_task is not None:
             return
-        stream.drain_task = asyncio.create_task(self._drain_upstream(stream.events))
+        stream.drain_task = spawn_background(self._drain_upstream(stream.events))
         self.coordinator.track_background(stream.drain_task)
 
     async def _drain_upstream(
@@ -1277,7 +1278,7 @@ class Gateway:
         )
         if frames <= 0 and not text:
             return None
-        task = asyncio.create_task(self._write_abandoned(stream, text, frames))
+        task = spawn_background(self._write_abandoned(stream, text, frames))
         self.coordinator.track_background(task)
         return task
 
@@ -1445,7 +1446,7 @@ class Gateway:
         pending = stream.pending_verification
         if pending is None or stream.verification_task is not None:
             return
-        stream.verification_task = asyncio.create_task(self.run_verification(pending))
+        stream.verification_task = spawn_background(self.run_verification(pending))
 
 
 def completion_body(result: GatewayResult) -> dict[str, Any]:

@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from ..database import spawn_background
 from . import crypto
 from .attestation import AttestationService
 from .clock import now_unix
@@ -3455,7 +3456,7 @@ class Coordinator:
         # every way a settled, failed or abandoned job could strand a worker
         # for the reservation TTL (C7/B3).
         await self.pull.release_park_reservation(job_id)
-        task = asyncio.create_task(self._watch_pull_start(job_id))
+        task = spawn_background(self._watch_pull_start(job_id))
         self._pull_watch_tasks.add(task)
         task.add_done_callback(self._pull_watch_tasks.discard)
         return True
@@ -4202,7 +4203,7 @@ class Coordinator:
         it. A process that dies before the window closes leaves the job to the
         TTL sweep, which releases the hold — still zero billed.
         """
-        task = asyncio.create_task(self._settle_unmeasured_later(job_id, window))
+        task = spawn_background(self._settle_unmeasured_later(job_id, window))
         self._background_settles.add(task)
         task.add_done_callback(self._background_settles.discard)
         return task

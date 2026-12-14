@@ -32,7 +32,7 @@ from tcdn_ai_sdk.protocol import (
     encode_frame,
 )
 
-from ..database import get_db_pool, get_redis
+from ..database import get_db_pool, get_redis, spawn_background
 from ..routes.admin import require_admin_jwt
 from ..security import get_client_ip
 from .canary_bank import install_from_path
@@ -352,7 +352,7 @@ async def park_node(
             code="pull_capacity",
             details={"retry_after": 1, "capacity": pull.capacity},
         )
-    task = asyncio.create_task(pull.open_park(node_id, payload.wait_seconds))
+    task = spawn_background(pull.open_park(node_id, payload.wait_seconds))
     try:
         while not task.done():
             if await request.is_disconnected():
