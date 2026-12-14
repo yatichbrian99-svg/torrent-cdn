@@ -431,6 +431,114 @@ MUTATIONS = [
         ),
         "check": ["scripts/sql_injection_audit.py"],
     },
+    # ── C11/B5: seven controls that had no break test ──────────────────────────
+    {
+        # One source is a hint, two engines agreeing is a conviction. A single
+        # source confirming would let one lying engine penalise an honest node.
+        "control": "conviction needs two independent engines",
+        "path": "app/ai/store.py",
+        "find": "        return self.sources >= 2",
+        "replace": "        return self.sources >= 1",
+        "test": (
+            "tests/test_ai_canaries.py::TestCanaryPath"
+            "::test_single_source_failure_never_penalises"
+        ),
+    },
+    {
+        # A fixed period fires a whole sweep at every boundary; jitter spreads
+        # it. The test pins the jitter, so a fixed period must fail.
+        "control": "canary schedule is jittered per node and cycle",
+        "path": "app/ai/routes.py",
+        "find": "    return max(1, int(interval * (1 + jitter_fraction * fraction)))",
+        "replace": "    return max(1, int(interval))",
+        "test": (
+            "tests/test_ai_canary_schedule.py"
+            "::test_the_period_is_jittered_deterministically"
+        ),
+    },
+    {
+        # The floor is what keeps verification capacity from being sold to
+        # customers: without it a busy fleet can verify nothing.
+        "control": "verification lane keeps its reserved slots",
+        "path": "app/ai/service.py",
+        "find": "        return min(free - 1, max(1, math.ceil(free * fraction)))",
+        "replace": "        return 0",
+        "test": (
+            "tests/test_ai_verification_capacity.py"
+            "::test_the_floor_is_a_share_with_a_minimum_and_a_cap"
+        ),
+    },
+    {
+        # Two different executions of one canary are a conflict. Accepting the
+        # second overwrites the first verdict and can launder a failure.
+        "control": "duplicate execution receipt is a conflict",
+        "path": "app/ai/service.py",
+        "find": (
+            "        if run.output_sha256 is not None:\n"
+            "            if not crypto.constant_time_eq(run.output_sha256, digest):"
+        ),
+        "replace": (
+            "        if run.output_sha256 is not None:\n"
+            "            if False:"
+        ),
+        "test": (
+            "tests/test_ai_adversary_c8.py::TestCanaryAttacks"
+            "::test_x1_replaying_a_different_answer_is_refused"
+        ),
+    },
+    {
+        # An aborted stream must still be measured for the frames it delivered,
+        # otherwise a disconnect is free tokens. The abort path writes its own
+        # count -- with 0 the test that reads the delivery must fail.
+        "control": "aborted gateway stream still measures its frames",
+        "path": "app/ai/gateway.py",
+        "find": "                    completion_tokens=max(frames, estimate_tokens(text)),",
+        "replace": "                    completion_tokens=0,",
+        "test": (
+            "tests/test_ai_gateway_stalled_reader.py"
+            "::test_a_client_that_stops_reading_is_measured_and_released"
+        ),
+    },
+    {
+        # A spent budget that queues again is the unbounded stacking the limit
+        # exists to stop; it must fail instead.
+        "control": "spent pool budget fails fast",
+        "path": "app/database.py",
+        "find": (
+            "                if remaining <= 0:\n"
+            "                    # The request already spent its whole wait budget. Queueing\n"
+            "                    # again is exactly the unbounded stacking this prevents, so\n"
+            "                    # fail now; main.py turns this into a 503 + Retry-After.\n"
+            '                    raise TimeoutError("db pool wait budget exhausted for this request")'
+        ),
+        "replace": (
+            "                if remaining <= 0:\n"
+            "                    kwargs[\"timeout\"] = 0.001\n"
+        ),
+        "test": (
+            "tests/test_db_pool_budget.py::TestOneWaitBudgetPerRequest"
+            "::test_a_spent_budget_raises_immediately_instead_of_queueing_again"
+        ),
+    },
+    {
+        # The response is built from the model's own fields; a direct **result
+        # turned every multi-owner comparison into a 500 (C10/S-a: 52 of 52).
+        "control": "verification receipt response never 500s on diagnostics",
+        "path": "app/ai/service.py",
+        "find": (
+            "                return VerificationReceiptResponse(\n"
+            "                    status=str(result.get(\"status\") or \"unknown\"),"
+        ),
+        "replace": (
+            "                return VerificationReceiptResponse(**result)\n"
+            "                return VerificationReceiptResponse(  # noqa: unreachable\n"
+            "                    status=str(result.get(\"status\") or \"unknown\"),"
+        ),
+        "test": (
+            "tests/test_ai_verification_receipt_route.py"
+            "::test_a_comparison_shape_with_extra_keys_does_not_500_the_route"
+        ),
+    },
 ]
 
 
@@ -464,11 +572,18 @@ def tail(proc: subprocess.CompletedProcess, lines: int = 6) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default="")
+    parser.add_argument(
+        "--only",
+        default="",
+        help="run only the controls whose name contains this text",
+    )
     args = parser.parse_args()
 
     results = []
     unproven = 0
     for mutation in MUTATIONS:
+        if args.only and args.only not in mutation["control"]:
+            continue
         path = ROOT / mutation["path"]
         original = path.read_text()
         original_hash = hashlib.sha256(original.encode()).hexdigest()
