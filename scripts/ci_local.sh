@@ -198,11 +198,17 @@ if wants tests; then
   step "Domain guard (dead host + apex URLs)" \
     bash -c "cd '$BACKEND' && bash scripts/check_domains.sh"
   if [ "$WITH_INFRA" = "1" ]; then
+    # C11/B4: the Redis-outage tests stop a container BY NAME. On the runner
+    # that name is the service container `redis`; locally it is whatever the
+    # isolated container is called, so allow the override instead of letting
+    # the tests stop a container that is not serving them ("Redis is still
+    # answering after docker stop").
     step "Run test suite (with Postgres + Redis lanes)" \
       bash -c "cd '$BACKEND' && \
         DATABASE_URL='postgresql://tcdn:tcdn@127.0.0.1:5432/tcdn' \
         TEST_POSTGRES_URL='postgresql://tcdn:tcdn@127.0.0.1:5432/tcdn' \
         TEST_REDIS_URL='redis://127.0.0.1:6379/0' \
+        TCDN_TEST_REDIS_CONTAINER='${CI_LOCAL_REDIS_CONTAINER:-redis}' \
         JWT_SECRET='ci-test-secret-that-is-at-least-32-chars!!' \
         APP_ENV=development ENABLE_TCDN_AI=true \
         '$PY' -m pytest -q -p no:cacheprovider"
@@ -327,6 +333,17 @@ fi
 # production mode, waits for /health, runs the curl audit, then `compose down -v`.
 # It needs :5432/:6379/:9000 free, so a dev stack on those ports must be stopped
 # first; the teardown below removes only this compose project's volumes.
+# C11/B4: the workflow's ports may be taken on this machine (the dev stack owns
+# :9000). ``CI_LOCAL_COMPOSE_ARGS`` lets a run point at an override file and a
+# separate project without editing docker-compose.yml.
+compose() {
+  local -a extra=()
+  if [ -n "${CI_LOCAL_COMPOSE_ARGS:-}" ]; then
+    read -r -a extra <<<"${CI_LOCAL_COMPOSE_ARGS}"
+  fi
+  docker compose "${extra[@]}" "$@"
+}
+
 run_fullstack() {
   cd "$ROOT" || return 1
   export JWT_SECRET='ci-test-secret-that-is-at-least-32-chars!!'
@@ -334,40 +351,41 @@ run_fullstack() {
   export MINIO_ROOT_USER='ci-test-minio-user'
   export MINIO_ROOT_PASSWORD='ci-test-minio-password'
   export MEDIAMTX_HOOK_SECRET='ci-test-hook-secret'
+  local api_port="${CI_LOCAL_API_PORT:-8000}"
 
-  docker compose up -d postgres redis minio || return 1
+  compose up -d postgres redis minio || return 1
   local status=0
   for _ in $(seq 1 30); do
-    status=$(docker compose ps --format '{{.Status}}' | grep -c 'healthy' || true)
+    status=$(compose ps --format '{{.Status}}' | grep -c 'healthy' || true)
     [ "$status" -ge 3 ] && break
     sleep 3
   done
   if [ "$status" -lt 3 ]; then
     echo "Infrastructure never became healthy ($status/3) — aborting"
-    docker compose ps
+    compose ps
     return 1
   fi
 
-  docker compose build backend || return 1
+  compose build backend || return 1
   APP_ENV=production APP_URL='https://ci.torrentcdn.invalid' \
   TRUSTED_HOSTS='localhost,127.0.0.1,testserver,ci.torrentcdn.invalid' \
-    docker compose up -d backend || return 1
+    compose up -d backend || return 1
   local code=000
   for _ in $(seq 1 30); do
-    code=$(curl -so /dev/null -w '%{http_code}' http://localhost:8000/health 2>/dev/null || echo 000)
+    code=$(curl -so /dev/null -w '%{http_code}' "http://localhost:${api_port}/health" 2>/dev/null || echo 000)
     [ "$code" = "200" ] && break
     sleep 3
   done
   if [ "$code" != "200" ]; then
-    echo "Backend never became healthy on :8000"
-    docker compose logs backend --tail 40 2>&1
-    docker compose down -v >/dev/null 2>&1
+    echo "Backend never became healthy on :${api_port}"
+    compose logs backend --tail 40 2>&1
+    compose down -v >/dev/null 2>&1
     return 1
   fi
 
   local rc=0
-  API_URL="http://localhost:8000" bash backend/scripts/curl_audit.sh || rc=$?
-  docker compose down -v >/dev/null 2>&1
+  API_URL="http://localhost:${api_port}" bash backend/scripts/curl_audit.sh || rc=$?
+  compose down -v >/dev/null 2>&1
   return $rc
 }
 
