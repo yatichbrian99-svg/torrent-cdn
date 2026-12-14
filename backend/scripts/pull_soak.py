@@ -1543,22 +1543,27 @@ def park_recovery(
     workers: int,
     kinds: tuple[str, ...] = CHAOS_KINDS,
 ) -> list[dict[str, Any]]:
-    """Seconds from each chaos event until 90 % of the living fleet is parked.
+    """Seconds from each chaos event until the living fleet is serving again.
 
-    Recovery is measured against the fleet that is alive *at that moment*, not
-    against whatever level happened to be parked just before the event:
-    ``parked >= ceil(0.9 * (workers - worker_kills so far))``. The earlier
-    definition (back to the pre-event level) made the number depend on how busy
-    the fleet was when chaos struck — a pre-event level of 18/20 needed a lull
-    to be re-reached (a 137.5 s "recovery" in S-a) while a pre-event level of
-    11/20 reported 45.5 s without the fleet ever getting healthy (S-b). Alive
-    workers fall with every kill, so the target follows the fleet down.
+    C11/B3: recovery is ``placeable OR busy >= 90 % of alive``, where alive is
+    ``workers - worker_kills so far`` and a pull worker is either parked (a free
+    slot, i.e. placeable) or busy with a job. Measured against the fleet alive
+    *at that moment*, so a kill lowers the target with the fleet.
+
+    Two numbers are reported for every event, because at 2.5x oversubscription
+    they answer different questions:
+
+    * ``recovered`` / ``seconds`` — liveness: the workers are working or free
+      again, not stuck in a half-dead state. ``busy`` is derived as
+      ``alive - parked`` because the sampler reads the park count only; a worker
+      that is neither parked nor busy would show up here.
+    * ``parked_recovered`` / ``parked_seconds`` — idle capacity: 90 % of the
+      fleet parked. S-b at 50 clients cannot satisfy this while customers use
+      the fleet, so it says False by design rather than after 45.5 s of a busy
+      fleet (the C10 definition) or 137.5 s of a lull (the one before it).
 
     The interval is event-to-recovery: only samples strictly after the event can
-    satisfy it, so a dip that shows up late cannot shrink the number. A run that
-    never reaches the target says ``recovered: False`` rather than measuring a
-    level that was never reached. ``pre_parks`` is kept as context, not as the
-    reference level.
+    satisfy it. ``pre_parks`` is kept as context, not as the reference level.
     """
     ordered = sorted(
         (sample for sample in samples if sample.parks is not None),
@@ -1583,21 +1588,42 @@ def park_recovery(
         alive_at_event = max(1, int(workers) - kills_at_event)
         target_at_event = math.ceil(0.9 * alive_at_event)
 
-        def recovered(sample: Sample) -> bool:
+        def split(sample: Sample) -> tuple[int, int, int]:
             alive = max(1, int(workers) - sum(1 for k in kill_times if k <= sample.at))
-            return int(sample.parks or 0) >= math.ceil(0.9 * alive)
+            parked = max(0, min(alive, int(sample.parks or 0)))
+            busy = max(0, alive - parked)
+            return alive, parked, busy
+
+        def recovered(sample: Sample) -> bool:
+            alive, parked, busy = split(sample)
+            return parked + busy >= math.ceil(0.9 * alive)
+
+        def parked_recovered(sample: Sample) -> bool:
+            alive, parked, _busy = split(sample)
+            return parked >= math.ceil(0.9 * alive)
 
         after = [sample for sample in ordered if sample.at > at and recovered(sample)]
+        parked_after = [
+            sample for sample in ordered if sample.at > at and parked_recovered(sample)
+        ]
         rows.append(
             {
                 "kind": kind,
                 "at": at,
                 "pre_parks": pre,
                 "alive_workers": alive_at_event,
+                "target_placeable": target_at_event,
                 "target_parks": target_at_event,
                 "recovered_at": round(after[0].at, 1) if after else None,
                 "seconds": round(after[0].at - at, 1) if after else None,
                 "recovered": bool(after),
+                "parked_recovered_at": (
+                    round(parked_after[0].at, 1) if parked_after else None
+                ),
+                "parked_seconds": (
+                    round(parked_after[0].at - at, 1) if parked_after else None
+                ),
+                "parked_recovered": bool(parked_after),
             }
         )
     return rows
@@ -2113,9 +2139,12 @@ def _summary(report: dict[str, Any]) -> str:
         for row in recuries:
             lines.append(
                 f"  {row['kind']} at {row['at']}s: pre={row['pre_parks']} "
-                f"alive={row['alive_workers']} target={row['target_parks']} "
+                f"alive={row['alive_workers']} target={row['target_placeable']} "
                 f"recovered_at={row['recovered_at']} "
-                f"seconds={row['seconds']} recovered={row['recovered']}"
+                f"seconds={row['seconds']} recovered={row['recovered']} "
+                f"| parked_recovered_at={row['parked_recovered_at']} "
+                f"parked_seconds={row['parked_seconds']} "
+                f"parked_recovered={row['parked_recovered']}"
             )
     else:
         lines.append("parks recovery per chaos event: no chaos events")

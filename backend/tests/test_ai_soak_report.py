@@ -245,10 +245,17 @@ def test_park_recovery_times_each_chaos_event():
             "at": 6.0,
             "pre_parks": 20,
             "alive_workers": 19,
+            "target_placeable": 18,
             "target_parks": 18,
-            "recovered_at": 20.0,
-            "seconds": 14.0,
+            # Liveness: the first sample after the event is serving again
+            # (3 parked + 16 busy = 19 alive).
+            "recovered_at": 10.0,
+            "seconds": 4.0,
             "recovered": True,
+            # Idle capacity needs 18 parked and gets there at 20 s.
+            "parked_recovered_at": 20.0,
+            "parked_seconds": 14.0,
+            "parked_recovered": True,
         }
     ]
 
@@ -260,39 +267,45 @@ def test_park_recovery_measures_from_the_event_not_from_the_first_dip():
     rows = pull_soak.park_recovery(events, samples, workers=5)
     assert rows[0]["pre_parks"] == 5
     assert rows[0]["target_parks"] == 5  # ceil(0.9 * 5)
-    assert rows[0]["recovered_at"] == 30.0
-    assert rows[0]["seconds"] == 17.5
+    # First sample after 12.5 is at 20 (1 parked + 4 busy): alive again.
+    assert rows[0]["recovered_at"] == 20.0
+    assert rows[0]["seconds"] == 7.5
+    # Idle capacity returns at 30 s.
+    assert rows[0]["parked_recovered_at"] == 30.0
+    assert rows[0]["parked_seconds"] == 17.5
 
 
-def test_park_recovery_says_not_recovered_when_the_count_never_returns():
-    # 20 workers need 18 parked; the fleet never gets there, so the run must
-    # say so instead of inventing a recovery from whatever it was doing.
+def test_park_recovery_reports_liveness_and_idle_capacity_separately():
+    """S-b in miniature: 50 clients keep the fleet busy, so parks never return.
+
+    Liveness (placeable or busy) is satisfied on the first sample after the
+    event because every alive worker is doing something; idle capacity (90 %
+    parked) never is. Reporting only one number made a saturated fleet look
+    either recovered at 45.5 s (C10) or stuck for 600 s.
+    """
     samples = [_sample(0, 6), _sample(10, 6), _sample(20, 2), _sample(30, 3)]
     events = [{"kind": "coordinator_restart", "at": 12.0}]
     rows = pull_soak.park_recovery(events, samples, workers=20)
-    assert rows[0]["recovered"] is False
-    assert rows[0]["seconds"] is None
-    assert rows[0]["recovered_at"] is None
+    assert rows[0]["recovered"] is True
+    assert rows[0]["seconds"] == 8.0
+    assert rows[0]["parked_recovered"] is False
+    assert rows[0]["parked_seconds"] is None
 
 
-def test_park_recovery_does_not_accept_a_low_pre_event_level():
-    """The S-b artefact: pre=11/20 is not healthy, so 11 parked is not recovery.
-
-    The old definition returned to the pre-event level, which made a busy fleet
-    look recovered at 45.5 s. Under the 90 %-of-alive rule the run has to park
-    18 of the 19 living workers, and a fleet that never does is not recovered.
-    """
+def test_park_recovery_does_not_call_a_busy_fleet_parked():
+    """The S-b artefact: pre=11/20 is not healthy idle capacity."""
     samples = [_sample(0, 11), _sample(10, 11), _sample(20, 9), _sample(30, 11)]
     events = [{"kind": "coordinator_restart", "at": 5.0}]
     rows = pull_soak.park_recovery(events, samples, workers=20)
     assert rows[0]["pre_parks"] == 11
     assert rows[0]["alive_workers"] == 20
     assert rows[0]["target_parks"] == 18
-    # The old definition returned to 11 at 30 s and called that recovery; the
-    # 90 %-of-alive rule does not, because 11 of 20 parked is not a healthy
-    # fleet. This is the S-b 45.5 s artefact in miniature.
-    assert rows[0]["recovered"] is False
-    assert rows[0]["seconds"] is None
+    # The old definition returned to 11 at 30 s and called that recovery; 11 of
+    # 20 parked is not idle capacity.
+    assert rows[0]["parked_recovered"] is False
+    assert rows[0]["parked_seconds"] is None
+    # Workers were serving the whole time, so the fleet was alive.
+    assert rows[0]["recovered"] is True
 
 
 def test_park_recovery_target_follows_the_workers_left_alive():
@@ -306,10 +319,13 @@ def test_park_recovery_target_follows_the_workers_left_alive():
     assert rows[0]["alive_workers"] == 9
     assert rows[0]["target_parks"] == 9  # ceil(0.9 * 9)
     assert rows[0]["recovered_at"] == 10.0
+    assert rows[0]["parked_recovered_at"] == 10.0
     assert rows[1]["alive_workers"] == 9
     assert rows[1]["target_parks"] == 9
-    assert rows[1]["recovered_at"] == 30.0
-    assert rows[1]["seconds"] == 18.0
+    assert rows[1]["recovered_at"] == 20.0
+    assert rows[1]["seconds"] == 8.0
+    assert rows[1]["parked_recovered_at"] == 30.0
+    assert rows[1]["parked_seconds"] == 18.0
 
 
 def test_park_recovery_skips_events_with_no_sample_before_them():
