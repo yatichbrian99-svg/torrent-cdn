@@ -223,10 +223,15 @@ class TestVerificationRefusals:
         await gateway.complete(ai_env.auth, stream)
         record = await ai_env.store.get_verification(stream.job_id)
         assert record is not None
-        assert record.status == "no_alternate_node"
+        # C11/B2: one operator means no distinct owner, not a busy slot. The
+        # label this replaced (``no_alternate_node``) hid that in C10's D2 runs.
+        assert record.status == "lost_sample"
+        assert record.reason == "no_distinct_owner"
         assert stream.verification_task is None
         events = [entry["event"] for entry in ai_env.store.audit_log]
         assert "job.verification_skipped" in events
+        skip = [e for e in ai_env.store.audit_log if e["event"] == "job.verification_skipped"][-1]
+        assert skip["detail"]["reason"] == "no_distinct_owner"
 
     @pytest.mark.asyncio
     async def test_daily_cap_stops_dispatch(self, ai_env, ai_worker_factory):

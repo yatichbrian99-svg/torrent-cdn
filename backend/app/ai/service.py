@@ -1021,6 +1021,16 @@ class Coordinator:
         blocked_reason = ""
         verification_job_id = uuid.uuid4().hex
         parked_before = sum(1 for candidate in candidates if candidate.parked)
+        # C11/B2: tell "this fleet has no second owner" apart from "the second
+        # owner had no free slot". A single-operator fleet cannot verify by
+        # design, and reporting that as a slot problem sent C10's D2
+        # investigation after the reserved floor instead of the owner rule.
+        primary_owner = primary_node.owner_id
+        has_distinct_owner = any(
+            candidate.node_id != primary_node.node_id
+            and (not primary_owner or candidate.owner_id != primary_owner)
+            for candidate in candidates
+        )
         candidates = await self._verification_candidates(candidates)
         busy_slots = parked_before - sum(
             1 for candidate in candidates if candidate.parked
@@ -1039,6 +1049,15 @@ class Coordinator:
                     ),
                 )
             except NoEligibleWorker:
+                if not has_distinct_owner:
+                    status = "lost_sample"
+                    reason = "no_distinct_owner"
+                elif tried or busy_slots:
+                    status = "lost_sample"
+                    reason = blocked_reason or "verification_slot_busy"
+                else:
+                    status = "no_alternate_node"
+                    reason = "no_alternate_node"
                 await self.store.save_verification(
                     VerificationRecord(
                         job_id=job_id,
@@ -1046,13 +1065,9 @@ class Coordinator:
                         primary_node_id=primary_node.node_id,
                         verification_job_id=verification_job_id,
                         verification_node_id="",
-                        status="lost_sample"
-                        if (tried or busy_slots)
-                        else "no_alternate_node",
+                        status=status,
                         outcome="not_sampled",
-                        reason=(blocked_reason or "verification_slot_busy")
-                        if (tried or busy_slots)
-                        else "no_alternate_node",
+                        reason=reason,
                         created_at=now,
                     )
                 )
@@ -1060,12 +1075,7 @@ class Coordinator:
                     "job.verification_skipped",
                     actor=account_id,
                     subject=job_id,
-                    detail={
-                        "reason": (blocked_reason or "verification_slot_busy")
-                        if (tried or busy_slots)
-                        else "no_alternate_node",
-                        "model": request.model,
-                    },
+                    detail={"reason": reason, "model": request.model},
                 )
                 return
 

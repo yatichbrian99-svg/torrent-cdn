@@ -660,7 +660,7 @@ async def verification_coverage(
 
     C6b/Part 3: coverage is completed / sampled; its complement is a lost
     sample with the reason it was lost. A single-operator fleet is expected to
-    report ``no_alternate_node`` for every sample: no different-owner node
+    report ``no_distinct_owner`` for every sample: no different-owner node
     exists, and the design refuses to fall back to same-owner pairing.
     """
     return {
@@ -668,7 +668,9 @@ async def verification_coverage(
         "pairing": "distinct_owner_or_lost_sample",
         "note": (
             "A single-operator fleet cannot be verified: samples become "
-            "no_alternate_node rather than pairing two nodes of one owner."
+            "no_distinct_owner rather than pairing two nodes of one owner, and "
+            "no_alternate_node only when a second owner exists but no node of "
+            "it is eligible."
         ),
     }
 
