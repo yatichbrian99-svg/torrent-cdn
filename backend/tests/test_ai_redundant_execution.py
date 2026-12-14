@@ -230,7 +230,11 @@ class TestVerificationRefusals:
         assert stream.verification_task is None
         events = [entry["event"] for entry in ai_env.store.audit_log]
         assert "job.verification_skipped" in events
-        skip = [e for e in ai_env.store.audit_log if e["event"] == "job.verification_skipped"][-1]
+        skip = [
+            e
+            for e in ai_env.store.audit_log
+            if e["event"] == "job.verification_skipped"
+        ][-1]
         assert skip["detail"]["reason"] == "no_distinct_owner"
 
     @pytest.mark.asyncio

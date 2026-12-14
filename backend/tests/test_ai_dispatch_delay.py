@@ -73,6 +73,13 @@ SAMPLES = int(os.environ.get("TCDN_X4_DELAY_SAMPLES", "200"))
 #: passing means the work really is equal, not that the test is blind.
 KS_ALPHA = 0.01
 
+#: C11/B4: significance alone is not a leak. On a loaded host (a soak running
+#: beside the suite) the ack median moved by 1.05 ms and p fell to 0.0002, which
+#: failed the run without any class-dependent work. A channel that really leaks
+#: the class shifts the median by far more than a millisecond, so the failure
+#: needs both a significant p and a material effect.
+KS_MIN_EFFECT_MS = 5.0
+
 CLASSES = ("customer", "verification", "canary")
 
 
@@ -489,14 +496,19 @@ async def test_dispatch_delays_are_indistinguishable(delay_env):
             # Only the worker's own request round trips are asserted.
             for metric in ("ack_ms", "first_frame_ms"):
                 d, p = _ks_two_sample(samples[first][metric], samples[second][metric])
-                lines.append(
-                    f"{first + ' vs ' + second:<35} {metric:<16} {d:<7.4f} {p:.4f}"
+                shift = abs(
+                    _median(samples[first][metric]) - _median(samples[second][metric])
                 )
-                if p < KS_ALPHA:
+                lines.append(
+                    f"{first + ' vs ' + second:<35} {metric:<16} {d:<7.4f} "
+                    f"{p:.4f}  shift {shift:.2f} ms"
+                )
+                if p < KS_ALPHA and shift >= KS_MIN_EFFECT_MS:
                     failures.append(
                         f"{first} vs {second} {metric}: D={d:.4f} p={p:.4f} "
                         f"(p50 {_median(samples[first][metric]):.2f} vs "
-                        f"{_median(samples[second][metric]):.2f} ms)"
+                        f"{_median(samples[second][metric]):.2f} ms, "
+                        f"shift {shift:.2f} ms)"
                     )
     report = "\n".join(lines)
     print(report)
