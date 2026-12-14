@@ -102,3 +102,12 @@ would be red at that intermediate point.
 Not measured: AI-suite lanes for S2–S5 (their patches do not apply), and the
 full flag-off suite at the tip (only the nine-test selection was run against
 it). Both are stated as not run rather than claimed.
+
+## C11 — the recommendation stands, with the review guide
+
+C11 accepted the recommendation above: **one PR, five cumulative review-guide
+diffs**, no re-cut. `docs/tcdn-ai/REVIEW_GUIDE.md` is the reviewer's entry point
+(order, security-critical functions, exact reproduction commands). The slice
+ranges are unchanged; S5 now also contains the C11 commits (background pool
+budget, `no_distinct_owner`, the recovery definition, seven break-test controls,
+the ci_local container/port fixes).

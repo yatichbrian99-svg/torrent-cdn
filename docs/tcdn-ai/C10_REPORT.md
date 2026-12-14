@@ -3022,3 +3022,61 @@ step never reached the curl audit; it is recorded as not run, not as a pass.
 A first attempt without the 5432/6379 containers is void: every DB lane errored
 with `ConnectionRefusedError` on 5432/6379, because the transcription hardcodes
 those ports. That run was stopped and re-run with the containers above.
+
+## §C11 closure (Phase C11)
+
+### B1 — a background task no longer inherits a spent pool budget
+
+`db_pool_acquire_timeout` is enforced through `ContextVar` `_pool_wait_deadline`.
+A task created by `asyncio.create_task` inside a request copies the caller's
+context, so its first query saw `remaining <= 0` and raised
+`db pool wait budget exhausted for this request`. That is how a deferred
+settlement close (window 600 s after the request) could never run.
+
+`app/database.py` now exports `spawn_background(coro, *, name=None)`, which
+starts the task in `contextvars.Context()` — no deadline — and keeps a strong
+reference so it cannot be garbage-collected mid-flight. Six request-side spawns
+use it: `service.py` `_watch_pull_start`, `_settle_unmeasured_after_window`;
+`gateway.py` `_drain_upstream`, `_write_abandoned`, `run_verification`;
+`routes.py` `open_park`. Server-lifetime loops and `asyncio.to_thread` calls do
+not carry a request deadline and are unchanged (audit list in `C10_PROGRESS.md`).
+
+Proof: `tests/test_ai_background_budget.py` (3 tests; the negative control shows
+a plain `create_task` still fails with the exhausted budget) and
+`tests/test_ai_deferred_close_deadline.py` — 50 deferred closes across two
+coordinator instances sharing one pool-bound store, request budget exhausted, no
+sweep, 1 passed in 3.13 s.
+
+### B2 — a lost sample with no distinct owner is not "slot busy"
+
+`_schedule_verification` computed `has_distinct_owner` before choosing
+candidates and now labels `NoEligibleWorker` in three cases: `no_distinct_owner`
+(no candidate with a different owner — a single-operator fleet), `no_alternate_node`
+(other owners exist but no node of theirs is eligible), and the tried/busy path
+(`verification_slot_busy`). A single-operator fleet is unverifiable by design.
+
+### B3 — recovery is liveness; idle capacity is reported separately
+
+`park_recovery` reports two numbers per chaos event, both against the fleet alive
+at that moment (`workers - worker_kills so far`):
+
+* `recovered`/`seconds` — `placeable or busy >= 90 % of alive`. An alive worker
+  is parked or busy, so this is a liveness bound: a stuck worker is neither.
+* `parked_recovered`/`parked_seconds` — `parked >= 90 % of alive`, idle capacity.
+
+S-b at 50 clients on 20 workers cannot reach the second number while customers
+use the fleet; C10 read it as "not recovered in 600 s".
+
+### B6 — pre-existing gitleaks findings
+
+Scanned with gitleaks 8.28.0 installed into `~/.local/bin` (no sudo):
+`gitleaks git --log-opts=--all`, 4 findings on reachable refs plus one in a
+dangling commit. No value is reproduced here.
+
+| path:line | rule | introducing commit | classification |
+| --- | --- | --- | --- |
+| `backend/tests/test_ai_injection_boundary.py:168` | generic-api-key (12 chars) | `e74d78b3` 2026-12-02 | test fixture — a placeholder key the injection test sends as hostile input |
+| `backend/tests/test_mail_inbound.py:28` | generic-api-key (35 chars) | `ee356bb1` 2026-11-29 | test fixture on `paused/mail-improvmx-clean`, not in this PR |
+| `backend/tests/test_mail_inbound.py:28` | generic-api-key (35 chars) | `7591958a` (rewrite of the same file) | duplicate of the row above |
+| `deploy/mailflare/.credentials:4` | generic-api-key (32 chars) | `8a94346a` — a `git stash` commit ("untracked files on main"); the file is also untracked in the shared tree | **unknown** — never on `main` or this branch; list for owner rotation, do not rewrite history |
+| `gitleaks-pr-comment-test.txt:6` | github-pat | `c7c9a17` 2026-08-02, dangling (branch deleted) | test fixture, unreachable from any ref |

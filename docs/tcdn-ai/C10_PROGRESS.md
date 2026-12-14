@@ -271,3 +271,20 @@ follow-up 55c32e9 re-ran the suite: 18 pass, 0 fail, 4 skipping, **ZAP pass
 
 `gh pr checks 89`: 18 pass, 0 fail, 4 skipping (the live-only lanes),
 `tests` pass (2m52s), ZAP pass (19m29s) — no pending checks left.
+
+## C11 closure — progress
+
+Worktree `.worktrees/c11`, detached from `10997b7` (PR #89 tip). The shared
+tree keeps its five uncommitted files untouched; `git grep movie_preload HEAD`
+is 0 and every changed hunk there is additive over literals absent from HEAD, so
+none of it can appear in `origin/main...HEAD`.
+
+| item | state | evidence |
+| --- | --- | --- |
+| B1 background pool deadline | fixed, tests pass | `af49424`, `tests/test_ai_background_budget.py` (3), `tests/test_ai_deferred_close_deadline.py` (50 deferred closes) |
+| B2 loss reason `no_distinct_owner` | fixed, test updated | `fc94e2f`, `tests/test_ai_redundant_execution.py` |
+| B3 recovery = placeable-or-busy, parked separate | fixed, tests pass | `e76d826`, `tests/test_ai_soak_report.py` (19 passed) |
+| B4 ci_local `TCDN_TEST_REDIS_CONTAINER` + compose/port overrides | in tree | `scripts/ci_local.sh` |
+| B5 seven new break-test controls | in tree, run pending | `backend/scripts/break_tests.py` |
+| B6 gitleaks classification | measured | 4 findings on all refs + 1 dangling commit; see C10_REPORT §B6 |
+| B7 review guide | pending | |
