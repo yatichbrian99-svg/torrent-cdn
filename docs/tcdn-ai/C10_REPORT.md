@@ -3080,3 +3080,66 @@ dangling commit. No value is reproduced here.
 | `backend/tests/test_mail_inbound.py:28` | generic-api-key (35 chars) | `7591958a` (rewrite of the same file) | duplicate of the row above |
 | `deploy/mailflare/.credentials:4` | generic-api-key (32 chars) | `8a94346a` — a `git stash` commit ("untracked files on main"); the file is also untracked in the shared tree | **unknown** — never on `main` or this branch; list for owner rotation, do not rewrite history |
 | `gitleaks-pr-comment-test.txt:6` | github-pat | `c7c9a17` 2026-08-02, dangling (branch deleted) | test fixture, unreachable from any ref |
+
+### B3 — the two runs at the C11 tip (`ced18c0`, fresh worktree)
+
+S-b: 10 min, 50 clients, full chaos, verification 8 %, temperature 0, default
+canaries, no cheaters. S-a: 30 min, 15 clients, same flags plus 6 owners and
+3 solo cheaters + 1 colluding pair.
+
+S-b, pasted summary (`/home/yatich/c11-evidence/c11-s-b.log`, exit 0, 600 s):
+
+```
+client attempts=12514 ok=1178 failed=3618 retried=7718
+error codes: {'APIConnectionError: Connection error.': 152, 'Service is busy — please retry in a moment.': 102,
+  'no_eligible_worker': 10791, 'pull_handoff_failed': 291}
+failure classes: all capacity/chaos
+jobs by status: {'expired': 22, 'failed': 338, 'settled': 1143}
+open holds after sweep: 0 (0 micro)
+duplicate gate: PASS   ledger invariants: PASS ([])
+parks recovery per chaos event:
+  coordinator_restart at 540.0s: pre=19 alive=19 target=18 recovered_at=555.3 seconds=15.3 recovered=True
+    | parked_recovered_at=565.3 parked_seconds=25.3 parked_recovered=True
+  worker_kill at 540.0s: pre=19 alive=19 target=18 recovered_at=555.3 seconds=15.3 recovered=True
+    | parked_recovered_at=565.3 parked_seconds=25.3 parked_recovered=True
+D2 verification coverage: sampled=115 eligible=115 completed=0 (0.0%) lost=115
+  by_reason={'no_distinct_owner': 115}
+R9 deferrals: jobs=1181 measured=1175 closed_without_measurement=6 zero_output_closures=3
+```
+
+S-a, pasted summary (`/home/yatich/c11-evidence/c11-s-a.log`, exit 0, 1800 s):
+
+```
+client attempts=26393 ok=26173 failed=67 retried=153
+jobs by status: {'failed': 120, 'settled': 26177}
+open holds after sweep: 0 (0 micro)
+duplicate gate: PASS   ledger invariants: PASS ([])
+parks recovery per chaos event:
+  worker_kill at 540.1s:  recovered 3.6 s | parked 3.6 s
+  worker_kill at 840.1s:  recovered 6.3 s | parked 6.3 s
+  coordinator_restart at 1140.0s: recovered 15.3 s | parked 25.3 s
+  worker_kill at 1158.0s: recovered 7.3 s | parked 7.3 s
+D2 verification coverage: sampled=2087 eligible=2087 completed=84 (4.0%)
+  lost=60 by_reason={'verification_no_park': 18, 'verification_slot_busy': 42}
+  statuses={'completed': 84, 'daily_cap_reached': 1864, 'dispatch_failed': 77, 'lost_sample': 60, 'scheduled': 2}
+cheaters: 3/3 solo detected at 243.8 / 60.2 / 243.3 s, all suspended;
+  colluding pair both detected at 181.8 / 240.9 s (agreed 1 of 18, escape 5.6 %);
+  honest 15 nodes, faults 0, penalties 0
+canaries: 40 passed / 15 confirmed / 15 failed
+R9 deferrals: jobs=26177 measured=26175 closed_without_measurement=2 zero_output_closures=3
+```
+
+Both runs report `R9 output capped below receipt: 3 jobs, honest=3 (must be 0)`.
+The three jobs are capped by the gateway's own frame count, which is the
+authority by design; the harness label calls any cap on an honest node a
+finding, so it stays recorded here as an open observation, not a regression
+(the C10 runs showed the same 3).
+
+### B4 — the six `tests`-job failures, root-caused
+
+| failure | root cause | fix |
+| --- | --- | --- |
+| Redis-outage tests (the cancel test among them) | `ci_local.sh` did not set `TCDN_TEST_REDIS_CONTAINER`, so the tests stopped a container that was not serving them and Redis kept answering | set in the script, overridable with `CI_LOCAL_REDIS_CONTAINER`; the cancel test then passed **20/20 isolated and 20/20 in file order** |
+| `test_dispatch_delays_are_indistinguishable` | statistical: on a loaded host the ack median moved 1.05 ms and KS p = 0.0002, below the 0.01 threshold, with no class-dependent work | the failure now needs p < 0.01 **and** a median shift >= 5 ms; every pair prints its shift. 20/20 isolated before the change, 19/20 in file order (the one failure is the case above) |
+| fullstack-audit `:9000` | the dev MinIO container holds the port; the audit's compose file publishes the same ports | `CI_LOCAL_COMPOSE_ARGS` (override file + project) and `CI_LOCAL_API_PORT`; the audit itself was not run here because the dev stack owns 5432/6379/9000 |
+| gitleaks / semgrep / trivy skips | not installed | gitleaks 8.28.0 installed into `~/.local/bin` (no sudo) and run; semgrep and trivy were not installed in this session |

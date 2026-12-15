@@ -288,3 +288,21 @@ none of it can appear in `origin/main...HEAD`.
 | B5 seven new break-test controls | in tree, run pending | `backend/scripts/break_tests.py` |
 | B6 gitleaks classification | measured | 4 findings on all refs + 1 dangling commit; see C10_REPORT §B6 |
 | B7 review guide | pending | |
+
+### C11 final numbers
+
+* Full AI lane at `fa6c81b`: **1151 passed, 13 skipped, 0 failed** (958.30 s).
+* First lane run at `3d03097`: 1 failed — `test_a_verifier_owned_by_the_primary_operator_is_refused`
+  expected `no_alternate_node`, the B2 label is `lost_sample` /
+  `no_distinct_owner`; test updated, 20/20 isolated runs pass, full lane green.
+* break_tests: 37/39 in the full run; the two re-paired controls proven with
+  `--only` → **39/39**.
+* S-b and S-a: both exit 0; numbers in `C10_REPORT.md` §C11.
+* ci_local: `TCDN_TEST_REDIS_CONTAINER` added, `CI_LOCAL_COMPOSE_ARGS` /
+  `CI_LOCAL_API_PORT` added. The cancel test: 20/20 isolated, 20/20 file order.
+  Dispatch-delay test: 20/20 isolated, 19/20 file order before the fix (statistical
+  failure, see report); fixed test passes the file 3/3 and in the lane.
+* ruff check: All checks passed; ruff format app/ai + sdk: 52 already formatted;
+  mypy-ai.ini: Success: no issues found in 52 source files;
+  dead_code_audit: OK; check_lockfile: OK.
+* gitleaks installed at `~/.local/bin/gitleaks` (8.28.0); all-refs scan: 4 findings.

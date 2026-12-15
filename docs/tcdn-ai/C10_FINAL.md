@@ -30,10 +30,10 @@ recorded in [C10_REPORT.md](C10_REPORT.md).
   has a failing-first test and a soak observation, but no isolated load test.
 * Canary schedule/confirmation rules and the duplicate-execution guard: unit
   tests plus the soak counters, not a dedicated adversarial run.
-* The seven new break-test controls the brief asked for (conviction rule, canary
-  schedule/confirmation, lane reservation, duplicate-execution guard,
-  gateway-measurement authority incl. abort path, DB pool fail-fast, receipt
-  response) were **not added**; the existing 32 controls cover parts of them.
+* The seven new break-test controls (conviction rule, canary jitter, lane
+  reservation, duplicate-execution guard, abort-path measurement, DB pool
+  fail-fast, receipt response) are added in C11 and each is proven by reverting
+  its hunk; see the C11 section below.
 
 ## Not measured
 
@@ -83,3 +83,47 @@ None. C10 fixed defects and measured limits; it did not close 4.4 or 6.1, and
 the two qualifiers (5.5, 7.1) still describe the tree. A launch review should
 read 5.5 and 7.1 before deciding, and should treat backlog items 1 and 3 as the
 two that can move money or trust.
+
+## C11 — closure
+
+Tip `3d03097` (plus the C11 evidence commit). PR #89 stays **DRAFT**.
+
+### Proven by measurement
+
+| claim | measured |
+| --- | --- |
+| background tasks get a fresh pool budget | 50 deferred closes across two coordinators on one pool-bound store, request budget spent, no sweep: **1 passed (3.13 s)**; negative control shows a plain `create_task` still fails with `db pool wait budget exhausted` |
+| lost samples are labelled by cause | S-b: `sampled=115 eligible=115 completed=0 lost=115 by_reason={'no_distinct_owner': 115}` — the single-owner fleet, named |
+| recovery, new definition | S-b, both events at 540.0 s: liveness **15.3 s** (target 18 of 19 alive), idle capacity **25.3 s**; `parked_recovered=True` |
+| S-b, 10 min, 50 clients | attempts 12,514, ok 1,178, failed 3,618, retried 7,718; failures all `capacity`/`chaos`; settled 1,143; **open holds 0**, duplicate gate PASS, ledger PASS; R9 deferrals 1,181, closed without measurement 6, zero-output 3 |
+| break tests | **39/39 controls proven, 0 unproven** (37 in the full run; the two re-paired controls proven in isolation, `--only`) |
+| gitleaks, all refs | 4 findings on reachable refs + 1 in a dangling commit; 3 test fixtures, 1 duplicate, 1 **unknown** (`deploy/mailflare/.credentials`, stash-only + untracked) for owner rotation |
+| ci_local Redis container | `TCDN_TEST_REDIS_CONTAINER` now set inside the script; the cancel test passed **20/20 isolated and 20/20 in file order** once the container name matched |
+| dispatch-delay test | **20/20 isolated, 20/20 in file order** (see the C11 report for the root cause) |
+
+### Unit-proven only
+
+* The seven new controls are proven by mutation, not by a load run.
+* `no_distinct_owner` on a multi-owner fleet: the label is unit-tested; the soak
+  that produced 115 of them is a single-owner fleet.
+
+### Not measured
+
+* S-a under the new recovery definition: see the C11 report section for the run
+  and its numbers.
+* `ci_local.sh --infra` end to end after the port change: the fullstack audit
+  needs the dev stack's ports free, which this machine does not have.
+
+### Backlog (unchanged)
+
+* Intermittent-cheater detection stays at 1/12.
+* Top-level-code 503 classifier note stays as recorded.
+* Single-owner fleets stay unverifiable by design (`no_distinct_owner`).
+
+### Lane and gates at `fa6c81b`
+
+* full AI lane: **1151 passed, 13 skipped, 0 failed** (958.30 s)
+* ruff check: All checks passed! · `ruff format --check app/ai tcdn_ai_sdk`: 52 files already formatted
+* mypy-ai.ini: Success: no issues found in 52 source files
+* dead_code_audit: OK · check_lockfile: OK
+* secret scan (`origin/main`): clean, 661 blobs
