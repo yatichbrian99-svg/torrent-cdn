@@ -3143,3 +3143,16 @@ finding, so it stays recorded here as an open observation, not a regression
 | `test_dispatch_delays_are_indistinguishable` | statistical: on a loaded host the ack median moved 1.05 ms and KS p = 0.0002, below the 0.01 threshold, with no class-dependent work | the failure now needs p < 0.01 **and** a median shift >= 5 ms; every pair prints its shift. 20/20 isolated before the change, 19/20 in file order (the one failure is the case above) |
 | fullstack-audit `:9000` | the dev MinIO container holds the port; the audit's compose file publishes the same ports | `CI_LOCAL_COMPOSE_ARGS` (override file + project) and `CI_LOCAL_API_PORT`; the audit itself was not run here because the dev stack owns 5432/6379/9000 |
 | gitleaks / semgrep / trivy skips | not installed | gitleaks 8.28.0 installed into `~/.local/bin` (no sudo) and run; semgrep and trivy were not installed in this session |
+
+### B4 — the dispatch-delay `unknown job` failure (open root cause)
+
+20 isolated runs: 20/20 pass. 20 file-order runs before the fix: 19/20 pass;
+iteration 19 failed with the statistical case above. After the effect-size fix,
+20 file-order runs: **19/20 pass**; iteration 2 failed in
+`test_the_frame_upload_proof_does_the_same_store_work_for_every_class` with
+`NotFoundError: unknown job` at `service.py:3616`
+(`authorize_pull_upload` → `resolve_claim_target` returned no live target for
+the job just claimed and acked). The class (customer / verification / canary)
+was not captured. This is the same signature as the ci_local failure; it is
+recorded as an **open intermittent test failure, not root-caused**, and does
+not reproduce in isolation (20/20) or in the full AI lane (1151 passed).

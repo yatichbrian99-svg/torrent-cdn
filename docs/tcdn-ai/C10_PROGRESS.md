@@ -306,3 +306,10 @@ none of it can appear in `origin/main...HEAD`.
   mypy-ai.ini: Success: no issues found in 52 source files;
   dead_code_audit: OK; check_lockfile: OK.
 * gitleaks installed at `~/.local/bin/gitleaks` (8.28.0); all-refs scan: 4 findings.
+
+### Open after C11
+
+* Dispatch-delay `unknown job` at `service.py:3616`: 1 of 20 file-order runs
+  after the fix (reproduced, class not captured). Not root-caused; isolation
+  20/20 and the lane are green. Next item: capture the class in a failing run
+  and fix the fixture or the claim-target path.
