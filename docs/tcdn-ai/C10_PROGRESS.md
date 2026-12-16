@@ -313,3 +313,78 @@ none of it can appear in `origin/main...HEAD`.
   after the fix (reproduced, class not captured). Not root-caused; isolation
   20/20 and the lane are green. Next item: capture the class in a failing run
   and fix the fixture or the claim-target path.
+
+## C12 closure — progress
+
+Worktree `.worktrees/c12` (detached from `77caf03`, PR #89 tip); the shared
+tree keeps its uncommitted files untouched. Evidence summaries are now
+committed under `docs/tcdn-ai/evidence/c11/SUMMARY.md` and
+`docs/tcdn-ai/evidence/c12/`.
+
+| item | state | evidence |
+| --- | --- | --- |
+| Z1 S-b anomaly | fixed (`15563b3`), rerun done, residual gap open | `evidence/c12/Z1-sb-anomaly.md`, `c12-s-b.json` |
+| Z2 R9 cap split | split implemented + tested (`a3c5961`), 1 late-measurement case open | `evidence/c12/Z2-r9-cap-split.md` |
+| Z3 dispatch-delay `unknown job` | not started | C11 note below |
+| Z4 effect-size guard proof | not started | `KS_ALPHA=0.01`, `KS_MIN_EFFECT_MS=5.0` |
+| Z5 fullstack-audit alternate ports + semgrep/trivy | not started | `gitleaks` installed; `semgrep`/`trivy` not installed |
+| Z6 STATE.md, C10_FINAL open notes, gitleaks owner list | not started | |
+| Z7 final gates + final S-a | not started | |
+| A1-A4 `MULTI_MODEL_AUDIT.md` | not started | |
+
+### Z1 result
+
+* C11 S-b anomaly explained: `attempts = ok + failed + retried`
+  (1,178 + 3,618 + 7,718 = 12,514); the missing ~7,700 are retry attempts.
+  Failures by code: `no_eligible_worker` 10,791, `pull_handoff_failed` 291,
+  `Service is busy` 503 102, `APIConnectionError` 152.
+* Root cause: `submit_gateway_measurement` settled inside the customer's
+  request with its single 5-s pool budget; on a spent budget it raised
+  `TimeoutError` after saving the measurement; `_settle_unmeasured_later`
+  returned early when a measurement existed, so the job stayed `placed`, the
+  30-s start watchdog failed it and struck the worker (`pull.backoff`,
+  `pull.node_suspended` at 5 strikes). Same trigger present at the C10 base
+  `ddce365` (4-min run: 18 strikes, 2 placed); a C11 follow-up made it a
+  collapse. Fix: hand a budget-starved settlement to a task with its own
+  budget and settle any still-`placed` measured job when the window closes.
+* Tests: two new tests in `tests/test_ai_deferred_close_deadline.py` failed
+  first (`TimeoutError`; `placed != settled`), pass after; 13 passed in the
+  file with the gateway-authority suite.
+* Lane at `15563b3`: first run 1152 passed / 1 failed /
+  `test_a_receipt_after_a_pull_fail_is_refused` (test-side timing race: the
+  gateway's 30-s idle timer can fail the job before `/pull-fail` arrives);
+  **20/20 isolated runs pass**; rerun at `e9add61`: **1153 passed, 13 skipped,
+  0 failed** (1125 s).
+* S-b rerun at `e9add61` (`soak_1797452507_881311`): settled **5,235**
+  (1,143 pre-fix; C10 baseline 7,525), failed 722, expired 1, open holds 0,
+  ledger PASS, strikes 7 (was 38), suspended 0 (was 3), ok/min 412-581 for
+  all 10 min, p50 first-token 1.933 s / total 2.966 s, Redis 87 max,
+  0 `unknown` classes. Still open: 20 pool-shed 503s, 7 start-timeout strikes
+  (none deferred/measured; 5 in a burst at load s 38), settled 30 % below
+  C10 (the 4-min run at the base `ddce365` shows the same ~520/min rate).
+* CI on `e9add61`: **external failures only** — GitHub runners could not pull
+  Docker Hub images (`redis:7.4.2-alpine`, `python:3.11.9-slim`: "failed to
+  fetch oauth token"), failing `tests` (3 redis-policy tests), `ai-store`,
+  `container-scan`, `fullstack-audit`, ZAP; `dependency-audit` found 1 new
+  npm moderate advisory beyond the baseline (frontend lockfile unchanged).
+  Every non-Docker check passes (ruff check, ruff format + mypy, Semgrep,
+  sast, secret-scan, static checks, storage-publicity, gitleaks pass,
+  changes, Vercel Preview Comments).
+
+### Z2 result
+
+* The six capped jobs (3 S-b, 3 S-a): 5 settled at 0 output with no gateway
+  measurement ever (gateway delivered nothing -> customer shortfall, the
+  rule working); 1 (S-a `d130834db6174b8485d0f9f24d92c8be`) delivered 7
+  frames/14 tokens measured 55 s after settlement (late measurement while the
+  R9 5-s window closed) -> `capped_by_missing_measurement` defect class,
+  flagged `gateway_measured_after_settlement`, open.
+* Split added: `capped_by_customer_shortfall` (expected) and
+  `capped_by_missing_measurement` (must be 0); test written first (failed
+  with `KeyError`, 20 passed after); soak client now reads
+  `chatcmpl-{job_id}` and content per chunk.
+* Lane at `a3c5961`: **1154 passed, 13 skipped, 0 failed** (1032.57 s).
+* `MULTI_MODEL_AUDIT.md` (A1-A4, report only) written; next item is **Z3**
+  (reproduce the dispatch-delay `unknown job`, capture the class and ids,
+  root-cause and fix), then Z4 effect-size proof, Z5 audits, Z6 docs, Z7
+  gates + final S-a.
