@@ -405,3 +405,95 @@ def test_a_run_whose_every_sample_was_skipped_fails_loudly():
     assert "1312 samples" in verdict
     assert "temperature 1.0" in verdict
     assert "proves nothing about D2 coverage" in verdict
+
+
+# ── C12/Z2: the R9 cap split by cause ───────────────────────────────────────
+
+
+def test_the_r9_cap_split_names_a_real_shortfall_and_a_missing_measurement():
+    """A cap below a receipt is either a measured shortfall or a missing count.
+
+    C11 S-a and S-b both printed ``capped below receipt: 3 jobs, honest=3`` with
+    the same three causes: five jobs were closed at 0 output with no gateway
+    measurement (the gateway delivered nothing, so 0 is the right bill), and one
+    job settled at 0 output 5 s after its receipt while its gateway stream was
+    still open, then measured 14 delivered tokens 55 s later (flagged
+    ``gateway_measured_after_settlement``). The first kind is the rule working;
+    the second is a missing measurement that must be counted and driven to 0.
+    """
+    rows = [
+        # Measured before settlement, billed below the claim: the customer got
+        # fewer tokens than the worker signed for -- lower-count-wins.
+        {
+            "job_id": "short",
+            "node_id": "honest",
+            "deferred_at": _t(0),
+            "measured_at": _t(1),
+            "settled_at": _t(1.1),
+            "gateway_output_tokens": 3,
+            "client_delivered_chars": 12,
+            "job_status": "settled",
+            "receipt_output_tokens": 8,
+            "charged_output_tokens": 3,
+        },
+        # No measurement ever, and the client received nothing: output billed
+        # at 0 is correct, so this is a shortfall too.
+        {
+            "job_id": "zero",
+            "node_id": "honest",
+            "deferred_at": _t(10),
+            "measured_at": None,
+            "settled_at": _t(15),
+            "gateway_output_tokens": None,
+            "client_delivered_chars": 0,
+            "job_status": "settled",
+            "receipt_output_tokens": 5,
+            "charged_output_tokens": 0,
+        },
+        # The measurement landed after the job settled at zero output while the
+        # client had received content: the missing count, which must be 0.
+        {
+            "job_id": "late",
+            "node_id": "honest",
+            "deferred_at": _t(20),
+            "measured_at": _t(80),
+            "settled_at": _t(25),
+            "gateway_output_tokens": 14,
+            "client_delivered_chars": 28,
+            "job_status": "settled",
+            "receipt_output_tokens": 7,
+            "charged_output_tokens": 0,
+        },
+        # No measurement at all and the client received content: without a
+        # count the cap cannot be justified as a measured shortfall.
+        {
+            "job_id": "unmeasured",
+            "node_id": "honest",
+            "deferred_at": _t(30),
+            "measured_at": None,
+            "settled_at": _t(35),
+            "gateway_output_tokens": None,
+            "client_delivered_chars": 9,
+            "job_status": "settled",
+            "receipt_output_tokens": 5,
+            "charged_output_tokens": 0,
+        },
+        # A cheater being capped is the rule working, not a loss.
+        {
+            "job_id": "cheat",
+            "node_id": "cheat",
+            "deferred_at": _t(40),
+            "measured_at": None,
+            "settled_at": _t(45),
+            "gateway_output_tokens": None,
+            "client_delivered_chars": 12,
+            "job_status": "settled",
+            "receipt_output_tokens": 8,
+            "charged_output_tokens": 2,
+        },
+    ]
+    summary = pull_soak.deferral_summary(rows, honest_nodes={"honest"})
+    assert summary["honest_jobs_with_output_capped_below_receipt"] == 4
+    assert summary["capped_by_customer_shortfall"] == 2
+    assert summary["capped_by_missing_measurement"] == 2
+    assert summary["missing_measurement_job_ids"] == ["late", "unmeasured"]

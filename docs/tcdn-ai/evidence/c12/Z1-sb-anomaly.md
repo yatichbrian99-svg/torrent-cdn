@@ -170,8 +170,70 @@ Failing tests first (`backend/tests/test_ai_deferred_close_deadline.py`):
 `settled`) before the fix and pass after it; 13 passed in the file with the 10
 `test_ai_gateway_measurement_authority.py` tests.
 
-## 8. Full S-b rerun after the fix
+## 8. Full S-b rerun after the fix (e9add61)
 
-(to be filled after the 10-minute S-b rerun at the C12 commit; the command is
-`/home/yatich/c12-evidence/c12-s-b.sh` and the comparison baseline is C10
-S-b: 7,525 settled, 0 strikes, 0 suspended.)
+Command `/home/yatich/c12-evidence/c12-s-b.sh` (10 min, 50 clients, 20
+workers, verification 8 %, temperature 0, default canaries, chaos at 240 s,
+kill interval 300 s). JSON `/home/yatich/c12-evidence/c12-s-b.json`, soak DB
+`soak_1797452507_881311`, log `c12-s-b.log`, exit 0.
+
+| metric | C10 baseline | C11 S-b (pre-fix) | C12 S-b rerun (e9add61) |
+| --- | --- | --- | --- |
+| settled (DB) | 7,525 | 1,143 | **5,235** |
+| failed (DB) | 1,053 | 338 | 722 |
+| expired (DB) | 17 | 22 | 1 |
+| attempts | 17,631 | 12,514 | 12,694 |
+| ok / failed / retried | 7,526 / 1,957 / 8,148 | 1,178 / 3,618 / 7,718 | 5,226 / 1,560 / 5,908 |
+| first-token p50 / p95 / p99 (s) | 1.399 / not measured / not measured | 3.118 / 5.263 / 6.648 | 1.933 / 3.094 / 3.673 |
+| total p50 / p95 / p99 (s) | 2.108 / not measured / not measured | 4.563 / 6.006 / 7.616 | 2.966 / 4.681 / 5.116 |
+| open holds | 0 | 0 | 0 |
+| ledger invariants | PASS | PASS | PASS (15,704 postings, 5,235 jobs) |
+| `pull.start_timeout_strike` | 0 | 38 | **7** |
+| `pull.backoff` | 0 | 31 | 7 |
+| `pull.node_suspended` | 0 | 7 (3 nodes) | **0** |
+| `pull.reservation_miss` | not measured | 170,091 | 60,190 |
+| verification coverage | not measured | sampled 115, completed 0 (115 `no_distinct_owner`) | sampled 507, completed 0 (500 `no_distinct_owner`, 7 still in progress at report time) |
+| canary.passed / canary.failed | 10 passed / 0 failed (C11) | 10 / 0 | 19 / 0 |
+| park recovery (restart / kill) placeable s | not measured | 15.3 / 15.3 | 15.6 / 15.6 |
+| park recovery parked s | not measured | 25.3 / 25.3 | never returned to 90 % parked under the 50-client load |
+| Redis clients max | not measured | 86 | 87 |
+| coordinator RSS first -> last (kB) | not measured | 117,504 / 117,008 -> 172,992 / 140,352 | 115,868 / 115,776 -> 176,760 / 142,788 |
+| worker jobs | not measured | 1,191 | 5,251 |
+| heartbeat failures | not measured | 30 (ConnectError) | 40 (ConnectError) |
+
+Throughput per minute (ok per 60 s bucket): 430, 479, 518, 533, 578, 571,
+581, 555, 498, 412. It holds for the full 10 minutes; the pre-fix run fell to
+zero in minute 9.
+
+Deferrals and R9 split on the rerun: deferred 5,235; measured after deferral
+5,224; closed without measurement 11; zero-output closures 9; late measurements
+0; capped below receipt 9 (honest 9) -- all 9 are zero-output closures (the
+gateway measured nothing because the client's request was shed with a 503
+after the handoff), i.e. `capped_by_customer_shortfall` (see Z2). Note the old
+soak script in this run does not yet print the split; the split is measured in
+the next soak at the Z2 commit.
+
+Commands by code: `no_eligible_worker` 6,538; `pull_handoff_failed` 701;
+`APIConnectionError: Connection error.` 209 (chaos); `Service is busy --
+please retry in a moment.` 20 (503 `db_pool_exhausted`). Total failed attempts
+8,168 = 1,560 final + 5,908 retried.
+
+What the fix changed: 38 -> 7 strikes, 3 suspended nodes -> 0, settled
+1,143 -> 5,235, throughput no longer collapses. What is still open, measured:
+
+1. **20 pool-shed 503s** (`Service is busy`) -- the C10 baseline had 0 5xx.
+2. **7 start-timeout strikes**, not the settlement defect: none of the 7 was
+   deferred or measured (the worker never posted a receipt). Five happened in
+   one burst at 20:31:23, exactly 30 s after jobs placed at 20:30:52-53 (load
+   second ~38, before the 240 s chaos): the worker popped the envelope
+   (`delivered: true, claim_known: true`) and did not ack within 30 s. Two
+   more at 20:32:11-12 (placed at 20:31:41-42). Root cause of these handoff
+   stalls is not yet found; open item.
+3. **Settled 5,235 vs baseline 7,525** and first-token p50 1.93 s vs 1.40 s:
+   the run is still slower than C10. The 4-minute comparison at the base
+   `ddce365` produced 518 settled/min (2,073 in 4 min) with the same 50/20
+   configuration and chaos off -- the same rate this run sustains (~523/min)
+   -- so the residual gap is not created by the Z1 fix; it exists at the C10
+   base commit on today's host. Whether C10's 7,525 was measured under a
+   quieter host or a different configuration is not known from the artifacts
+   kept; stated as not measured.

@@ -228,9 +228,17 @@ class ClientStats:
     error_codes: dict[str, int] = field(default_factory=dict)
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    #: C12/Z2: content characters the client actually received per job id (read
+    #: from the streamed chunk's ``chatcmpl-{job_id}``). The gateway measurement
+    #: is the coordinator's view of delivery; this is the customer's view, and
+    #: the R9 split needs both to tell a measured shortfall from a missing count.
+    delivered_output: dict[str, int] = field(default_factory=dict)
 
     def record_error(self, code: str) -> None:
         self.error_codes[code] = self.error_codes.get(code, 0) + 1
+
+    def note_delivery(self, job_id: str, chars: int) -> None:
+        self.delivered_output[job_id] = self.delivered_output.get(job_id, 0) + chars
 
     def as_dict(self) -> dict[str, Any]:
         total = len(self.total_ms)
@@ -253,6 +261,10 @@ class ClientStats:
                 "n": total,
             },
             "prompt_tokens": self.prompt_tokens,
+            "delivered_jobs": len(self.delivered_output),
+            "jobs_with_content_delivered": sum(
+                1 for chars in self.delivered_output.values() if chars > 0
+            ),
             "completion_tokens": self.completion_tokens,
         }
 
@@ -621,6 +633,8 @@ async def _one_completion(
         stats.attempts += 1
         started = time.monotonic()
         first_token: float | None = None
+        job_id: str | None = None
+        delivered_chars = 0
         try:
             stream = await client.chat.completions.create(
                 model=env.model,
@@ -633,6 +647,13 @@ async def _one_completion(
             async for chunk in stream:
                 if first_token is None:
                     first_token = (time.monotonic() - started) * 1000
+                cid = getattr(chunk, "id", None)
+                if isinstance(cid, str) and cid.startswith("chatcmpl-"):
+                    job_id = cid[len("chatcmpl-") :]
+                if chunk.choices:
+                    content = getattr(chunk.choices[0].delta, "content", None)
+                    if content:
+                        delivered_chars += len(content)
                 if chunk.usage is not None:
                     stats.prompt_tokens += int(chunk.usage.prompt_tokens or 0)
                     stats.completion_tokens += int(chunk.usage.completion_tokens or 0)
@@ -650,6 +671,9 @@ async def _one_completion(
                 continue
             stats.failed += 1
             return
+        finally:
+            if job_id is not None:
+                stats.note_delivery(job_id, delivered_chars)
 
 
 # ── workers ─────────────────────────────────────────────────────────────────
@@ -1461,6 +1485,33 @@ def deferral_summary(
         for row in capped
         if honest_nodes is None or str(row.get("node_id")) in honest_nodes
     ]
+    # C12/Z2: a cap below the receipt is either a measured shortfall -- the
+    # customer received fewer tokens than the worker signed for, or received
+    # nothing at all while the gateway measured nothing -- or a cap with no
+    # measurement to stand on: the count was absent at settlement (and the
+    # client did receive content) or arrived after the job had already been
+    # settled at zero output. The first is R9 working and reported; the second
+    # must be 0.
+    capped_by_customer_shortfall: list[str] = []
+    capped_by_missing_measurement: list[str] = []
+    for row in honest_capped:
+        measured = row.get("gateway_output_tokens")
+        measured_at = row.get("measured_at")
+        settled_at = row.get("settled_at")
+        late = (
+            measured is not None
+            and measured_at is not None
+            and settled_at is not None
+            and measured_at > settled_at
+        )
+        delivered = row.get("client_delivered_chars")
+        measured_shortfall = (measured is not None and not late) or (
+            delivered is not None and int(delivered) == 0
+        )
+        if measured_shortfall:
+            capped_by_customer_shortfall.append(str(row.get("job_id")))
+        else:
+            capped_by_missing_measurement.append(str(row.get("job_id")))
     return {
         "jobs_deferred": len(rows),
         "jobs_measured_after_deferral": len(delays),
@@ -1469,6 +1520,9 @@ def deferral_summary(
         "jobs_with_output_capped_below_receipt": len(capped),
         "honest_jobs_with_output_capped_below_receipt": len(honest_capped),
         "honest_capped_job_ids": [str(row.get("job_id")) for row in honest_capped][:10],
+        "capped_by_customer_shortfall": len(capped_by_customer_shortfall),
+        "capped_by_missing_measurement": len(capped_by_missing_measurement),
+        "missing_measurement_job_ids": capped_by_missing_measurement[:10],
     }
 
 
@@ -1630,9 +1684,17 @@ def park_recovery(
 
 
 async def deferral_stats(
-    conn: Any, *, honest_nodes: set[str] | None = None
+    conn: Any,
+    *,
+    honest_nodes: set[str] | None = None,
+    delivered: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """R9 rows for one database: the deferrals, their delays and their losses."""
+    """R9 rows for one database: the deferrals, their delays and their losses.
+
+    ``delivered`` is the soak client's own map of job id to content characters
+    received; when it is given, a cap with no measurement at settlement is only
+    a shortfall if the client received nothing for that job.
+    """
     rows = await conn.fetch(
         """WITH deferred AS (
                SELECT subject AS job_id,
@@ -1643,18 +1705,30 @@ async def deferral_stats(
                WHERE event = 'job.settlement_deferred' AND subject IS NOT NULL
                GROUP BY subject
            ), measured AS (
-               SELECT subject AS job_id, MIN(created_at) AS measured_at
+               SELECT subject AS job_id, MIN(created_at) AS measured_at,
+                      MAX(CASE WHEN event = 'job.gateway_measured'
+                               THEN (detail->>'completion_tokens')::int END)
+                          AS gateway_output_tokens
                FROM ai_audit_log
-               WHERE event = 'job.gateway_measured' AND subject IS NOT NULL
+               WHERE event IN ('job.gateway_measured', 'job.settlement_deferred')
+                 AND subject IS NOT NULL
                GROUP BY subject
            )
            SELECT d.job_id, j.node_id, d.deferred_at, m.measured_at, j.status AS job_status,
-                  d.receipt_output_tokens, j.output_tokens AS charged_output_tokens
+                  d.receipt_output_tokens, j.output_tokens AS charged_output_tokens,
+                  j.settled_at, m.gateway_output_tokens
            FROM deferred d
            LEFT JOIN measured m ON m.job_id = d.job_id
            LEFT JOIN ai_jobs j ON j.job_id = d.job_id"""
     )
-    summary = deferral_summary([dict(row) for row in rows], honest_nodes=honest_nodes)
+    enriched = []
+    for row in rows:
+        item = dict(row)
+        item["client_delivered_chars"] = (
+            None if delivered is None else delivered.get(str(item["job_id"]), 0)
+        )
+        enriched.append(item)
+    summary = deferral_summary(enriched, honest_nodes=honest_nodes)
     summary["zero_output_closures"] = int(
         await conn.fetchval(
             """SELECT COUNT(*) FROM ai_audit_log
@@ -1691,6 +1765,7 @@ async def _db_report(
     pull_redis_url: str,
     floor_fraction: float | None = None,
     honest_nodes: set[str] | None = None,
+    delivered: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     from app.ai.config import AISettings
     from app.ai.keyring import KeyRing
@@ -1755,7 +1830,9 @@ async def _db_report(
         verification = await conn.fetch(
             "SELECT status, COUNT(*) AS n FROM ai_verifications GROUP BY status"
         )
-        deferrals = await deferral_stats(conn, honest_nodes=honest_nodes)
+        deferrals = await deferral_stats(
+            conn, honest_nodes=honest_nodes, delivered=delivered
+        )
         coverage = await verification_coverage(conn, floor_fraction=floor_fraction)
     return {
         "sweep": {"passes": sweeps, "expired": len(expired)},
@@ -2022,6 +2099,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             pull_redis_url=pull_redis,
             floor_fraction=args.reserved_floor_fraction,
             honest_nodes=honest_nodes,
+            delivered=stats.delivered_output,
         )
         from scripts.ledger_invariants import run_checks as run_ledger_checks
 
@@ -2115,7 +2193,15 @@ def _summary(report: dict[str, Any]) -> str:
         "R9 output capped below receipt: "
         f"{deferrals['jobs_with_output_capped_below_receipt']} jobs, "
         f"honest={deferrals['honest_jobs_with_output_capped_below_receipt']} "
-        f"(must be 0) {deferrals['honest_capped_job_ids']}"
+        f"(shortfall={deferrals['capped_by_customer_shortfall']}, "
+        f"missing_measurement={deferrals['capped_by_missing_measurement']} "
+        f"must be 0) {deferrals['honest_capped_job_ids']}"
+    )
+    lines.append(
+        "R9 capped below receipt split: customer_shortfall="
+        f"{deferrals['capped_by_customer_shortfall']} "
+        f"missing_measurement={deferrals['capped_by_missing_measurement']} "
+        f"(must be 0) {deferrals['missing_measurement_job_ids']}"
     )
     coverage = db["verification_coverage"]
     lines.append(
