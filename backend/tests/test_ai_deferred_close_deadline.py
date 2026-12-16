@@ -21,7 +21,7 @@ import pytest
 
 from app.ai.config import AISettings
 from app.ai.keyring import KeyRing
-from app.ai.models import Confidentiality
+from app.ai.models import Confidentiality, GatewayMeasurement
 from app.ai.service import Coordinator
 from app.ai.store import JobRecord, MemoryStore, ModelRecord, Split
 from app.database import _TimedPool, pool_wait_budget
@@ -180,3 +180,117 @@ async def test_fifty_deferred_closes_fire_after_a_spent_request_budget():
     assert [job.status for job in remaining] == ["settled"] * 50
     assert await store.held_micro(account_id) == 0
     assert recording.timeouts, "the store never touched the pool"
+
+
+class _SettlementStarvedStore(_PoolBoundStore):
+    """The measurement saved, then the request's pool budget is spent.
+
+    C12/Z1: the gateway measurement path runs inside the customer's request, so
+    it shares the request's single pool-wait budget. On a saturated host the
+    request spends that budget before settlement (C11 S-b: 38 jobs with a
+    saved measurement and no settle). This store reproduces the exact call in
+    that position: every read succeeds, and the settlement's pool acquire
+    raises the same ``TimeoutError`` the middleware would produce.
+    """
+
+    def __init__(self, settings, pool) -> None:
+        super().__init__(settings, pool)
+        self.starve_settlement = False
+
+    async def get_ack(self, job_id):
+        if self.starve_settlement:
+            raise TimeoutError("db pool wait budget exhausted for this request")
+        return await super().get_ack(job_id)
+
+
+async def _seed_measured_job(store, account_id, index: int) -> str:
+    job_id = await _seed_job(store, None, account_id, index)
+    # The worker received 3 output tokens; the gateway delivered 2.
+    await store.save_receipt(
+        job_id,
+        "gateway",
+        "node-deadline",
+        {
+            "job_id": job_id,
+            "prompt_tokens": 4,
+            "completion_tokens": 2,
+            "token_frames": 2,
+            "output_sha256": "d" * 64,
+            "measured_at": 1,
+        },
+    )
+    return job_id
+
+
+def _measured_coordinator(store):
+    return Coordinator(
+        store=store,
+        keyring=KeyRing.generate("coordinator-test"),
+        settings=store.settings,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_measurement_whose_settlement_lost_the_budget_still_settles():
+    settings = _settings()
+    pool = _TimedPool(_RecordingPool())
+    store = _SettlementStarvedStore(settings, pool)
+    await store.init()
+    account_id = "33333333-3333-4333-8333-333333333333"
+    await store.credit(
+        account_id,
+        1_000_000,
+        source="c12-test",
+        idempotency_key="c12-starved-measurement",
+        kind="credit_purchase",
+    )
+    job_id = await _seed_measured_job(store, account_id, 1)
+    coordinator = _measured_coordinator(store)
+    store.starve_settlement = True
+    response = await coordinator.submit_gateway_measurement(
+        job_id,
+        GatewayMeasurement(
+            job_id=job_id,
+            prompt_tokens=4,
+            completion_tokens=2,
+            token_frames=2,
+            output_sha256="d" * 64,
+            measured_at=1,
+        ),
+    )
+    assert response.status.value == "running"
+    store.starve_settlement = False
+    # The recovery task runs in the background; await it as the server would.
+    await asyncio.gather(*list(coordinator._background_settles))
+    job = await store.get_job(job_id)
+    assert job.status == "settled", (
+        "the measurement was saved but the job stayed placed: the start watchdog "
+        "will fail it as pull_start_timeout and strike an honest worker"
+    )
+    assert job.output_tokens == 2
+    assert await store.held_micro(account_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_the_deferred_close_settles_a_measured_job_left_placed():
+    settings = _settings()
+    pool = _TimedPool(_RecordingPool())
+    store = _SettlementStarvedStore(settings, pool)
+    await store.init()
+    account_id = "44444444-4444-4444-8444-444444444444"
+    await store.credit(
+        account_id,
+        1_000_000,
+        source="c12-test",
+        idempotency_key="c12-starved-deferred",
+        kind="credit_purchase",
+    )
+    job_id = await _seed_measured_job(store, account_id, 2)
+    coordinator = _measured_coordinator(store)
+    # A receipt arrived, deferred, and the measurement landed while the
+    # measurement path failed to settle: the job is still placed.
+    await coordinator._settle_unmeasured_later(job_id, 0.0)
+    job = await store.get_job(job_id)
+    assert job.status == "settled"
+    assert job.output_tokens == 2
+    assert await store.held_micro(account_id) == 0

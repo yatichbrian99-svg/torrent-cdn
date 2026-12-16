@@ -4084,7 +4084,25 @@ class Coordinator:
                     },
                 )
             return self._settlement_response(job, "already settled")
-        return await self._reconcile_and_settle(job, receipt)
+        try:
+            return await self._reconcile_and_settle(job, receipt)
+        except TimeoutError:
+            # C12/Z1: the measurement path runs inside the customer's request, so
+            # it shares that request's single pool-wait budget. On a saturated
+            # host the budget is spent before settlement (measured: 38 jobs in
+            # C11 S-b): the measurement is durable, but the job stayed `placed`
+            # until the start watchdog failed it as pull_start_timeout and
+            # struck an honest worker into backoff and suspension. Hand the
+            # settlement to a task with its own budget (spawn_background), so
+            # the customer's response is still answered and the job settles on
+            # the measurement that was just saved.
+            window = float(self.settings.gateway_measurement_wait_seconds)
+            logger.warning(
+                "gateway measurement saved but settlement lost the pool budget for %s",
+                job_id,
+            )
+            self._settle_unmeasured_after_window(job_id, 0.0)
+            return self._deferred_settlement(job, window)
 
     async def _account_node_billing(
         self, node_id: str | None, *, overclaim: bool, mismatch: bool
@@ -4224,9 +4242,13 @@ class Coordinator:
             job = await self.store.get_job(job_id)
             if job is None or job.status in {"settled", "failed", "expired"}:
                 return
-            if await self.store.get_gateway_measurement(job_id) is not None:
-                # The measurement landed; its own path settles (or has settled).
-                return
+            # C12/Z1: this task is also the durable backstop for a measurement
+            # whose own settlement failed (the request's pool budget was spent,
+            # or the store blipped). Returning when a measurement exists left
+            # the job `placed` for the start watchdog to fail and strike the
+            # node. With the window closed, settle from the measurement when one
+            # landed, and at zero output when none did; a job the measurement
+            # path already settled returned above.
             receipt_doc = job.receipt or await self.store.get_receipt(job_id)
             if receipt_doc is None:
                 return
