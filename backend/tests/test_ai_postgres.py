@@ -811,3 +811,40 @@ async def test_only_one_dispatcher_takes_a_scheduled_canary(store):
                 "DELETE FROM ai_canary_probe_uses WHERE node_id = $1", node_id
             )
             await conn.execute("DELETE FROM ai_canary_runs WHERE job_id = $1", job_id)
+
+
+@pytest.mark.asyncio
+async def test_expire_stale_jobs_releases_an_orphan_hold_with_no_job(store):
+    """C12/Z1b: place_hold committed, create_job failed, hold had no job row."""
+    import time as _time
+    import uuid as _uuid
+
+    account = str(_uuid.uuid4())
+    job_id = _uuid.uuid4().hex
+    source = f"gateway:orphan-{_uuid.uuid4()}"
+    try:
+        await store.credit(
+            account,
+            1_000,
+            source=source,
+            idempotency_key="orphan-hold-seed",
+            kind="credit_purchase",
+        )
+        await store.place_hold(job_id, account, 100)
+        assert await store.held_micro(account) == 100
+        async with store.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE ai_holds SET created_at = NOW() - make_interval(secs => 120) "
+                "WHERE job_id = $1",
+                job_id,
+            )
+        await store.expire_stale_jobs(int(_time.time()))
+        assert await store.held_micro(account) == 0
+    finally:
+        async with store.pool.acquire() as conn:
+            await conn.execute("DELETE FROM ai_holds WHERE job_id = $1", job_id)
+            await conn.execute(
+                "DELETE FROM ai_ledger_entries WHERE credit_account = $1 OR debit_account = $2",
+                account_credits(account),
+                source,
+            )

@@ -1474,6 +1474,14 @@ class MemoryStore:
                 job.status = "expired"
                 self.ledger.release_hold(job.job_id)
                 expired.append(job.job_id)
+        orphan_cutoff = int(self._clock()) - 60
+        for hold in list(self.ledger._holds.values()):
+            if (
+                hold.status == "open"
+                and hold.created_at < orphan_cutoff
+                and hold.job_id not in self.jobs
+            ):
+                self.ledger.release_hold(hold.job_id)
         return expired
 
     async def save_receipt(
@@ -3057,6 +3065,21 @@ class PostgresStore:
                 SELECT job_id FROM updated
                 """,
                 int(ttl_seconds),
+            )
+            # C12/Z1b: place_hold can commit and then create_job fail on a DB
+            # pool timeout, and the placement's release_hold can lose the same
+            # pool. That left an open hold with no job row forever (2 in the
+            # 10-min S-b run). A 60 s grace is far longer than the adjacent
+            # place_hold -> create_job calls; after it, the hold is orphaned.
+            await conn.execute(
+                """
+                UPDATE ai_holds h SET status = 'released'
+                WHERE h.status = 'open'
+                  AND h.created_at < NOW() - make_interval(secs => 60)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ai_jobs j WHERE j.job_id = h.job_id
+                  )
+                """
             )
         return [str(row["job_id"]) for row in rows]
 
