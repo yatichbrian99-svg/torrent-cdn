@@ -17,6 +17,7 @@ this is a pass-criterion blocker, not a tuning nit.
 The invariant pinned here is the schema one: the predicate the check uses must
 be served by an index, and the check must finish in seconds at soak scale.
 """
+
 from __future__ import annotations
 
 import os
@@ -70,9 +71,7 @@ async def test_the_ledger_has_an_index_on_the_check_predicate(schema):
             "WHERE schemaname = current_schema() AND tablename = 'ai_ledger_entries'"
         )
     defs = [row["indexdef"] for row in rows]
-    assert any(
-        "job_id" in d and "kind" in d for d in defs
-    ), (
+    assert any("job_id" in d and "kind" in d for d in defs), (
         "no index covers ai_ledger_entries(job_id, kind); the ledger invariant "
         "check does three sequential scans per settled job and cannot finish on "
         f"a soak-scale database (indexes: {defs})"
@@ -84,9 +83,7 @@ async def test_the_ledger_has_an_index_on_the_check_predicate(schema):
 async def test_the_check_subquery_can_use_an_index(schema):
     async with schema.acquire() as conn:
         await conn.execute("SET LOCAL enable_seqscan = off")
-        plan = await conn.fetch(
-            "EXPLAIN " + CHECK_SUBQUERY, "a" * 32
-        )
+        plan = await conn.fetch("EXPLAIN " + CHECK_SUBQUERY, "a" * 32)
     text = "\n".join(row["QUERY PLAN"] for row in plan)
     assert "ai_ledger_entries" in text
     assert "Seq Scan" not in text.replace("Seq Scan on ai_jobs", ""), plan_text(text)
@@ -111,7 +108,7 @@ async def test_the_check_finishes_in_seconds_at_soak_scale(schema):
             INSERT INTO ai_ledger_entries
                 (debit_account, credit_account, amount_micro,
                  idempotency_key, kind, job_id, created_at)
-            SELECT 'a', 'b', 1, 'k' || g, 'job_compute', 'job_' || (g % 2000), 0
+            SELECT 'a', 'b', 1, 'k' || g, 'verification_compute', 'job_' || (g % 2000), 0
             FROM generate_series(1, 200000) AS g
             """
         )

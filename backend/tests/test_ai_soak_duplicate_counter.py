@@ -60,9 +60,22 @@ async def conn():
     pool = await asyncpg.create_pool(DSN, min_size=1, max_size=1)
     connection = await pool.acquire()
     await connection.execute(AI_TABLES_DDL)
+    # C13/Y1: the production schema has a unique index on settlement postings.
+    # These tests simulate legacy corrupted rows written before that index, so
+    # the detector can still be tested against historical data.
+    await connection.execute(
+        "DROP INDEX IF EXISTS idx_ai_ledger_one_settlement_per_job_kind"
+    )
     try:
         yield connection
     finally:
+        await connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_ledger_one_settlement_per_job_kind
+                ON ai_ledger_entries(job_id, kind)
+                WHERE kind IN ('job_compute', 'job_seeder', 'job_platform')
+            """
+        )
         await pool.release(connection)
         await pool.close()
 

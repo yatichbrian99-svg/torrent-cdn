@@ -78,3 +78,11 @@ needed with this amount.
 - `scripts/break_tests.py`: C13 control removes the MemoryStore settled-status
   guard; `--only C13/` -> CAUGHT, 1/1 controls proven.
 - Scratch-worktree constraint proofs pending.
+
+## Scratch-worktree layer proofs (`/.worktrees/c13-scratch` at `75903af`)
+
+| scratch variant | result | evidence |
+|---|---|---|
+| remove `FOR UPDATE` + disable status/existing guards, keep unique index (constraint only) | 4/4 pass; duplicate post rejected via `UniqueViolationError` caught, no 500, no partial writes | `c13-scratch-constraint-only.log` |
+| remove unique index, keep row lock + guards (lock only) | 4/4 pass | `c13-scratch-no-constraint.log` |
+| remove unique index + remove lock/guards + restore `ON CONFLICT (idempotency_key) DO NOTHING` | **3 failed, 1 passed** (stale PG, concurrent PG, service) | `c13-scratch-neither.log` |
