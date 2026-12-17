@@ -323,14 +323,14 @@ committed under `docs/tcdn-ai/evidence/c11/SUMMARY.md` and
 
 | item | state | evidence |
 | --- | --- | --- |
-| Z1 S-b anomaly | fixed (`15563b3`), rerun done, residual gap open | `evidence/c12/Z1-sb-anomaly.md`, `c12-s-b.json` |
-| Z2 R9 cap split | split implemented + tested (`a3c5961`), 1 late-measurement case open | `evidence/c12/Z2-r9-cap-split.md` |
-| Z3 dispatch-delay `unknown job` | not started | C11 note below |
-| Z4 effect-size guard proof | not started | `KS_ALPHA=0.01`, `KS_MIN_EFFECT_MS=5.0` |
-| Z5 fullstack-audit alternate ports + semgrep/trivy | not started | `gitleaks` installed; `semgrep`/`trivy` not installed |
-| Z6 STATE.md, C10_FINAL open notes, gitleaks owner list | not started | |
-| Z7 final gates + final S-a | not started | |
-| A1-A4 `MULTI_MODEL_AUDIT.md` | not started | |
+| Z1b like-for-like + shedding fix | fixed `1e54544` + orphan sweep `bdb259b`; final S-b run in Z7 | `evidence/c12/Z1b-sb-compare.md` |
+| Z2b late abort measurement | fixed `802515c`; 50×2 replica test passes; final S-a in Z7 | `evidence/c12/Z2b-late-measurement.md` |
+| Z3 dispatch-delay `unknown job` | root cause test-side, fixed `3403ee6`; sweeper repro captured | `evidence/c12/Z3-dispatch-delay-unknown-job.md` |
+| Z4 effect-size guard proof | done (5 ms FAIL, 2 ms PASS, clean PASS) | `evidence/c12/Z4-effect-size-guard.md` |
+| Z5 fullstack-audit alternate ports + semgrep/trivy | done: fullstack 36 OK; semgrep 0; trivy 25 HIGH (base OS); Docker Hub blocked CI | `evidence/c12/Z5-audits.md` |
+| Z6 STATE.md, C10_FINAL open notes, gitleaks owner list, npm | done (`d995958` lockfile; docs) | `evidence/c12/Z6-open-notes.md` |
+| Z7 final gates + final S-a/S-b | in progress | lane at `d995958` running |
+| A1-A4 `MULTI_MODEL_AUDIT.md` | done (report only, no build) | `MULTI_MODEL_AUDIT.md` |
 
 ### Z1 result
 
@@ -388,3 +388,38 @@ committed under `docs/tcdn-ai/evidence/c11/SUMMARY.md` and
   (reproduce the dispatch-delay `unknown job`, capture the class and ids,
   root-cause and fix), then Z4 effect-size proof, Z5 audits, Z6 docs, Z7
   gates + final S-a.
+
+
+### Z1b/Z2b/Z3/Z4/Z5/Z6 results (2026-12-17)
+
+* Z1b comparison (same shape/config, code diff `ddce365..556cf21`): ddce365
+  settled 1,767 (Z1 `too_many_concurrent_jobs` 14,750, 138 strikes, 19/20
+  suspended); tip settled 1,752, 0 strikes, 85 pool-shed 503s, **2 orphan
+  holds** (ledger FAIL), drain 52.3 s. Collapse at minute 7: leaked park
+  reservations after pool-shed failures (`pull.reservation_miss` 12.6k/14.8k/
+  10.1k per minute 7-9 vs ~5k). Fix `1e54544` + orphan sweep `bdb259b`.
+  5-strike burst audit: 5 jobs placed t=540.91-541.70 s, struck t=571.58-571.79 s
+  (`_watch_pull_start` -> fail `pull_start_timeout` -> `_strike_delivered_start_timeout`,
+  delivered=true claim_known=true), worker dropped handoff when pull-start ack
+  failed during 540.1 s restart; 2 more at 620.32/620.81 via stale-unstarted
+  sweep; 14 no-strike (delivered=false). Fix: pull-start retries transient
+  errors inside 20 s; tests failed first.
+* Z2b: job `d130834db6174b8485d0f9f24d92c8be` deferral close settled at 5 s;
+  abort measurement landed at 60.1 s (gateway idle 60 s) -> flagged review.
+  Fix `802515c`: wait for fresh consumer progress until idle deadline + 1 s.
+  Tests failed first (`assert 0 == 14`), pass; 50+50 replica runs pass.
+* Z3: 55 pre-fix file-order loops passed; a real canary sweeper sharing the
+  lane DB reproduced `unknown job` on first run (class canary, job
+  `2c2f86236d734a97b4d43af3fc024735`, node `node_ed4ca098da724ce387a880fe`);
+  fix `3403ee6` (`_prepare` status `dispatched`, app override
+  `TCDN_AI_CANARY_DISPATCH_BATCH=0`); 3/3 pass with sweeper active.
+* Z4: guard `KS_ALPHA=0.01`, `KS_MIN_EFFECT_MS=5.0`; scratch 5 ms injection
+  FAILS (shift 6.22/6.25 ms, p=0.0000); 2 ms injection PASSES (shift 3.26/2.63 ms,
+  below 5 ms threshold, honest limit); clean PASS (shifts <=0.70 ms).
+* Z5: fullstack-audit alternate ports PASS 36 OK / 0 FAIL (91 s; override
+  outside repo); semgrep 1.182.1 exit 0, 0 findings; trivy 0.77.0 on
+  `tcdn-backend:ci` exit 1, 25 HIGH / 0 CRITICAL in Debian 12 base packages,
+  0 Python package vulns; ports 5432/6379 free, 9000 owned by `posta-posta-1`.
+  CI not green: Docker Hub 429 remains; GHCR mirror + digest pin proposal in
+  `evidence/c12/Z5-audits.md` (not applied). npm semver 7.8.5 -> 7.8.6
+  lockfile-only (`GHSA-rfgr-cjwv-66j6`), `npm audit` 0.

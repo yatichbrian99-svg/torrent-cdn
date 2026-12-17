@@ -27,6 +27,32 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTATIONS = [
     {
+        "control": "a measurement whose settlement lost the request pool budget still settles (C12/Z1)",
+        "path": "app/ai/service.py",
+        "find": (
+            "        except TimeoutError:\n"
+            "            # C12/Z1: the measurement path runs inside the customer's request, so"
+        ),
+        "replace": (
+            "        except LookupError:\n"
+            "            # C12/Z1: the measurement path runs inside the customer's request, so"
+        ),
+        "test": (
+            "tests/test_ai_deferred_close_deadline.py"
+            "::test_a_measurement_whose_settlement_lost_the_budget_still_settles"
+        ),
+    },
+    {
+        "control": "a live pull consumer's late abort measurement is waited for (C12/Z2b)",
+        "path": "app/ai/service.py",
+        "find": "            await self._wait_for_late_gateway_measurement(job_id)\n",
+        "replace": "            pass  # Z2b mutant: close at zero before the abort measurement\n",
+        "test": (
+            "tests/test_ai_deferred_close_deadline.py"
+            "::test_a_late_abort_measurement_is_not_capped_by_missing_measurement"
+        ),
+    },
+    {
         "control": "receipt signature verification",
         "path": "app/ai/receipts.py",
         "find": "    if not crypto.verify(\n        RECEIPT_DOMAIN, payload, str(document.get(\"sig\", \"\")), worker_public_key\n    ):",

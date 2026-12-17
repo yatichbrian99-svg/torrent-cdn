@@ -1,6 +1,10 @@
 # TCDN-AI — STATE (single source of truth)
 
-Last updated: **2026-11-28** (Phase C5: pull state moved to a dedicated
+Last updated: **2026-12-17** (C12: Z1b coordinator shedding fix — park
+reservation release, orphan-hold sweep, pull-start ack retry — Z2b late
+measurement wait; PR #89 stays DRAFT; CI externally blocked by Docker Hub 429).
+
+Previous: **2026-11-28** (Phase C5: pull state moved to a dedicated
 noeviction Redis with a startup policy gate, a decoded-output cap on the push
 relay, and a local CI runner; no billing, flag or deploy change)
 
@@ -616,3 +620,18 @@ The one-page result is [C10_FINAL.md](C10_FINAL.md); the evidence is
   the four launch rows 4.4 / 6.1 / 5.5 / 7.1.
 * No P1 status changed. Backlog and the two money/trust items are listed in
   C10_FINAL.md.
+
+
+---
+
+## C12 work in progress (2026-12-17, branch `fix/tcdn-ai-phase-a`)
+
+Tip after this work: see git log in `.worktrees/c12`; PR #89 remains **DRAFT**
+and is not merged. Product fixes: Z1b park-reservation release + orphan-hold
+sweep + pull-start ack retry, Z2b bounded wait for late abort-path gateway
+measurement. Z3 dispatch-delay `unknown job` is test-side (scheduled canary in
+shared DB swept to `dispatch_failed`); Z4 injection proof and Z5/Z6/Z7 results
+are recorded under `docs/tcdn-ai/evidence/c12/` and `C10_PROGRESS.md`.
+CI is **not green**: GitHub runners cannot pull Docker Hub images
+(`redis:7.4.2-alpine`, `python:3.11.9-slim`; 429 token failures). Proposal to
+pin digests and mirror to GHCR is in `evidence/c12/Z5-audits.md`; not applied.

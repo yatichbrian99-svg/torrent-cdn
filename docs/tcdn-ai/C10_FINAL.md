@@ -127,3 +127,54 @@ Tip `3d03097` (plus the C11 evidence commit). PR #89 stays **DRAFT**.
 * mypy-ai.ini: Success: no issues found in 52 source files
 * dead_code_audit: OK · check_lockfile: OK
 * secret scan (`origin/main`): clean, 661 blobs
+
+## C12 — open notes (as of 2026-12-17, worktree `fix/tcdn-ai-phase-a`)
+
+The items below are recorded, not closed unless stated. Details and audit
+trails are in `docs/tcdn-ai/evidence/c12/`.
+
+1. **Z1b — S-b collapse (fixed in `1e54544`, rerun pending).** Like-for-like
+   `ddce365` vs `556cf21` S-b runs (same config, 10 min, 50 clients, chaos)
+   showed the baseline collapses by Z1 `too_many_concurrent_jobs` (14,750) and
+   false strikes; the tip had 0 strikes but collapsed at ~minute 7 into
+   `no_eligible_worker` (5,664) because a DB pool shed after `reserve_park`
+   leaked the node's 900 s park reservation (`place_hold`/`audit`/verification
+   failures; 2 orphan holds with no job row prove the path; 85 pool-shed
+   503s; 3,173 pool tracebacks). Fix: release the reservation and hold on every
+   placement failure before the job row exists; post-row audit/verification
+   failures do not fail the placed job; sweep releases orphan holds after 60 s;
+   pull worker retries transient `pull-start` acks inside the 20 s start window
+   (the 5-strike burst at 571.6-571.8 s came from workers dropping a delivered
+   handoff after a failed ack during the 540.1 s coordinator restart). Re-run
+   S-b after all Z1b/Z2b changes to record settled/min, strikes 0, open holds 0.
+2. **Z2b — late abort-path measurement (fixed, S-a rerun pending).** S-a job
+   `d130834db6174b8485d0f9f24d92c8be` (7 frames/14 tokens) had its deferral close
+   settle at zero at 5 s, while the F1-a abort measurement landed at 60.1 s
+   (gateway idle timeout = soak `idle_seconds=60`), flagging
+   `gateway_measured_after_settlement`. Fix: deferred close waits for a fresh
+   frame-consumer progress marker until that consumer's idle deadline + 1 s,
+   bounded, then closes at zero only if no measurement arrived. Failing-first
+   test and 50×2 replica runs pass; fresh S-a must show
+   `capped_by_missing_measurement = 0`.
+3. **Z3 — dispatch-delay `unknown job` (root cause test-side, fix pending
+   proof):** `_prepare` inserts a canary run with status `scheduled` in the
+   shared lane DB; any canary sweeper (the test app's initial/first loop or
+   another process on the same DB) can mark it `dispatched` then
+   `dispatch_failed`, and `_claim_is_live` then raises `unknown job`
+   (`service.py:3616`). Fix: create the canary row as `dispatched` and set
+   `TCDN_AI_CANARY_DISPATCH_BATCH=0` for the test app.
+4. **Z4 — effect-size guard:** `KS_ALPHA=0.01`, `KS_MIN_EFFECT_MS=5.0` (median
+   shift on `ack_ms`/`first_frame_ms`); significance alone is not a leak (a
+   loaded host shifted the ack median 1.05 ms, p=0.0002). Scratch-worktree
+   injection proof (5 ms/2 ms) to be attached.
+5. **Z5 — audits:** semgrep 1.182.1 clean (0 findings); trivy 0.77.0 pending
+   result; fullstack-audit alternate-port run pending/final result in evidence;
+   host ports 5432/6379 free, 9000 owned by `posta-posta-1` (not killed).
+   Proposed (not applied): pin base images by digest and mirror to GHCR to
+   remove runner Docker Hub 429; CI is **not green** while Docker Hub 429
+   persists.
+6. **Z6 — owner actions:** rotate the credential ever present in
+   `deploy/mailflare/.credentials` and request GitHub Support purge of
+   unreachable objects (text in `evidence/c12/Z6-open-notes.md`); npm `semver`
+   7.8.6 lockfile-only fix applied (advisory GHSA-rfgr-cjwv-66j6, not reachable
+   from untrusted input).
