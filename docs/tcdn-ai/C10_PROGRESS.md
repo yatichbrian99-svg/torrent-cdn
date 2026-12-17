@@ -447,3 +447,15 @@ committed under `docs/tcdn-ai/evidence/c11/SUMMARY.md` and
   ignored) and overwrite job totals. Next item: fix concurrent settlement
   guard in `settle_job` (lock job row, skip if already settled) with failing
   test, then rerun S-b/S-a.
+* Final S-a (1800 s, 15 clients, 20 workers): exit 0. attempts 11,819,
+  ok 11,337 (11,343 settled jobs), failed 101, retried 381; 0 strikes;
+  ledger PASS; open holds 0; duplicate customer exec/split/receipts 0;
+  verification_reexecutions 109 (informational); R9 deferred 11,345 /
+  measured 11,345 / closed without measurement 0 / capped_by_missing_measurement 0 /
+  late flags 0 / zero-output closures 3; park recovery 7.2/0.8/15.7/4.3 s
+  (all recovered); drain 2.2 s; coordinator RSS max 183 MB / 163 MB; Redis
+  clients start 60, max 77, end 77. Error codes: APIConnectionError 75,
+  worker frame stream idle 4, busy 4, no_eligible_worker 203,
+  pull_handoff_failed 178, pull_store_unavailable 1, rate_limit_unavailable 17.
+* Z7 not complete: S-b ledger race fix pending (see above); final S-b rerun
+  needed after fix. CI on `0da86a9` (docs only) not yet watched.
