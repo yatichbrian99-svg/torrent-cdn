@@ -575,3 +575,137 @@ async def test_a_delivered_handoff_is_not_failed_by_its_park_cleanup(pull_env):
         env.pull.shared.lrem = broken
     assert received is not None and received["job_id"] == placement.job_id
     assert failed == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_placement_gives_the_park_reservation_back(
+    pull_env, monkeypatch
+):
+    """Z1b: a coordinator-side DB shed after reserve_park must not leak the slot.
+
+    At 50 clients the request budget can run out inside ``place_hold`` (or the
+    placement audit) after ``reserve_park`` already took the worker's single
+    slot. The reservation stayed for ``JOB_TTL_SECONDS`` with no job to claim
+    it; with 20 nodes a handful of sheds removed every worker from the pool
+    and the run collapsed into ``no_eligible_worker``.
+    """
+    env = pull_env
+    await _put_park(env)
+    original = env.ai.store.place_hold
+
+    async def starved(job_id, account_id, amount):
+        raise TimeoutError("db pool wait budget exhausted for this request")
+
+    monkeypatch.setattr(env.ai.store, "place_hold", starved)
+    with pytest.raises(TimeoutError):
+        await _place(env)
+    assert await env.pull.park_reservation(env.node_id) is None
+
+    monkeypatch.setattr(env.ai.store, "place_hold", original)
+    placement = await _place(env)
+    assert await _claim(env, placement.job_id) is True
+
+
+@pytest.mark.asyncio
+async def test_a_failed_placement_audit_does_not_strand_a_placed_job(
+    pull_env, monkeypatch
+):
+    """Z1b: an audit timeout after create_job must not fail the placement."""
+    env = pull_env
+    await _put_park(env)
+    original = env.ai.store.audit
+
+    async def flaky(event, **kwargs):
+        if event == "job.placed":
+            raise TimeoutError("db pool wait budget exhausted for this request")
+        return await original(event, **kwargs)
+
+    monkeypatch.setattr(env.ai.store, "audit", flaky)
+    placement = await _place(env)
+    assert await env.pull.park_reservation(env.node_id) is not None
+    assert await _claim(env, placement.job_id) is True
+
+
+@pytest.mark.asyncio
+async def test_a_transient_pull_start_failure_is_retried_not_dropped():
+    """Z1b: the 5 start-timeout strikes were a worker dropping a handed-off job.
+
+    The worker got the job, its ``pull-start`` ack hit the coordinator restart
+    / pool shed, ``raise_for_status`` escaped into ``run``, and the loop parked
+    again without ever acking. The server's delivery marker was already set,
+    so 30 s later ``_watch_pull_start`` failed and struck the node. A 503 or
+    connection error on the ack must be retried inside the start window.
+    """
+    import httpx
+
+    from app.ai.pull_worker import PullWorker
+    from app.ai.worker import WorkerIdentity
+
+    identity = WorkerIdentity.generate("pending")
+    identity.node_id = "node_retry_test"
+    agent = SimpleNamespace(identity=identity, stream_frames=lambda sealed: iter(()))
+    worker = PullWorker(
+        agent=agent,
+        coordinator_url="http://coordinator.test",
+        api_key="k",
+        backoff_base=0.01,
+        start_ack_timeout_seconds=2.0,
+    )
+    uploaded: list[str] = []
+
+    async def fake_upload(client, job_id, claim_id, sealed):
+        uploaded.append(job_id)
+
+    worker.upload = fake_upload  # type: ignore[method-assign]
+    attempts: list[int] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) <= 2:
+            return httpx.Response(503, json={"error": {"code": "db_pool_exhausted"}})
+        return httpx.Response(200, json={"started": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await worker.handle(
+            client,
+            {"job_id": "j_retry", "claim_id": "c_retry_0123456789", "sealed": {}},
+        )
+    assert len(attempts) == 3
+    assert uploaded == ["j_retry"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_pull_start_is_not_retried():
+    """A revoked claim (4xx) is final; retrying would just burn the window."""
+    import httpx
+
+    from app.ai.pull_worker import PullWorker
+    from app.ai.worker import WorkerIdentity
+
+    identity = WorkerIdentity.generate("pending")
+    identity.node_id = "node_retry_test2"
+    agent = SimpleNamespace(identity=identity, stream_frames=lambda sealed: iter(()))
+    worker = PullWorker(
+        agent=agent,
+        coordinator_url="http://coordinator.test",
+        api_key="k",
+        backoff_base=0.01,
+        start_ack_timeout_seconds=2.0,
+    )
+    attempts: list[int] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(409, json={"error": {"code": "claim_revoked"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await worker.handle(
+                client,
+                {
+                    "job_id": "j_refused",
+                    "claim_id": "c_refused_0123456789",
+                    "sealed": {},
+                },
+            )
+    assert len(attempts) == 1

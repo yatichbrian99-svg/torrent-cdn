@@ -851,64 +851,83 @@ class Coordinator:
             hold_extra_tokens * quote.input_rate, MICRO_PER_MTOK
         )
 
-        ticket_document, ticket = self.tickets.issue(
-            job_id=job_id,
-            account_id=auth.account_id,
-            node_id=node.node_id,
-            model=request.model,
-            worker_public_key=node.session_public_key,
-            confidentiality=Confidentiality(node.confidentiality),
-            max_tokens=request.max_tokens,
-            max_price_micro=quote.total_micro,
-            now=now,
-        )
-
-        await self.store.place_hold(job_id, auth.account_id, hold_micro)
-        job = JobRecord(
-            job_id=job_id,
-            account_id=auth.account_id,
-            node_id=node.node_id,
-            model=request.model,
-            manifest_hash=model.manifest_hash,
-            status="placed",
-            tier=ticket.tier,
-            confidentiality=node.confidentiality,
-            max_tokens=request.max_tokens,
-            max_price_micro=quote.total_micro,
-            prompt_tokens_estimate=request.prompt_tokens_estimate,
-            hold_micro=hold_micro,
-            ticket_hash=hashlib.sha256(
-                crypto.canonical_json(ticket_document)
-            ).hexdigest(),
-            price_effective_from=quote.price_effective_from,
-            split=self._split(),
-            input_micro_per_mtok=quote.input_rate,
-            output_micro_per_mtok=quote.output_rate,
-            created_at=now,
-            via_gateway=via_gateway,
-        )
+        # Z1b: reserve_park took one worker's only slot. Every way this
+        # placement can fail before the job row exists must give that slot
+        # back at once; a leaked reservation blocks the node for
+        # JOB_TTL_SECONDS with no job that could ever claim it. At 50 clients a
+        # few DB pool sheds were enough to strand all 20 nodes and collapse the
+        # run into no_eligible_worker.
         try:
+            ticket_document, ticket = self.tickets.issue(
+                job_id=job_id,
+                account_id=auth.account_id,
+                node_id=node.node_id,
+                model=request.model,
+                worker_public_key=node.session_public_key,
+                confidentiality=Confidentiality(node.confidentiality),
+                max_tokens=request.max_tokens,
+                max_price_micro=quote.total_micro,
+                now=now,
+            )
+
+            await self.store.place_hold(job_id, auth.account_id, hold_micro)
+            job = JobRecord(
+                job_id=job_id,
+                account_id=auth.account_id,
+                node_id=node.node_id,
+                model=request.model,
+                manifest_hash=model.manifest_hash,
+                status="placed",
+                tier=ticket.tier,
+                confidentiality=node.confidentiality,
+                max_tokens=request.max_tokens,
+                max_price_micro=quote.total_micro,
+                prompt_tokens_estimate=request.prompt_tokens_estimate,
+                hold_micro=hold_micro,
+                ticket_hash=hashlib.sha256(
+                    crypto.canonical_json(ticket_document)
+                ).hexdigest(),
+                price_effective_from=quote.price_effective_from,
+                split=self._split(),
+                input_micro_per_mtok=quote.input_rate,
+                output_micro_per_mtok=quote.output_rate,
+                created_at=now,
+                via_gateway=via_gateway,
+            )
             await self.store.create_job(job)
         except Exception:
             release = getattr(self.store, "release_hold", None)
             if release is not None:
-                await release(job_id)
+                try:
+                    await release(job_id)
+                except Exception:
+                    logger.warning("could not release hold for %s", job_id)
             if reserved_pull and self.pull is not None:
-                await self.pull.release_park_reservation(job_id)
+                try:
+                    await self.pull.release_park_reservation(job_id)
+                except Exception:
+                    logger.warning("could not release park reservation for %s", job_id)
             raise
 
-        await self.store.audit(
-            "job.placed",
-            actor=auth.account_id,
-            subject=job_id,
-            detail={
-                "node_id": node.node_id,
-                "model": request.model,
-                "tier": ticket.tier,
-                "hold_micro": hold_micro,
-                "quoted_micro": quote.total_micro,
-            },
-        )
+        # The job row now exists and owns the reservation until it is claimed
+        # or swept. A DB shed in the audit or in verification sampling must
+        # not turn this already-placed job into a failed request: the client
+        # would retry and the original would sit until the 900 s sweep.
+        try:
+            await self.store.audit(
+                "job.placed",
+                actor=auth.account_id,
+                subject=job_id,
+                detail={
+                    "node_id": node.node_id,
+                    "model": request.model,
+                    "tier": ticket.tier,
+                    "hold_micro": hold_micro,
+                    "quoted_micro": quote.total_micro,
+                },
+            )
+        except Exception as exc:
+            logger.warning("could not audit job.placed for %s: %s", job_id, exc)
         logger.info(
             "placed job %s model=%s node=%s tier=%s hold_micro=%s",
             job_id,
@@ -917,17 +936,20 @@ class Coordinator:
             ticket.tier,
             hold_micro,
         )
-        await self._schedule_verification(
-            job_id=job_id,
-            account_id=auth.account_id,
-            primary_node=node,
-            candidates=candidates,
-            requirements=requirements,
-            request=request,
-            quote=quote,
-            now=now,
-            deterministic=sampling_deterministic,
-        )
+        try:
+            await self._schedule_verification(
+                job_id=job_id,
+                account_id=auth.account_id,
+                primary_node=node,
+                candidates=candidates,
+                requirements=requirements,
+                request=request,
+                quote=quote,
+                now=now,
+                deterministic=sampling_deterministic,
+            )
+        except Exception as exc:
+            logger.warning("verification scheduling failed for %s: %s", job_id, exc)
         return TicketResponse(
             job_id=job_id,
             model=request.model,

@@ -46,6 +46,7 @@ class PullWorker:
         timeout: float = 60.0,
         backoff_base: float = 0.5,
         backoff_max: float = 10.0,
+        start_ack_timeout_seconds: float = 20.0,
         rng: random.Random | None = None,
         clock=time.monotonic,
     ) -> None:
@@ -56,6 +57,11 @@ class PullWorker:
         self.timeout = timeout
         self.backoff_base = backoff_base
         self.backoff_max = backoff_max
+        # A handoff is delivered (and a start watchdog is armed server-side)
+        # before the worker's pull-start POST reaches the coordinator. A
+        # coordinator restart or pool shed must be retried inside that window
+        # instead of stranding the job into a false node strike (C12/Z1b).
+        self.start_ack_timeout_seconds = start_ack_timeout_seconds
         self._rng = rng or random.SystemRandom()
         self._clock = clock
         self._running = True
@@ -191,16 +197,60 @@ class PullWorker:
             raise TypeError("park response is missing job_id or claim_id")
         return body
 
+    async def _ack_start(
+        self, client: httpx.AsyncClient, job_id: str, claim_id: str
+    ) -> None:
+        deadline = self._clock() + self.start_ack_timeout_seconds
+        attempt = 0
+        while True:
+            _, envelope = self._headers(job_id, claim_id)
+            try:
+                acked = await client.post(
+                    f"{self.coordinator_url}/api/ai/v1/jobs/{job_id}/pull-start",
+                    json=envelope,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                )
+            except httpx.TransportError as exc:
+                now = self._clock()
+                if now >= deadline:
+                    raise
+                delay = min(self.backoff_base * (2**attempt), 2.0)
+                delay = min(delay, max(0.0, deadline - now))
+                attempt = min(attempt + 1, 16)
+                logger.warning(
+                    "pull-start for %s failed (%s: %s); retry in %.2fs",
+                    job_id,
+                    type(exc).__name__,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            if acked.status_code < 400:
+                return
+            retryable = acked.status_code in (408, 429) or acked.status_code >= 500
+            if not retryable:
+                acked.raise_for_status()
+                return
+            now = self._clock()
+            if now >= deadline:
+                acked.raise_for_status()
+                return
+            delay = min(self.backoff_base * (2**attempt), 2.0)
+            delay = min(delay, max(0.0, deadline - now))
+            attempt = min(attempt + 1, 16)
+            logger.warning(
+                "pull-start for %s answered %s; retry in %.2fs",
+                job_id,
+                acked.status_code,
+                delay,
+            )
+            await asyncio.sleep(delay)
+
     async def handle(self, client: httpx.AsyncClient, job: dict[str, Any]) -> None:
         job_id = str(job["job_id"])
         claim_id = str(job["claim_id"])
-        _, envelope = self._headers(job_id, claim_id)
-        acked = await client.post(
-            f"{self.coordinator_url}/api/ai/v1/jobs/{job_id}/pull-start",
-            json=envelope,
-            headers={"Authorization": f"Bearer {self.api_key}"},
-        )
-        acked.raise_for_status()
+        await self._ack_start(client, job_id, claim_id)
         try:
             await self.upload(client, job_id, claim_id, job.get("sealed") or {})
         except asyncio.CancelledError:
