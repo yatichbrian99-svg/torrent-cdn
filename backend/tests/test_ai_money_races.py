@@ -936,3 +936,156 @@ async def test_verification_receipt_on_the_customer_route(race):
 
     _print_table("X2 verification receipts on the customer route", verified)
     await _batch_assertions(env, f"verification-routing ({RACE_REPEATS} runs)")
+
+
+# ── C13/Y1: missing settlement interleavings ────────────────────────────────
+
+
+async def _settleable_job(env, *, input_tokens: int = 40, output_tokens: int = 8):
+    from app.ai.receipts import ReceiptPayload
+    from app.ai.store import PostgresStore
+
+    job = await _place(env, env.node.node_id)
+    await env.pool.execute(
+        "UPDATE ai_jobs SET via_gateway = TRUE WHERE job_id = $1", job["job_id"]
+    )
+    store = PostgresStore(env.pool, env.coordinator.settings)
+    payload = _payload(job, input_tokens=input_tokens, output_tokens=output_tokens)
+    await store.save_receipt(
+        job["job_id"], "worker", job["node_id"], {"payload": payload}
+    )
+    return job["job_id"], store, ReceiptPayload(**payload)
+
+
+async def _settlement_invariants(env, job_id: str) -> None:
+    legs = await env.pool.fetch(
+        "SELECT kind, amount_micro FROM ai_ledger_entries WHERE job_id = $1 "
+        "AND kind IN ('job_compute','job_seeder','job_platform')",
+        job_id,
+    )
+    row = await env.pool.fetchrow(
+        "SELECT status, total_micro FROM ai_jobs WHERE job_id = $1", job_id
+    )
+    assert len(legs) in (0, 3), [dict(leg) for leg in legs]
+    if legs:
+        assert row["status"] == "settled"
+        assert sum(int(leg["amount_micro"]) for leg in legs) == int(row["total_micro"])
+        compute = [leg for leg in legs if leg["kind"] == "job_compute"]
+        assert len(compute) == 1
+
+
+async def test_deferred_close_racing_late_measurement_posts_once(race):
+    """The C12 S-b race: deferred close without measurement vs late measurement."""
+    from app.ai.keyring import KeyRing
+    from app.ai.service import Coordinator
+    from app.ai.store import PostgresStore
+
+    env = race
+
+    class _BeforeMeasurementStore(PostgresStore):
+        async def get_gateway_measurement(self, job_id: str):
+            return None
+
+    for _ in range(RACE_REPEATS):
+        job_id, store, receipt = await _settleable_job(env)
+        await env.pool.execute(
+            """INSERT INTO ai_receipts (job_id, kind, node_id, body)
+               VALUES ($1, 'gateway', $2, $3::jsonb)
+               ON CONFLICT (job_id, kind) DO UPDATE SET body = EXCLUDED.body""",
+            job_id,
+            env.node.node_id,
+            __import__("json").dumps(
+                {
+                    "job_id": job_id,
+                    "prompt_tokens": 40,
+                    "completion_tokens": 8,
+                    "token_frames": 8,
+                    "output_sha256": "e" * 64,
+                    "measured_at": 1,
+                }
+            ),
+        )
+        stale_a, stale_b = await asyncio.gather(
+            store.get_job(job_id), store.get_job(job_id)
+        )
+        assert stale_a is not None and stale_b is not None
+        settings = env.coordinator.settings
+        keyring = KeyRing.generate("x2-c13")
+        deferred = Coordinator(
+            store=_BeforeMeasurementStore(env.pool, settings),
+            keyring=keyring,
+            settings=settings,
+        )
+        late = Coordinator(store=store, keyring=keyring, settings=settings)
+        await asyncio.gather(
+            deferred._reconcile_and_settle(stale_a, receipt, allow_wait=False),
+            late._reconcile_and_settle(stale_b, receipt, allow_wait=False),
+        )
+        await _settlement_invariants(env, job_id)
+    await _batch_assertions(env, f"deferred-vs-late-measurement ({RACE_REPEATS} runs)")
+
+
+async def test_abort_path_measurement_racing_receipt_posts_once(race):
+    """Abort-path measurement and worker receipt settle one job concurrently."""
+    from app.ai.keyring import KeyRing
+    from app.ai.receipts import ReceiptPayload
+    from app.ai.service import Coordinator
+
+    env = race
+    settings = env.coordinator.settings
+    keyring = KeyRing.generate("x2-c13")
+    for _ in range(RACE_REPEATS):
+        job_id, store, receipt = await _settleable_job(env)
+        abort_payload = {
+            "job_id": job_id,
+            "node_id": env.node.node_id,
+            "account_id": receipt.account_id,
+            "model": receipt.model,
+            "manifest_hash": receipt.manifest_hash,
+            "input_tokens": 40,
+            "output_tokens": 4,
+            "output_sha256": hashlib.sha256(b"abort").hexdigest(),
+            "started_at": receipt.started_at,
+            "finished_at": receipt.finished_at,
+        }
+        abort = ReceiptPayload(**abort_payload)
+        stale_a, stale_b = await asyncio.gather(
+            store.get_job(job_id), store.get_job(job_id)
+        )
+        assert stale_a is not None and stale_b is not None
+        c1 = Coordinator(store=store, keyring=keyring, settings=settings)
+        c2 = Coordinator(store=store, keyring=keyring, settings=settings)
+        await asyncio.gather(
+            c1._reconcile_and_settle(stale_a, receipt, allow_wait=False),
+            c2._reconcile_and_settle(stale_b, abort, allow_wait=False),
+        )
+        await _settlement_invariants(env, job_id)
+    await _batch_assertions(env, f"abort-measurement-vs-receipt ({RACE_REPEATS} runs)")
+
+
+async def test_sweep_racing_deferred_close_posts_once(race):
+    """Expiry sweep and the deferred close race on the same placed job."""
+    from app.ai.keyring import KeyRing
+    from app.ai.service import Coordinator
+
+    env = race
+    settings = env.coordinator.settings
+    keyring = KeyRing.generate("x2-c13")
+    for index in range(RACE_REPEATS):
+        job_id, store, receipt = await _settleable_job(env)
+        await env.pool.execute(
+            """UPDATE ai_jobs SET created_at = NOW() - interval '899 seconds'
+                   - ($2 || ' milliseconds')::interval
+               WHERE job_id = $1""",
+            job_id,
+            str(index * 40),
+        )
+        stale = await store.get_job(job_id)
+        assert stale is not None
+        close = Coordinator(store=store, keyring=keyring, settings=settings)
+        await asyncio.gather(
+            close._reconcile_and_settle(stale, receipt, allow_wait=False),
+            env.coordinator.expire_stale_jobs(),
+        )
+        await _settlement_invariants(env, job_id)
+    await _batch_assertions(env, f"sweep-vs-deferred-close ({RACE_REPEATS} runs)")

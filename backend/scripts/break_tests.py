@@ -27,6 +27,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTATIONS = [
     {
+        "control": "a stale second settlement returns the existing outcome (C13/Y1)",
+        "path": "app/ai/store.py",
+        "find": '        if stored.status in {"settled", "disputed", "failed", "expired"}:\n',
+        "replace": "        if False:  # C13/Y1 mutant: ignore the stored settled status\n",
+        "test": "tests/test_ai_double_settlement.py::test_memory_store_stale_second_settlement_posts_nothing_and_keeps_totals",
+    },
+    {
         "control": "a measurement whose settlement lost the request pool budget still settles (C12/Z1)",
         "path": "app/ai/service.py",
         "find": (
@@ -55,8 +62,8 @@ MUTATIONS = [
     {
         "control": "receipt signature verification",
         "path": "app/ai/receipts.py",
-        "find": "    if not crypto.verify(\n        RECEIPT_DOMAIN, payload, str(document.get(\"sig\", \"\")), worker_public_key\n    ):",
-        "replace": "    if False and not crypto.verify(\n        RECEIPT_DOMAIN, payload, str(document.get(\"sig\", \"\")), worker_public_key\n    ):",
+        "find": '    if not crypto.verify(\n        RECEIPT_DOMAIN, payload, str(document.get("sig", "")), worker_public_key\n    ):',
+        "replace": '    if False and not crypto.verify(\n        RECEIPT_DOMAIN, payload, str(document.get("sig", "")), worker_public_key\n    ):',
         "test": "tests/test_ai_components.py::TestReceipts::test_flipped_signature_rejected",
     },
     {
@@ -194,7 +201,7 @@ MUTATIONS = [
         ),
         "replace": (
             "        job.receipt = document\n"
-            "        return self._settlement_response(job, \"awaiting client ack\")\n"
+            '        return self._settlement_response(job, "awaiting client ack")\n'
         ),
         "test": (
             "tests/test_ai_service.py::TestEncryptedJob"
@@ -258,9 +265,7 @@ MUTATIONS = [
             "        if active >= self.settings.max_concurrent_jobs_per_key:\n"
             "            raise ConcurrencyLimitExceeded(\n"
         ),
-        "replace": (
-            "        if False:\n" "            raise ConcurrencyLimitExceeded(\n"
-        ),
+        "replace": ("        if False:\n            raise ConcurrencyLimitExceeded(\n"),
         "test": (
             "tests/test_ai_service.py::TestConcurrentJobCap"
             "::test_the_cap_refuses_before_any_work_and_creates_no_job"
@@ -368,11 +373,11 @@ MUTATIONS = [
         "control": "production refuses an auto-verified address for the signup credit",
         "path": "app/ai/service.py",
         "find": (
-            "        auto_proof_ok = proof == \"auto\" and (\n"
+            '        auto_proof_ok = proof == "auto" and (\n'
             "            not self.settings.is_production or "
             "self.settings.signup_allow_auto_verified\n"
             "        )\n"
-            "        if proof != \"link\" and not auto_proof_ok:\n"
+            '        if proof != "link" and not auto_proof_ok:\n'
         ),
         "replace": "        if False:\n",
         "test": (
@@ -503,10 +508,7 @@ MUTATIONS = [
             "        if run.output_sha256 is not None:\n"
             "            if not crypto.constant_time_eq(run.output_sha256, digest):"
         ),
-        "replace": (
-            "        if run.output_sha256 is not None:\n"
-            "            if False:"
-        ),
+        "replace": ("        if run.output_sha256 is not None:\n            if False:"),
         "test": (
             "tests/test_ai_adversary_c8.py::TestCanaryAttacks"
             "::test_x1_replaying_a_different_answer_is_refused"
@@ -539,7 +541,7 @@ MUTATIONS = [
         ),
         "replace": (
             "                if remaining <= 0:\n"
-            "                    kwargs[\"timeout\"] = 0.001\n"
+            '                    kwargs["timeout"] = 0.001\n'
         ),
         "test": (
             "tests/test_db_pool_budget.py::TestOneWaitBudgetPerRequest"
@@ -553,12 +555,12 @@ MUTATIONS = [
         "path": "app/ai/service.py",
         "find": (
             "                return VerificationReceiptResponse(\n"
-            "                    status=str(result.get(\"status\") or \"unknown\"),"
+            '                    status=str(result.get("status") or "unknown"),'
         ),
         "replace": (
             "                return VerificationReceiptResponse(**result)\n"
             "                return VerificationReceiptResponse(  # noqa: unreachable\n"
-            "                    status=str(result.get(\"status\") or \"unknown\"),"
+            '                    status=str(result.get("status") or "unknown"),'
         ),
         "test": (
             "tests/test_ai_verification_receipt_route.py"
@@ -579,7 +581,15 @@ def run(mutation: dict) -> subprocess.CompletedProcess:
     if "check" in mutation:
         command = [sys.executable, *mutation["check"]]
     else:
-        command = [sys.executable, "-m", "pytest", mutation["test"], "-q", "-p", "no:cacheprovider"]
+        command = [
+            sys.executable,
+            "-m",
+            "pytest",
+            mutation["test"],
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ]
     return subprocess.run(
         command,
         cwd=ROOT,
@@ -637,7 +647,8 @@ def main() -> int:
         if baseline.returncode != 0:
             entry.update(
                 status="HARNESS-ERROR",
-                detail="baseline test already fails before mutation:\n" + tail(baseline),
+                detail="baseline test already fails before mutation:\n"
+                + tail(baseline),
             )
             results.append(entry)
             unproven += 1
@@ -670,7 +681,9 @@ def main() -> int:
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(report, indent=2))
-    print(f"\n{len(results) - unproven}/{len(results)} controls proven; {unproven} unproven")
+    print(
+        f"\n{len(results) - unproven}/{len(results)} controls proven; {unproven} unproven"
+    )
     return 0 if unproven == 0 else 1
 
 

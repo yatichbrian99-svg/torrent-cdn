@@ -176,6 +176,11 @@ CREATE INDEX IF NOT EXISTS idx_ai_ledger_accounts ON ai_ledger_entries(debit_acc
 -- At 41k jobs / 123k entries it ran 35+ minutes without finishing and the
 -- 110-minute detection soak never wrote its report.
 CREATE INDEX IF NOT EXISTS idx_ai_ledger_job ON ai_ledger_entries(job_id, kind);
+-- C13/Y1: a job can have at most one settlement posting per split kind,
+-- whatever code path or idempotency key tries to write it.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_ledger_one_settlement_per_job_kind
+    ON ai_ledger_entries(job_id, kind)
+    WHERE kind IN ('job_compute', 'job_seeder', 'job_platform');
 
 CREATE TABLE IF NOT EXISTS ai_receipts (
     id BIGSERIAL PRIMARY KEY,
@@ -1520,32 +1525,35 @@ class MemoryStore:
         total_micro: int,
         dispute_reason: str | None,
     ) -> JobRecord:
-        if job.status == "settled":
-            return job
+        # C13/Y1: single settlement per job. The stored record is authoritative;
+        # a stale caller must return the existing outcome and write nothing.
+        stored = self.jobs.get(job.job_id, job)
+        if stored.status in {"settled", "disputed", "failed", "expired"}:
+            return stored
         if dispute_reason is not None:
-            job.status = "disputed"
-            job.dispute_reason = dispute_reason
-            job.input_tokens = input_tokens
-            job.output_tokens = output_tokens
-            return job
+            stored.status = "disputed"
+            stored.dispute_reason = dispute_reason
+            stored.input_tokens = input_tokens
+            stored.output_tokens = output_tokens
+            return stored
         settlement = self.ledger.settle(
-            job_id=job.job_id,
+            job_id=stored.job_id,
             total_micro=total_micro,
-            split=job.split,
-            compute_account=compute_earnings(job.node_id),
+            split=stored.split,
+            compute_account=compute_earnings(stored.node_id),
             seeder_account=SEEDER_POOL,
             platform_account=PLATFORM_REVENUE,
             at=int(self._clock()),
         )
-        job.status = "settled"
-        job.input_tokens = input_tokens
-        job.output_tokens = output_tokens
-        job.total_micro = settlement.total_micro
-        job.compute_micro = settlement.compute_micro
-        job.seeder_micro = settlement.seeder_micro
-        job.platform_micro = settlement.platform_micro
-        job.settled_at = int(self._clock())
-        return job
+        stored.status = "settled"
+        stored.input_tokens = input_tokens
+        stored.output_tokens = output_tokens
+        stored.total_micro = settlement.total_micro
+        stored.compute_micro = settlement.compute_micro
+        stored.seeder_micro = settlement.seeder_micro
+        stored.platform_micro = settlement.platform_micro
+        stored.settled_at = int(self._clock())
+        return stored
 
     async def mark_job(self, job_id: str, **fields: Any) -> None:
         job = self.jobs.get(job_id)
@@ -3170,8 +3178,14 @@ class PostgresStore:
     ) -> JobRecord:
         if job.status == "settled":
             return job
+        terminal = {"settled", "disputed", "failed", "expired"}
         if dispute_reason is not None:
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire() as conn, conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT * FROM ai_jobs WHERE job_id = $1 FOR UPDATE", job.job_id
+                )
+                if row is not None and row["status"] in terminal:
+                    return _row_to_job(row)
                 await conn.execute(
                     """
                     UPDATE ai_jobs SET status = 'disputed', dispute_reason = $2,
@@ -3183,9 +3197,10 @@ class PostgresStore:
                     input_tokens,
                     output_tokens,
                 )
-            job.status = "disputed"
-            job.dispute_reason = dispute_reason
-            return job
+                row = await conn.fetchrow(
+                    "SELECT * FROM ai_jobs WHERE job_id = $1", job.job_id
+                )
+            return _row_to_job(row) if row is not None else job
 
         amounts = split_amounts(total_micro, job.split)
         compute = amounts.compute_micro
@@ -3208,57 +3223,80 @@ class PostgresStore:
         ]
         for debit, _credit, _amount, kind in entries:
             assert_credit_debit_is_inference(debit, kind)
-        async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtext($1))", job.account_id
-            )
-            for debit, credit, amount, kind in entries:
-                if amount <= 0:
-                    continue
+        try:
+            async with self.pool.acquire() as conn, conn.transaction():
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))", job.account_id
+                )
+                # C13/Y1: lock the job row and re-read its status under the lock.
+                # The old check only looked at the passed JobRecord, so two
+                # concurrent settlements both posted and the second overwrote
+                # the totals while the ledger kept the first split.
+                row = await conn.fetchrow(
+                    "SELECT * FROM ai_jobs WHERE job_id = $1 FOR UPDATE", job.job_id
+                )
+                if row is not None and row["status"] in terminal:
+                    return _row_to_job(row)
+                existing = await conn.fetchval(
+                    """
+                    SELECT COUNT(*) FROM ai_ledger_entries
+                    WHERE job_id = $1
+                      AND kind IN ('job_compute','job_seeder','job_platform')
+                    """,
+                    job.job_id,
+                )
+                if int(existing or 0) > 0:
+                    return _row_to_job(row) if row is not None else job
                 await conn.execute(
                     """
+                    UPDATE ai_holds SET status = 'settled' WHERE job_id = $1
+                    """,
+                    job.job_id,
+                )
+                for debit, credit, amount, kind in entries:
+                    if amount <= 0:
+                        continue
+                    await conn.execute(
+                        """
                         INSERT INTO ai_ledger_entries (
                             debit_account, credit_account, amount_micro,
                             idempotency_key, kind, job_id, created_at
                         ) VALUES ($1,$2,$3,$4,$5,$6,$7)
-                        ON CONFLICT (idempotency_key) DO NOTHING
                         """,
-                    debit,
-                    credit,
-                    amount,
-                    f"settle:{job.job_id}:{kind}",
-                    kind,
-                    job.job_id,
-                    int(time.time()),
-                )
-            await conn.execute(
-                "UPDATE ai_holds SET status = 'settled' WHERE job_id = $1", job.job_id
-            )
-            await conn.execute(
-                """
+                        debit,
+                        credit,
+                        amount,
+                        f"settle:{job.job_id}:{kind}",
+                        kind,
+                        job.job_id,
+                        int(time.time()),
+                    )
+                await conn.execute(
+                    """
                     UPDATE ai_jobs SET status = 'settled', input_tokens = $2,
                         output_tokens = $3, total_micro = $4, compute_micro = $5,
                         seeder_micro = $6, platform_micro = $7, settled_at = NOW(),
                         updated_at = NOW()
                     WHERE job_id = $1
                     """,
-                job.job_id,
-                input_tokens,
-                output_tokens,
-                total_micro,
-                compute,
-                seeder,
-                platform,
-            )
-        job.status = "settled"
-        job.input_tokens = input_tokens
-        job.output_tokens = output_tokens
-        job.total_micro = total_micro
-        job.compute_micro = compute
-        job.seeder_micro = seeder
-        job.platform_micro = platform
-        job.settled_at = int(time.time())
-        return job
+                    job.job_id,
+                    input_tokens,
+                    output_tokens,
+                    total_micro,
+                    compute,
+                    seeder,
+                    platform,
+                )
+                row = await conn.fetchrow(
+                    "SELECT * FROM ai_jobs WHERE job_id = $1", job.job_id
+                )
+            return _row_to_job(row) if row is not None else job
+        except UniqueViolationError:
+            # C13/Y1: the unique settlement index is the independent backstop.
+            # A second writer that slipped past the row lock is rejected with
+            # no partial writes; return the existing outcome, never a 500.
+            existing_job = await self.get_job(job.job_id)
+            return existing_job if existing_job is not None else job
 
     async def mark_job(self, job_id: str, **fields: Any) -> None:
         allowed = {"status", "node_id", "ticket_hash"}

@@ -459,3 +459,23 @@ committed under `docs/tcdn-ai/evidence/c11/SUMMARY.md` and
   pull_handoff_failed 178, pull_store_unavailable 1, rate_limit_unavailable 17.
 * Z7 not complete: S-b ledger race fix pending (see above); final S-b rerun
   needed after fix. CI on `0da86a9` (docs only) not yet watched.
+
+### C13/Y1 double settlement (2026-12-17)
+
+* Failing tests first (4/4 failed, `c13-y1-fail.log`): stale Memory/Postgres
+  settle overwrote totals; concurrent store race left ledger 24 vs job 66;
+  service deferred close vs late measurement overwrote totals.
+* Fix in layers: `PostgresStore.settle_job` row lock + re-read status +
+  existing-postings check; unique index
+  `idx_ai_ledger_one_settlement_per_job_kind` on `(job_id, kind)` for
+  settlement kinds; `MemoryStore.settle_job` stored-record authority.
+* Two-process race harness: 200 runs per pair, 5 pairs, 0 double postings,
+  0 totals mismatch, 0 jobs paid to >1 worker, ledger PASS all pairs
+  (`c13-race-200.log`); one sweep-pair intermittent varchar(128) harness
+  error, not traced yet.
+* X2 suite gained 3 missing interleavings; C13 break control CAUGHT (1/1).
+* Economic decision: keep `gateway_measured_after_settlement` flag with no
+  second posting; correction (42 micro on job 04c3) is a billing-model
+  decision, not implemented.
+* Pending: scratch-worktree lock/constraint proofs, full lane on fix, push,
+  CI, final soaks.
