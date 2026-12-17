@@ -303,7 +303,7 @@ async def _verify(pair: str, job_ids: list[str]) -> dict:
             if len({leg["credit_account"] for leg in compute}) > 1:
                 multipayee += 1
     ledger = subprocess.run(  # noqa: ASYNC221
-        [
+        [  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             sys.executable,
             "scripts/ledger_invariants.py",
             "--database-url",
