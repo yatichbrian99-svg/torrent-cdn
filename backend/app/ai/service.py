@@ -4258,6 +4258,44 @@ class Coordinator:
         task.add_done_callback(self._background_settles.discard)
         return task
 
+    async def _wait_for_late_gateway_measurement(self, job_id: str) -> None:
+        """R9/Z2b: do not close at zero while a pull frame consumer is active.
+
+        The R9 window is 5 s, but a pull gateway can wait up to its idle
+        timeout (60 s in the soak, 30 s default) before the abort path writes
+        its F1-a measurement. On S-a job d130834db6174b8485d0f9f24d92c8be the
+        deferred close settled at zero 55 s before that measurement landed,
+        producing the one ``capped_by_missing_measurement`` job. While the
+        frame-consumer progress marker is fresh, wait until that consumer's
+        idle deadline (plus a small margin), then close at zero only if no
+        measurement arrived. A job with no consumer still closes at the window.
+        """
+        frames = self.pull_frames
+        if frames is None or not self.settings.gateway_billing_authority:
+            return
+        try:
+            age = await frames.consumer_age(job_id)
+        except Exception:
+            return
+        if age is None:
+            return
+        idle = float(self.settings.pull_gateway_idle_timeout_seconds)
+        if idle <= 0 or age >= idle:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (idle - age) + 1.0
+        poll = max(0.05, min(0.5, idle / 10.0))
+        while True:
+            if await self.store.get_gateway_measurement(job_id) is not None:
+                return
+            current = await self.store.get_job(job_id)
+            if current is None or current.status in {"settled", "failed", "expired"}:
+                return
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(poll, remaining))
+
     async def _settle_unmeasured_later(self, job_id: str, window: float) -> None:
         try:
             await asyncio.sleep(window)
@@ -4273,6 +4311,10 @@ class Coordinator:
             # path already settled returned above.
             receipt_doc = job.receipt or await self.store.get_receipt(job_id)
             if receipt_doc is None:
+                return
+            await self._wait_for_late_gateway_measurement(job_id)
+            job = await self.store.get_job(job_id)
+            if job is None or job.status in {"settled", "failed", "expired"}:
                 return
             await self._reconcile_and_settle(
                 job, ReceiptPayload(**receipt_doc["payload"]), allow_wait=False

@@ -82,7 +82,9 @@ def _settings() -> AISettings:
     )
 
 
-async def _seed_job(store, coordinator, account_id, index: int):
+async def _seed_job(
+    store, coordinator, account_id, index: int, *, output_tokens: int = 3
+):
     job_id = f"{index:032x}"
     job = JobRecord(
         job_id=job_id,
@@ -119,7 +121,7 @@ async def _seed_job(store, coordinator, account_id, index: int):
                 "model": "llama-3.1-8b-instruct",
                 "manifest_hash": "a" * 64,
                 "input_tokens": 4,
-                "output_tokens": 3,
+                "output_tokens": output_tokens,
                 "output_sha256": "c" * 64,
                 "started_at": 0,
                 "finished_at": 1,
@@ -293,4 +295,121 @@ async def test_the_deferred_close_settles_a_measured_job_left_placed():
     job = await store.get_job(job_id)
     assert job.status == "settled"
     assert job.output_tokens == 2
+    assert await store.held_micro(account_id) == 0
+
+
+class _FreshConsumer:
+    """A gateway frame consumer whose last progress marker is ``age`` s old."""
+
+    def __init__(self, age: float = 0.0) -> None:
+        self.age = age
+        self.calls = 0
+
+    async def consumer_age(self, job_id: str) -> float:
+        self.calls += 1
+        return self.age
+
+
+def _late_settings() -> AISettings:
+    return _settings().model_copy(
+        update={
+            "pull_gateway_idle_timeout_seconds": 0.4,
+            "pull_frame_poll_seconds": 0.05,
+        }
+    )
+
+
+async def _late_job(store, account_id: str, index: int) -> str:
+    return await _seed_job(store, None, account_id, index, output_tokens=14)
+
+
+async def _late_measurement(coordinator, job_id: str, delay: float) -> None:
+    await asyncio.sleep(delay)
+    await coordinator.submit_gateway_measurement(
+        job_id,
+        GatewayMeasurement(
+            job_id=job_id,
+            prompt_tokens=4,
+            completion_tokens=14,
+            token_frames=7,
+            output_sha256="e" * 64,
+            measured_at=1,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_late_abort_measurement_is_not_capped_by_missing_measurement():
+    """C12/Z2b: the 5 s R9 close beat the abort-path measurement by 55 s.
+
+    In S-a the pull gateway waited out its 60 s idle timeout, then
+    ``_measured_on_every_exit`` wrote the F1-a measurement at 60.1 s, while the
+    deferred close had already settled at zero at 5 s. That produced one
+    ``capped_by_missing_measurement`` job. While a live frame consumer's
+    progress marker is fresh, the close must wait until that consumer's idle
+    deadline (the same bound the gateway uses), then close at zero only if no
+    measurement arrived.
+    """
+    settings = _late_settings()
+    store = _PoolBoundStore(settings, _TimedPool(_RecordingPool()))
+    await store.init()
+    account_id = "55555555-5555-4555-8555-555555555555"
+    await store.credit(
+        account_id,
+        1_000_000,
+        source="c12-z2b",
+        idempotency_key="c12-z2b-counter",
+        kind="credit_purchase",
+    )
+    job_id = await _late_job(store, account_id, 41)
+    coordinator = Coordinator(
+        store=store,
+        keyring=KeyRing.generate("coordinator-test"),
+        settings=settings,
+    )
+    coordinator.pull_frames = _FreshConsumer(0.02)
+    close = coordinator._settle_unmeasured_after_window(job_id, 0.05)
+    await asyncio.gather(close, _late_measurement(coordinator, job_id, 0.15))
+    job = await store.get_job(job_id)
+    assert job is not None and job.status == "settled"
+    assert job.output_tokens == 14, (
+        "the deferred close settled at zero before the abort measurement landed"
+    )
+    assert await store.held_micro(account_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_fifty_late_measurements_per_exit_path_across_two_replicas():
+    """C12/Z2b: 50 runs on each exit path, split across two coordinator replicas."""
+    settings = _late_settings()
+    store = _PoolBoundStore(settings, _TimedPool(_RecordingPool()))
+    await store.init()
+    keyring = KeyRing.generate("coordinator-test")
+    replicas = [
+        Coordinator(store=store, keyring=keyring, settings=settings),
+        Coordinator(store=store, keyring=keyring, settings=settings),
+    ]
+    account_id = "66666666-6666-4666-8666-666666666666"
+    await store.credit(
+        account_id,
+        5_000_000,
+        source="c12-z2b-fifty",
+        idempotency_key="c12-z2b-fifty-counter",
+        kind="credit_purchase",
+    )
+    results: dict[str, list[int]] = {"abort": [], "final": []}
+    for path_index, (path, delay) in enumerate((("abort", 0.15), ("final", 0.25))):
+        outcomes = []
+        for index in range(50):
+            job_id = await _late_job(store, account_id, path_index * 1000 + index)
+            replica = replicas[index % 2]
+            replica.pull_frames = _FreshConsumer(0.02)
+            close = replica._settle_unmeasured_after_window(job_id, 0.05)
+            await asyncio.gather(close, _late_measurement(replica, job_id, delay))
+            job = await store.get_job(job_id)
+            assert job is not None
+            outcomes.append(job.output_tokens)
+        results[path] = outcomes
+    assert results["abort"] == [14] * 50
+    assert results["final"] == [14] * 50
     assert await store.held_micro(account_id) == 0
