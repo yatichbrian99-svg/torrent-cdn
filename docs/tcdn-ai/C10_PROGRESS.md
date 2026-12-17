@@ -488,3 +488,14 @@ committed under `docs/tcdn-ai/evidence/c11/SUMMARY.md` and
 * Scratch proofs: constraint-only 4/4 pass (clean UniqueViolation catch), lock
   only 4/4 pass, neither (old ON CONFLICT DO NOTHING + guards disabled) 3
   failed.
+* CI on code tip `1a4d753`: 19 pass, 4 skipping, 0 pending/fail (tests, ZAP
+  included). First run failed SAST on new race script (`subprocess.run` with
+  env DSN, false positive); fixed with inline `nosemgrep` on fixed argv, local
+  semgrep exit 0, SAST passed on rerun. PR #89 remains DRAFT.
+* C13 not finished. Next exact item: Y2 failing tests for orphan-hold sweep
+  (mid-placement >60 s hold released; create_job after release; Postgres
+  settle_job without open-hold guard), then fix both stores; then Y3 remaining
+  gates (dark-boot lane, dark_boot_proof.sh, http_fuzz 2 seeds, route/admin
+  counts, Docker import, break_tests 42+/42+, canary tests) and Y4 final soaks
+  at final commit; Y5 trivy HIGH table + newer pinned base digest test; Y6
+  STATE/C10_FINAL.
