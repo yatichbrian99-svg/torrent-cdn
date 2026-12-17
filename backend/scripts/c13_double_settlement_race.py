@@ -260,7 +260,7 @@ async def _worker(
                     await coordinator._reconcile_and_settle(
                         copy.deepcopy(job), receipt, allow_wait=False
                     )
-        except Exception as exc:  # noqa: BLE001 - counted, then reported
+        except Exception as exc:
             errors += 1
             print(
                 f"worker error pair={pair} side={side} job={job_id}: {type(exc).__name__}: {exc}",
