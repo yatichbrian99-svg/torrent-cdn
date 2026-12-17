@@ -12,9 +12,10 @@ Bearer``) and shares the native surface's rate-limit buckets.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
@@ -26,6 +27,7 @@ from . import gateway as gateway_module
 from .errors import AIError, UnavailableError
 from .gateway import (
     Gateway,
+    GatewayStream,
     chunk_body,
     completion_body,
     model_list_body,
@@ -152,10 +154,134 @@ async def list_models(
     return model_list_body(await coordinator.list_models())
 
 
+def stream_error_payload(exc: BaseException) -> dict[str, Any]:
+    """The error event for a failure *after* the SSE headers are sent.
+
+    An ``AIError`` keeps its stable code; anything else (a Redis pool error, a
+    socket reset, a bug) becomes ``worker_stream_failed`` rather than escaping
+    the generator, which uvicorn would report as an unhandled 500 and the
+    client would see as a truncated body with no code (C6b/A3).
+    """
+    if isinstance(exc, AIError):
+        return {"error": openai_error_payload(exc)}
+    return {
+        "error": {
+            "message": "worker stream failed",
+            "type": "server_error",
+            "param": None,
+            "code": "worker_stream_failed",
+        }
+    }
+
+
 def _sse(payload: dict[str, Any] | str) -> str:
     if isinstance(payload, str):
         return f"data: {payload}\n\n"
     return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
+
+
+async def _measured_on_every_exit(
+    source: AsyncGenerator[str, None],
+    gateway: Gateway,
+    stream: GatewayStream,
+    delivered: list[str],
+) -> AsyncIterator[str]:
+    """Pass the event stream through, and measure the delivery however it ends.
+
+    F1-a: a customer disconnect cancels the response generator at a ``yield``,
+    and the streaming route's branches below never run — so the gateway's only
+    measurement writer (``_finalize``) was skipped and the job later settled at
+    zero output for output that had been served. This wrapper's ``finally`` runs
+    on completion, on both error exits, and on a cancelled/disconnected client.
+
+    The call is idempotent: the normal exit already measured, and
+    ``settle_abandoned`` writes nothing when a measurement exists or when no
+    token was delivered (R9's zero-frame rule).
+    """
+    try:
+        async for chunk in source:
+            yield chunk
+    finally:
+        # Scheduled, never awaited: this ``finally`` also runs while the task is
+        # being cancelled, and an await here can be cancelled with it. The task
+        # is referenced by the coordinator, so it outlives the disconnect.
+        gateway.abandon(stream, "".join(delivered))
+        # ``async for`` does not close its iterator, so closing this wrapper did
+        # not close the generators underneath it: a stalled or disconnected
+        # client left the worker's frame stream (and, for a pull job, its Redis
+        # stream) open. Close the chain explicitly, innermost last — unless a
+        # stall already handed the worker's stream to the background drain, which
+        # now owns it (F1-e).
+        await source.aclose()
+        if stream.drain_task is None:
+            await stream.events.aclose()
+
+
+class _BoundedStreamingResponse(StreamingResponse):
+    """An SSE response that never waits forever on a client that stopped reading.
+
+    F1-e: uvicorn's ``send`` awaits socket flow control, so a client that reads
+    the headers and then stops reading (without closing) blocked the response
+    task forever. Each body write is bounded by ``drain_timeout``; when it
+    expires the response abandons the stream the same way a disconnect does
+    (the body iterator's ``finally`` writes the F1-a measurement and closes the
+    worker stream) and returns without the completing event. uvicorn then closes
+    the transport, so the connection and the request task are released.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        drain_timeout: float,
+        on_stall: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.drain_timeout = drain_timeout
+        self.on_stall = on_stall
+        self.stalled = False
+
+    async def stream_response(self, send: Any) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": self.status_code,
+                "headers": self.raw_headers,
+            }
+        )
+        async for chunk in self.body_iterator:
+            if not isinstance(chunk, bytes | memoryview):
+                chunk = chunk.encode(self.charset)
+            try:
+                await asyncio.wait_for(
+                    send(
+                        {
+                            "type": "http.response.body",
+                            "body": chunk,
+                            "more_body": True,
+                        }
+                    ),
+                    timeout=self.drain_timeout,
+                )
+            except TimeoutError:
+                self.stalled = True
+                logger.warning(
+                    "gateway stream abandoned: the client stopped draining for %.1f s",
+                    self.drain_timeout,
+                )
+                if self.on_stall is not None:
+                    self.on_stall()
+                break
+        # Runs on completion, on a stall, and on a cancelled request: the
+        # wrapper's ``finally`` is what measures an abandoned completion.
+        closer = getattr(self.body_iterator, "aclose", None)
+        if closer is not None:
+            await closer()
+        if self.stalled:
+            # Do not wait for a peer that is not reading. Returning without the
+            # completing event makes uvicorn close the transport.
+            return
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
 @router.post("/v1/chat/completions")
@@ -201,8 +327,12 @@ async def chat_completions(
         await events.aclose()
         raise
 
-    async def event_stream() -> AsyncIterator[str]:
-        pieces: list[str] = []
+    # Held outside the generator so the wrapper below can still see what was
+    # delivered when a disconnect tears the generator down (F1-a).
+    delivered: list[str] = []
+
+    async def event_stream() -> AsyncGenerator[str, None]:
+        pieces = delivered
         receipt: dict[str, Any] = {}
         yield _sse(
             chunk_body(
@@ -227,24 +357,13 @@ async def chat_completions(
                 elif kind == "final":
                     receipt = value
                 item = await anext(events, None)
-        except AIError as exc:
-            # Headers are already sent: the only honest signal left is an error
-            # event. The job is not acked, so it never settles.
-            yield _sse({"error": openai_error_payload(exc)})
-            yield _sse("[DONE]")
-            return
         except Exception as exc:
-            logger.warning("gateway stream failed: %s", type(exc).__name__)
-            yield _sse(
-                {
-                    "error": {
-                        "message": "worker stream failed",
-                        "type": "server_error",
-                        "param": None,
-                        "code": "worker_stream_failed",
-                    }
-                }
-            )
+            # Headers are already sent: the only honest signal left is an error
+            # event with a stable code. The job is not acked, so it never
+            # settles.
+            if not isinstance(exc, AIError):
+                logger.warning("gateway stream failed: %s", type(exc).__name__)
+            yield _sse(stream_error_payload(exc))
             yield _sse("[DONE]")
             return
 
@@ -289,9 +408,17 @@ async def chat_completions(
             )
         yield _sse("[DONE]")
 
-    return StreamingResponse(
-        event_stream(),
+    def _on_stall() -> None:
+        # Snapshot what the customer actually received before the background
+        # drain starts pulling more frames off the worker (F1-e).
+        stream.frames_at_abandon = stream.tally.frames
+        gateway.release_upstream(stream)
+
+    return _BoundedStreamingResponse(
+        _measured_on_every_exit(event_stream(), gateway, stream, delivered),
         media_type="text/event-stream",
+        drain_timeout=float(coordinator.settings.gateway_client_drain_timeout_seconds),
+        on_stall=_on_stall,
         headers={
             **_headers(stream.job_id, stream.tcdn["confidentiality"]),
             "X-Accel-Buffering": "no",
@@ -299,4 +426,9 @@ async def chat_completions(
     )
 
 
-__all__ = ["openai_error_payload", "router", "set_worker_transport_for_tests"]
+__all__ = [
+    "openai_error_payload",
+    "router",
+    "set_worker_transport_for_tests",
+    "stream_error_payload",
+]

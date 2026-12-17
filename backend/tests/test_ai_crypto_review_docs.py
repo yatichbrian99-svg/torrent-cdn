@@ -138,6 +138,8 @@ def test_the_injected_keyring_supports_a_production_start_and_is_read_only(
         payment_provider="paystack",
         api_key_pepper="unit-test-pepper-not-a-real-secret",
         coordinator_keyring_json=json.dumps(ring.to_secret()),
+        # Keyring loading is the subject here; storage posture is not.
+        allow_in_process_stores=True,
     )
     loaded = load_keyring(settings)
     assert loaded.active.key_id == ring.active.key_id

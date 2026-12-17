@@ -128,17 +128,18 @@ sections are untouched.
 Added documents:
 - `docs/tcdn-ai/CONFIG_INTAKE_SUMMARY.md` — per-field mapping of env key → internal
   name, type, required status, normalization notes, and explicit confirmation requests
-  for the ambiguous/unwired fields (`TCDN_AI_ENABLED` vs `ENABLE_TCDN_AI`, the
-  `TCDN_AI_ENVIRONMENT` production-default trap, and the launch-pricing effective-from
-  date).
+  for the ambiguous/unwired fields (the `TCDN_AI_ENABLED` vs `ENABLE_TCDN_AI` pair —
+  since resolved by removing the former — the `TCDN_AI_ENVIRONMENT`
+  production-default trap, and the launch-pricing effective-from date).
 - `docs/tcdn-ai/OPEN_QUESTIONS.md` — three follow-up questions for fields that were
   named as intake topics but are **not present** in the repo's `.env.example`:
   HPA fields, the DPS `redis_delimiter` env, and a storage `type`/`value` debug log.
 
 Wired this session (intake-confirmation items resolved in code):
 - One feature flag: the AI feature is now gated by `ENABLE_TCDN_AI`, which defaults
-  to `false` in `.env.example`. `TCDN_AI_ENABLED` (`AISettings.enabled`) is retained
-  only as a deprecated no-op so existing `.env` files do not break.
+  to `false` in `.env.example`. `TCDN_AI_ENABLED` (`AISettings.enabled`) was a
+  deprecated no-op and has since been removed entirely (2026-11-26), so there is
+  exactly one switch and it is the one `main.py` reads.
 - Fail-closed production path: when `APP_ENV=production` and `ENABLE_TCDN_AI` is on,
   the host app now requires `TCDN_AI_ENVIRONMENT=production` **and** at least one
   coordinator secret source before it mounts `/api/ai/v1`, runs `AI_TABLES_DDL`, or

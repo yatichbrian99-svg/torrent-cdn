@@ -21,6 +21,7 @@ import os
 import time
 from typing import Any
 
+from .redis_cache import redis_failure_counts
 from .service import HEARTBEAT_TIMEOUT_SECONDS, Coordinator
 
 #: Short commit shown to the operator. Render injects RENDER_GIT_COMMIT on every
@@ -137,4 +138,83 @@ async def build_status(
     }
 
 
-__all__ = ["build_commit", "build_status", "worker_summary"]
+async def admin_worker_health(
+    coordinator: Coordinator, *, now: int | None = None
+) -> dict[str, Any]:
+    """Push/pull health counts for the admin surface (C2/P4).
+
+    Deliberately not part of ``build_status``: the public status page keeps its
+    existing keys, and transport is fleet-shape detail. Health is the same
+    server-derived rule placement uses — heartbeat age within the timeout and
+    not suspended — grouped by the transport stored on the node.
+    """
+    now_ts = int(now if now is not None else time.time())
+    nodes = await coordinator.store.list_nodes()
+    counts: dict[str, dict[str, int]] = {
+        "push": {"registered": 0, "healthy": 0},
+        "pull": {"registered": 0, "healthy": 0},
+        "unknown": {"registered": 0, "healthy": 0},
+    }
+    for node in nodes:
+        transport = node.transport if node.transport in {"push", "pull"} else "unknown"
+        bucket = counts[transport]
+        bucket["registered"] += 1
+        if node.last_heartbeat is None:
+            continue
+        age = max(0, now_ts - int(node.last_heartbeat))
+        if age <= HEARTBEAT_TIMEOUT_SECONDS and not node.suspended:
+            bucket["healthy"] += 1
+    pull_runtime: dict[str, Any] | None = None
+    if coordinator.pull is not None:
+        pull_nodes = [n.node_id for n in nodes if n.transport == "pull"]
+        strike_report = await coordinator.pull.strike_report(pull_nodes)
+        pull_runtime = {
+            "parked": await coordinator.pull.parked_count(),
+            "active_parks": coordinator.pull.active_parks,
+            "capacity": coordinator.pull.capacity,
+            "frames_in_flight": (
+                await coordinator.pull_frames.in_flight()
+                if coordinator.pull_frames is not None
+                else 0
+            ),
+            "pool_size": coordinator.settings.pull_park_pool_size,
+            "dispatch": coordinator.pull.metrics.snapshot(),
+            # G4: consecutive start-window failures and the remaining
+            # suppression, per pull node. Operator detail only.
+            "strikes": strike_report["strikes"],
+            "backoff_seconds": strike_report["backoff_seconds"],
+        }
+    return {
+        "transports": counts,
+        "health_source": "heartbeat_age",
+        "heartbeat_timeout_seconds": HEARTBEAT_TIMEOUT_SECONDS,
+        # Retained for dashboards that read it: since V2 a pull node carries a
+        # verification run over the pull transport exactly like a push node, so
+        # no registered pull node is unverifiable.
+        "pull_unverified": 0,
+        "pull_runtime": pull_runtime,
+    }
+
+
+def admin_posture(coordinator: Coordinator) -> dict[str, Any]:
+    """Where ephemeral state actually lives, and Redis failure counts (V-12).
+
+    Operator detail, not public status: it names which controls are per-process
+    and how often the shared store has failed, which is useful to an attacker
+    mapping the deployment and useless to a client. Served only from
+    ``GET /api/ai/v1/admin/stores`` behind ``require_admin_jwt``. Counts and
+    fixed state labels only — no keys, hosts or connection strings.
+    """
+    return {
+        "ephemeral_state": coordinator.store_posture.as_dict(),
+        "redis_failures": redis_failure_counts(),
+    }
+
+
+__all__ = [
+    "admin_posture",
+    "admin_worker_health",
+    "build_commit",
+    "build_status",
+    "worker_summary",
+]

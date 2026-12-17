@@ -27,10 +27,43 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MUTATIONS = [
     {
+        "control": "a stale second settlement returns the existing outcome (C13/Y1)",
+        "path": "app/ai/store.py",
+        "find": '        if stored.status in {"settled", "disputed", "failed", "expired"}:\n',
+        "replace": "        if False:  # C13/Y1 mutant: ignore the stored settled status\n",
+        "test": "tests/test_ai_double_settlement.py::test_memory_store_stale_second_settlement_posts_nothing_and_keeps_totals",
+    },
+    {
+        "control": "a measurement whose settlement lost the request pool budget still settles (C12/Z1)",
+        "path": "app/ai/service.py",
+        "find": (
+            "        except TimeoutError:\n"
+            "            # C12/Z1: the measurement path runs inside the customer's request, so"
+        ),
+        "replace": (
+            "        except LookupError:\n"
+            "            # C12/Z1: the measurement path runs inside the customer's request, so"
+        ),
+        "test": (
+            "tests/test_ai_deferred_close_deadline.py"
+            "::test_a_measurement_whose_settlement_lost_the_budget_still_settles"
+        ),
+    },
+    {
+        "control": "a live pull consumer's late abort measurement is waited for (C12/Z2b)",
+        "path": "app/ai/service.py",
+        "find": "            await self._wait_for_late_gateway_measurement(job_id)\n",
+        "replace": "            pass  # Z2b mutant: close at zero before the abort measurement\n",
+        "test": (
+            "tests/test_ai_deferred_close_deadline.py"
+            "::test_a_late_abort_measurement_is_not_capped_by_missing_measurement"
+        ),
+    },
+    {
         "control": "receipt signature verification",
         "path": "app/ai/receipts.py",
-        "find": "    if not crypto.verify(\n        RECEIPT_DOMAIN, payload, str(document.get(\"sig\", \"\")), worker_public_key\n    ):",
-        "replace": "    if False and not crypto.verify(\n        RECEIPT_DOMAIN, payload, str(document.get(\"sig\", \"\")), worker_public_key\n    ):",
+        "find": '    if not crypto.verify(\n        RECEIPT_DOMAIN, payload, str(document.get("sig", "")), worker_public_key\n    ):',
+        "replace": '    if False and not crypto.verify(\n        RECEIPT_DOMAIN, payload, str(document.get("sig", "")), worker_public_key\n    ):',
         "test": "tests/test_ai_components.py::TestReceipts::test_flipped_signature_rejected",
     },
     {
@@ -74,11 +107,15 @@ MUTATIONS = [
         "find": "Depends(require_admin_jwt)",
         "replace": 'Depends(lambda: "mutant")',
         "test": "tests/test_ai_api.py::TestAccountIsolation::test_api_key_cannot_reach_admin",
-        # Every admin route in app/ai/routes.py: the refunds queue and decision,
-        # API-key creation, the kill switch, and the verification queue and
-        # decision. The count is pinned so a new admin endpoint that forgets the
-        # dependency shows up as a harness error instead of an untested route.
-        "occurrences": 5,
+        # Every admin route in app/ai/routes.py. The count is pinned so a new
+        # admin endpoint that forgets the dependency shows up as a harness
+        # error instead of an untested route. It moved from 5 to 10 when the
+        # operator surface grew (workers, status, kill switch, refunds, API-key
+        # creation, verification queue/decision, and their read routes); the
+        # mutation still proves the guard is what refuses a client token. Ten to
+        # eleven when the coverage report endpoint was added (C6b/Part 3), and
+        # thirteen after C10 added /admin/health and /admin/health/status.
+        "occurrences": 13,
     },
     {
         "control": "a CDN API key cannot spend admin money authority (F-6)",
@@ -164,7 +201,7 @@ MUTATIONS = [
         ),
         "replace": (
             "        job.receipt = document\n"
-            "        return self._settlement_response(job, \"awaiting client ack\")\n"
+            '        return self._settlement_response(job, "awaiting client ack")\n'
         ),
         "test": (
             "tests/test_ai_service.py::TestEncryptedJob"
@@ -182,9 +219,13 @@ MUTATIONS = [
             "            )\n"
         ),
         "replace": "            review_reason = review_reason\n",
+        # The control moved when the two billing authorities (gateway
+        # measurement, then the hold) were unified: the test that pins the
+        # hold-cap reason now lives with the rest of the settlement authority
+        # tests and asserts both facts at once.
         "test": (
-            "tests/test_ai_service.py::TestHoldHeadroomAndDisputes"
-            "::test_over_hold_receipt_is_capped_and_flagged"
+            "tests/test_ai_node_billing.py::TestGatewayBillingAuthority"
+            "::test_the_two_authorities_stack_measurement_then_hold"
         ),
     },
     {
@@ -224,9 +265,7 @@ MUTATIONS = [
             "        if active >= self.settings.max_concurrent_jobs_per_key:\n"
             "            raise ConcurrencyLimitExceeded(\n"
         ),
-        "replace": (
-            "        if False:\n" "            raise ConcurrencyLimitExceeded(\n"
-        ),
+        "replace": ("        if False:\n            raise ConcurrencyLimitExceeded(\n"),
         "test": (
             "tests/test_ai_service.py::TestConcurrentJobCap"
             "::test_the_cap_refuses_before_any_work_and_creates_no_job"
@@ -334,11 +373,11 @@ MUTATIONS = [
         "control": "production refuses an auto-verified address for the signup credit",
         "path": "app/ai/service.py",
         "find": (
-            "        auto_proof_ok = proof == \"auto\" and (\n"
+            '        auto_proof_ok = proof == "auto" and (\n'
             "            not self.settings.is_production or "
             "self.settings.signup_allow_auto_verified\n"
             "        )\n"
-            "        if proof != \"link\" and not auto_proof_ok:\n"
+            '        if proof != "link" and not auto_proof_ok:\n'
         ),
         "replace": "        if False:\n",
         "test": (
@@ -349,13 +388,15 @@ MUTATIONS = [
     {
         "control": "a gateway stream cut before the worker receipt is a failure",
         "path": "app/ai/gateway.py",
+        # C10 moved this block one level deeper (12 spaces) when the measurement
+        # path was wrapped; the anchor follows the code, the mutation does not.
         "find": (
-            "        if not receipt:\n"
-            "            # The worker's final frame carries the signed receipt."
+            "            if not receipt:\n"
+            "                # The worker's final frame carries the signed receipt."
         ),
         "replace": (
-            "        if False:\n"
-            "            # The worker's final frame carries the signed receipt."
+            "            if False:\n"
+            "                # The worker's final frame carries the signed receipt."
         ),
         "test": (
             "tests/test_ai_openai_compat.py::TestOfficialClient"
@@ -421,6 +462,111 @@ MUTATIONS = [
         ),
         "check": ["scripts/sql_injection_audit.py"],
     },
+    # ── C11/B5: seven controls that had no break test ──────────────────────────
+    {
+        # One source is a hint, two engines agreeing is a conviction. A single
+        # source confirming would let one lying engine penalise an honest node.
+        "control": "conviction needs two independent engines",
+        "path": "app/ai/store.py",
+        "find": "        return self.sources >= 2",
+        "replace": "        return self.sources >= 1",
+        "test": (
+            "tests/test_ai_canaries.py::TestCanaryPath"
+            "::test_single_source_failure_never_penalises"
+        ),
+    },
+    {
+        # A fixed period fires a whole sweep at every boundary; jitter spreads
+        # it. The test pins the jitter, so a fixed period must fail.
+        "control": "canary schedule is jittered per node and cycle",
+        "path": "app/ai/routes.py",
+        "find": "    return max(1, int(interval * (1 + jitter_fraction * fraction)))",
+        "replace": "    return max(1, int(interval))",
+        "test": (
+            "tests/test_ai_canary_schedule.py"
+            "::test_the_period_is_jittered_deterministically"
+        ),
+    },
+    {
+        # The floor is what keeps verification capacity from being sold to
+        # customers: without it a busy fleet can verify nothing.
+        "control": "verification lane keeps its reserved slots",
+        "path": "app/ai/service.py",
+        "find": "        return min(free - 1, max(1, math.ceil(free * fraction)))",
+        "replace": "        return 0",
+        "test": (
+            "tests/test_ai_verification_capacity.py"
+            "::test_the_floor_is_a_share_with_a_minimum_and_a_cap"
+        ),
+    },
+    {
+        # Two different executions of one canary are a conflict. Accepting the
+        # second overwrites the first verdict and can launder a failure.
+        "control": "duplicate execution receipt is a conflict",
+        "path": "app/ai/service.py",
+        "find": (
+            "        if run.output_sha256 is not None:\n"
+            "            if not crypto.constant_time_eq(run.output_sha256, digest):"
+        ),
+        "replace": ("        if run.output_sha256 is not None:\n            if False:"),
+        "test": (
+            "tests/test_ai_adversary_c8.py::TestCanaryAttacks"
+            "::test_x1_replaying_a_different_answer_is_refused"
+        ),
+    },
+    {
+        # An aborted stream must still be measured for the frames it delivered,
+        # otherwise a disconnect is free tokens. The abort path writes its own
+        # count -- with 0 the test that reads the delivery must fail.
+        "control": "aborted gateway stream still measures its frames",
+        "path": "app/ai/gateway.py",
+        "find": "                    completion_tokens=max(frames, estimate_tokens(text)),",
+        "replace": "                    completion_tokens=0,",
+        "test": (
+            "tests/test_ai_gateway_stalled_reader.py"
+            "::test_a_client_that_stops_reading_is_measured_and_released"
+        ),
+    },
+    {
+        # A spent budget that queues again is the unbounded stacking the limit
+        # exists to stop; it must fail instead.
+        "control": "spent pool budget fails fast",
+        "path": "app/database.py",
+        "find": (
+            "                if remaining <= 0:\n"
+            "                    # The request already spent its whole wait budget. Queueing\n"
+            "                    # again is exactly the unbounded stacking this prevents, so\n"
+            "                    # fail now; main.py turns this into a 503 + Retry-After.\n"
+            '                    raise TimeoutError("db pool wait budget exhausted for this request")'
+        ),
+        "replace": (
+            "                if remaining <= 0:\n"
+            '                    kwargs["timeout"] = 0.001\n'
+        ),
+        "test": (
+            "tests/test_db_pool_budget.py::TestOneWaitBudgetPerRequest"
+            "::test_a_spent_budget_raises_immediately_instead_of_queueing_again"
+        ),
+    },
+    {
+        # The response is built from the model's own fields; a direct **result
+        # turned every multi-owner comparison into a 500 (C10/S-a: 52 of 52).
+        "control": "verification receipt response never 500s on diagnostics",
+        "path": "app/ai/service.py",
+        "find": (
+            "                return VerificationReceiptResponse(\n"
+            '                    status=str(result.get("status") or "unknown"),'
+        ),
+        "replace": (
+            "                return VerificationReceiptResponse(**result)\n"
+            "                return VerificationReceiptResponse(  # noqa: unreachable\n"
+            '                    status=str(result.get("status") or "unknown"),'
+        ),
+        "test": (
+            "tests/test_ai_verification_receipt_route.py"
+            "::test_a_comparison_shape_with_extra_keys_does_not_500_the_route"
+        ),
+    },
 ]
 
 
@@ -435,7 +581,15 @@ def run(mutation: dict) -> subprocess.CompletedProcess:
     if "check" in mutation:
         command = [sys.executable, *mutation["check"]]
     else:
-        command = [sys.executable, "-m", "pytest", mutation["test"], "-q", "-p", "no:cacheprovider"]
+        command = [
+            sys.executable,
+            "-m",
+            "pytest",
+            mutation["test"],
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ]
     return subprocess.run(
         command,
         cwd=ROOT,
@@ -454,11 +608,18 @@ def tail(proc: subprocess.CompletedProcess, lines: int = 6) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default="")
+    parser.add_argument(
+        "--only",
+        default="",
+        help="run only the controls whose name contains this text",
+    )
     args = parser.parse_args()
 
     results = []
     unproven = 0
     for mutation in MUTATIONS:
+        if args.only and args.only not in mutation["control"]:
+            continue
         path = ROOT / mutation["path"]
         original = path.read_text()
         original_hash = hashlib.sha256(original.encode()).hexdigest()
@@ -486,7 +647,8 @@ def main() -> int:
         if baseline.returncode != 0:
             entry.update(
                 status="HARNESS-ERROR",
-                detail="baseline test already fails before mutation:\n" + tail(baseline),
+                detail="baseline test already fails before mutation:\n"
+                + tail(baseline),
             )
             results.append(entry)
             unproven += 1
@@ -519,7 +681,9 @@ def main() -> int:
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(report, indent=2))
-    print(f"\n{len(results) - unproven}/{len(results)} controls proven; {unproven} unproven")
+    print(
+        f"\n{len(results) - unproven}/{len(results)} controls proven; {unproven} unproven"
+    )
     return 0 if unproven == 0 else 1
 
 

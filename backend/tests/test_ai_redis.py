@@ -174,17 +174,26 @@ class TestRedisReplayCache:
         assert new_expires_at > clock()
         assert cache.claim("jti-2", new_expires_at)
 
-    def test_redis_down_falls_back_to_reject_once_seen(self):
-        """A broken Redis client should not crash; it should reject replays once
-        the in-process fallback has seen the jti."""
+    def test_redis_down_refuses_instead_of_using_a_local_seen_set(self):
+        """Architect ruling C3: a broken Redis client must not silently degrade
+        to a per-process seen-set, where the same ticket is claimable on another
+        instance. It raises a stable 503 code.
+
+        This deliberately replaces the earlier "falls back to reject once
+        seen" contract: that behaviour protected one instance and none of the
+        others, and reported a store outage as a replay.
+        """
+        from app.ai.errors import UnavailableError
+
         redis = MagicMock()
         redis.set = AsyncMock(side_effect=RuntimeError("redis down"))
         cache = RedisReplayCache(redis, key_prefix="ticket")
 
-        # First claim: Redis is down, so the in-process fallback stores it.
-        assert not cache.claim("jti-3", 1_000_001_000)
-        # Second claim: in-process fallback already saw it, so still reject.
-        assert not cache.claim("jti-3", 1_000_001_000)
+        with pytest.raises(UnavailableError) as excinfo:
+            cache.claim("jti-3", 1_000_001_000)
+        assert excinfo.value.code == "ticket_store_unavailable"
+        with pytest.raises(UnavailableError):
+            cache.claim("jti-3", 1_000_001_000)
 
 
 # ---------------------------------------------------------------------------
@@ -396,13 +405,20 @@ class TestRedisRateLimiter:
         assert result.allowed is False
         assert result.retry_after_seconds is not None and result.retry_after_seconds >= 0
 
-    def test_redis_down_fails_open(self):
+    def test_redis_down_fails_closed(self):
+        # Architect ruling C3: with Redis configured the limiter is a security
+        # control, so an outage must refuse (503 rate_limit_unavailable) rather
+        # than hand out an unbounded budget. This reverses the earlier
+        # fail-open assertion deliberately.
+        from app.ai.errors import UnavailableError
+
         redis: Any = _FakeRedis()
         redis.incr = AsyncMock(side_effect=RuntimeError("redis down"))
         assert isinstance(redis.incr, AsyncMock)
         limiter = RedisRateLimiter(redis, max_per_window=1, window_seconds=60)
-        result = asyncio.run(limiter.allow("key-c"))
-        assert result.allowed is True
+        with pytest.raises(UnavailableError) as excinfo:
+            asyncio.run(limiter.allow("key-c"))
+        assert excinfo.value.code == "rate_limit_unavailable"
 
 
 # ---------------------------------------------------------------------------

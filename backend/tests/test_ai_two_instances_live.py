@@ -259,13 +259,18 @@ class TestLiveSharedState:
                 verification_sample_pct=100,
                 verification_daily_cap=1,
             )
-            await ai_worker_factory()
-            await ai_worker_factory()
+            first_node = await ai_worker_factory()
+            second_node = await ai_worker_factory()
+            # Pairing needs a different *operator*, not just a different node.
+            ai_env.store.nodes[first_node.identity.node_id].owner_id = "owner-a"
+            ai_env.store.nodes[second_node.identity.node_id].owner_id = "owner-b"
             request = PlacementRequest(
                 model=ai_env.model.model_id, max_tokens=8, prompt_tokens_estimate=10
             )
-            await first.place(ai_env.auth, request)
-            await second.place(ai_env.auth, request)
+            # Deterministic on purpose: the shared *budget* is what is under
+            # test, not the sampling gate that skips unreproducible requests.
+            await first.place(ai_env.auth, request, sampling_deterministic=True)
+            await second.place(ai_env.auth, request, sampling_deterministic=True)
 
             records = [
                 record

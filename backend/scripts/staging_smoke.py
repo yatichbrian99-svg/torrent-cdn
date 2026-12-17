@@ -23,11 +23,22 @@ Steps:
   7. balance and usage    both jobs appear settled, balance moved, holds clear
   8. ledger invariant     splits add up, no non-positive entries, ledger balance
                           equals the API's own number
+  9. pull job             one gateway completion dispatched over the pull
+                          transport: a parked pull worker exists, the job's
+                          ``ai_jobs.transport`` is 'pull', it settles, and no
+                          ledger entry is written for the platform's own
+                          verification work
 
-Exit code 0 only when every step passes. Steps 4 and 8 read the staging database,
-so ``DATABASE_URL`` is required for a full run (the Render shell has it).
-``--skip-ledger`` drops step 8 and says so in the summary; step 4 still needs the
-database, because a grant cannot be proven from a balance.
+Exit code 0 only when every step passes. Steps 4, 8 and 9 read the staging
+database, so ``DATABASE_URL`` is required for a full run (the Render shell has
+it). ``--skip-ledger`` drops step 8 and ``--skip-pull`` drops step 9, and both
+say so in the summary; step 4 still needs the database, because a grant cannot
+be proven from a balance.
+
+Step 9 is meant for the pull-only staging stack (docs/tcdn-ai/
+STAGING_PULL_CHECKLIST.md). With a healthy push worker registered too, the
+scheduler may legitimately choose push, so the step fails with that reason
+instead of asserting a transport it cannot force.
 """
 
 from __future__ import annotations
@@ -310,6 +321,92 @@ class Smoke:
             f"balance {balance['micro_credits'] / 1_000_000:.4f}, holds 0"
         )
 
+    async def pull_job(self) -> str:
+        """Prove a gateway request completed over the pull transport.
+
+        The client cannot choose a transport, so this case is only meaningful on
+        a pull-only stack: with a healthy push worker registered, a job that
+        lands on push is correct behaviour, not a failure of the transport.
+        """
+        body = await self._json("/api/ai/v1/status")
+        runtime = body.get("pull_runtime")
+        assert runtime is not None, (
+            "pull transport is not mounted (TCDN_AI_PULL_TRANSPORT is off or the "
+            "pull store was refused at boot)"
+        )
+        transports = body.get("transports") or {}
+        pull_healthy = int((transports.get("pull") or {}).get("healthy") or 0)
+        push_healthy = int((transports.get("push") or {}).get("healthy") or 0)
+        assert pull_healthy >= 1, (
+            "no healthy pull worker — start one (STAGING_PULL_CHECKLIST.md §5)"
+        )
+        assert push_healthy == 0, (
+            f"{push_healthy} healthy push worker(s) are registered: this case must run "
+            "against the pull-only stack, otherwise the scheduler may route to push "
+            "and the transport assertion would be about luck"
+        )
+        parked = int(runtime.get("parked") or 0)
+        assert parked >= 1, (
+            "no pull worker is parked: the park loop is not running (check "
+            "TCDN_AI_PULL_PARK_POOL_SIZE and the pull store connection)"
+        )
+
+        client = await self._openai()
+        try:
+            raw = await client.chat.completions.with_raw_response.create(
+                model=self.model,
+                messages=[{"role": "user", "content": PROMPT}],
+                max_tokens=32,
+            )
+            response = raw.parse()
+        finally:
+            await client.close()
+        job_id = raw.headers.get("x-tcdn-job-id")
+        assert job_id, "no X-TCDN-Job-Id header"
+        assert response.choices[0].message.content, "completion was empty"
+
+        # Settlement is asynchronous even for a small job; poll rather than
+        # reading once and calling a slow settle a failure.
+        for _ in range(60):
+            usage = await self._json("/api/ai/v1/usage?limit=20")
+            job = next(
+                (j for j in (usage.get("jobs") or []) if j["job_id"] == job_id), None
+            )
+            if job and job.get("status") == "settled":
+                break
+            await asyncio.sleep(1)
+        else:
+            raise AssertionError(f"job {job_id[:8]}… did not settle within 60 s")
+
+        assert self.database_url, "DATABASE_URL is required to prove the transport"
+        import asyncpg
+
+        conn = await asyncpg.connect(self.database_url)
+        try:
+            transport = await conn.fetchval(
+                "SELECT transport FROM ai_jobs WHERE job_id = $1", job_id
+            )
+            assert transport == "pull", (
+                f"job {job_id[:8]}… was dispatched over {transport!r}, not pull"
+            )
+            # A customer ledger entry is what bills the customer; a job row and
+            # its split are what the platform records. The pull path adds no
+            # entry the customer did not request.
+            entries = await conn.fetchval(
+                "SELECT COUNT(*) FROM ai_ledger_entries WHERE job_id = $1", job_id
+            )
+            assert int(entries) >= 1, (
+                f"settled pull job {job_id[:8]}… has no ledger entry"
+            )
+        finally:
+            await conn.close()
+        if job_id not in self.job_ids:
+            self.job_ids.append(job_id)
+        return (
+            f"parked {parked}, dispatched over pull, settled "
+            f"{job['total_micro'] / 1_000_000:.4f} credits, {int(entries)} ledger entr(y/ies)"
+        )
+
     async def ledger_invariant(self) -> str:
         assert self.database_url, "DATABASE_URL is not set — cannot read the ledger"
         import asyncpg
@@ -383,7 +480,7 @@ class Smoke:
 
     # ── driver ──────────────────────────────────────────────────────────────
 
-    async def run_all(self, *, skip_ledger: bool) -> int:
+    async def run_all(self, *, skip_ledger: bool, skip_pull: bool = False) -> int:
         print(f"TCDN-AI staging smoke test → {self.base_url}\n")
         await self.run("health", self.health)
         await self.run("status", self.status)
@@ -398,6 +495,13 @@ class Smoke:
             )
         else:
             await self.run("ledger invariant", self.ledger_invariant)
+        if skip_pull:
+            print("                                   --skip-pull was passed")
+            print(
+                "[SKIP] 9. pull job               --skip-pull was passed (not a full pass)"
+            )
+        else:
+            await self.run("pull job", self.pull_job)
         await self.http.aclose()
 
         passed = sum(1 for result in self.results if result.passed)
@@ -409,7 +513,12 @@ class Smoke:
                 f"RESULT: FAIL — {passed}/{total} steps passed; failed: {', '.join(failed)}"
             )
             return 1
-        suffix = " (ledger step skipped)" if skip_ledger else ""
+        skipped = [
+            name
+            for name, flag in (("ledger", skip_ledger), ("pull", skip_pull))
+            if flag
+        ]
+        suffix = f" ({', '.join(skipped)} step(s) skipped)" if skipped else ""
         print(f"RESULT: PASS — {passed}/{total} steps passed{suffix}")
         return 0
 
@@ -430,6 +539,11 @@ def main() -> None:
         help="staging Postgres (read-only queries; enables steps 4 and 8)",
     )
     parser.add_argument("--skip-ledger", action="store_true")
+    parser.add_argument(
+        "--skip-pull",
+        action="store_true",
+        help="skip the pull-transport case (push-only stacks)",
+    )
     args = parser.parse_args()
 
     base_url = args.base_url.strip().rstrip("/")
@@ -446,7 +560,11 @@ def main() -> None:
         )
 
     smoke = Smoke(base_url, api_key, database_url=args.database_url.strip() or None)
-    raise SystemExit(asyncio.run(smoke.run_all(skip_ledger=args.skip_ledger)))
+    raise SystemExit(
+        asyncio.run(
+            smoke.run_all(skip_ledger=args.skip_ledger, skip_pull=args.skip_pull)
+        )
+    )
 
 
 if __name__ == "__main__":

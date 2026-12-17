@@ -44,6 +44,17 @@ class NoEligibleWorkerError(TCDNAIError):
     pass
 
 
+class StoreUnavailableError(TCDNAIError):
+    """The coordinator's shared store (Redis) is temporarily unreachable.
+
+    Distinct from a generic 503: the job was not refused on its merits, so the
+    client retries with backoff. Codes: ``rate_limit_unavailable``,
+    ``ticket_store_unavailable``, ``nonce_store_unavailable``. The coordinator
+    sends ``Retry-After``; the SDK honours it (capped) instead of its own
+    schedule.
+    """
+
+
 class WorkerUnavailableError(TCDNAIError):
     pass
 

@@ -87,6 +87,8 @@ class TestFakeProvider:
             payment_provider="paystack",
             api_key_pepper="p",
             coordinator_key_file="/run/secrets/keys.json",
+            # This test is about the payment adapter, not the storage posture.
+            allow_in_process_stores=True,
         )
         assert get_payment_provider(settings, secret_key="sk_live_x").name == "paystack"
 

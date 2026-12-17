@@ -51,6 +51,14 @@ flight is `409 idempotency_in_progress`; a failed placement releases the key.
 **Violation:** never a 500. Every rejection is `{"error": {"code", "message",
 "details"}}` with a stable code from `app/ai/errors.py`.
 
+**Store outage (TB1):** if the coordinator's shared store (Redis) is
+unreachable, placement is refused before any job exists with
+`503 rate_limit_unavailable` and a `Retry-After` header — never run with a
+per-process limiter. A ticket-verification failure **after** the hold is placed
+releases the hold and marks the job `failed` before the error is returned, so a
+retry starts from nothing. The retry is safe: the store outage did not consume
+the request's idempotency key.
+
 ## TB2 — SDK → Worker (encrypted request and stream)
 
 **What crosses:** `{job_id, ticket, client_public_key, salt, ciphertext}`.
@@ -92,6 +100,14 @@ any other node is `403`), domain separation, single-use nonces, tolerance
 (one receipt per job; a duplicate is `409`).
 
 ## TB4 — Coordinator → Worker (ticket)
+
+**Outage code:** the ticket's single-use claim runs in the shared replay store.
+If that store is unreachable the claim cannot be proven, so verification is
+refused with `503 ticket_store_unavailable` and `Retry-After` — never accepted
+on a per-process seen-set, which would let the same ticket be claimed on
+another coordinator instance. The ambiguous case (the store applied the claim
+but the reply was lost) is safe by construction: the retry finds the key
+already set and is rejected as `replayed_ticket`; the job never executes twice.
 
 **What crosses:** `PlacementTicket` = `job_id, account_id, node_id, model,
 confidentiality, worker_public_key, max_tokens, max_price_micro, tier, jti,

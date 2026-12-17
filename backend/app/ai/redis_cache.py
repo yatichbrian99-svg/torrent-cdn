@@ -28,7 +28,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import clock
-from .errors import AttestationError
+from .errors import AttestationError, UnavailableError
 from .nonce_store import NonceStore
 
 logger = logging.getLogger(__name__)
@@ -139,6 +139,23 @@ _TWIN_KWARGS = (
 )
 
 
+def twin_pool_size() -> int:
+    """The hard connection cap of one synchronous twin.
+
+    Read from the environment rather than from ``AISettings`` because this
+    helper also serves call sites outside the AI package. Default 2: a ticket
+    claim and a nonce consume can arrive from different request threads, and a
+    pool of 1 would make one of them wait. The pull budget counts two twins per
+    process under the same name (C6b/A2).
+    """
+    import os
+
+    try:
+        return max(1, int(os.environ.get("TCDN_AI_REDIS_TWIN_POOL_SIZE", "2")))
+    except ValueError:
+        return 2
+
+
 def _blocking_twin(client: Any) -> Any | None:
     """A blocking redis client equivalent to an ``redis.asyncio`` one.
 
@@ -172,9 +189,19 @@ def _blocking_twin(client: Any) -> Any | None:
     if not allowed.get("host"):
         return None
     allowed.setdefault("decode_responses", False)
+    # A hard cap and a role name (C6b/A2). The twin used to inherit an
+    # unbounded pool, so its connections were invisible to the pull budget and
+    # unattributable in CLIENT LIST.
+    allowed["max_connections"] = twin_pool_size()
+    allowed["client_name"] = f"{allowed.get('client_name') or 'app-cdn'}:twin"
     try:
         allowed["db"] = int(allowed.get("db") or 0)
-        return blocking_redis.Redis(**allowed)
+        # A busy twin must wait, not fail. The cap of 2 is small on purpose
+        # (the pull budget counts it), so two concurrent claims on a third
+        # thread used to raise MaxConnectionsError and fail the nonce closed —
+        # which the live two-instance test saw as nonce_store_unavailable.
+        pool = blocking_redis.BlockingConnectionPool(timeout=2.0, **allowed)
+        return blocking_redis.Redis(connection_pool=pool)
     except Exception:  # pragma: no cover - malformed pool settings
         return None
 
@@ -267,13 +294,17 @@ class RedisReplayCache:  # pragma: no cover - exercised through coordinator brea
             ttl = max(1, expires_at - int(self._clock()))
             try:
                 return twin.set(key, "1", nx=True, ex=ttl) is not None
-            except Exception as exc:  # Redis is optional by design
-                # Fail closed AND signal it: with Redis configured, this branch
-                # refusing every claim is indistinguishable from every ticket
-                # being a replay, which is exactly the outage that used to be a
-                # warning nobody saw.
+            except Exception as exc:
+                # Fail closed *and* say why. Returning False made a Redis outage
+                # look like "every ticket is a replay" — a stable but false
+                # code — and was one step away from a silent fallback to the
+                # per-process dict, which would let a ticket be claimed on
+                # another instance.
                 note_redis_failure("ticket_claim", ticket_jti, exc, self._on_failure)
-                return False
+                raise UnavailableError(
+                    "ticket replay store is unavailable",
+                    code="ticket_store_unavailable",
+                ) from exc
         return _run_sync(self._claim(ticket_jti, expires_at))
 
     async def _claim(self, ticket_jti: str, expires_at: int) -> bool:
@@ -282,9 +313,11 @@ class RedisReplayCache:  # pragma: no cover - exercised through coordinator brea
         ttl = max(1, expires_at - now)
         try:
             ok = await self._redis.set(key, "1", nx=True, ex=ttl)
-        except Exception as exc:  # never crash the coordinator; fail closed
+        except Exception as exc:
             note_redis_failure("ticket_claim", ticket_jti, exc, self._on_failure)
-            return False
+            raise UnavailableError(
+                "ticket replay store is unavailable", code="ticket_store_unavailable"
+            ) from exc
         return ok is not None
 
 

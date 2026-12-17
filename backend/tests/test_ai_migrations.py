@@ -162,6 +162,78 @@ async def test_additive_column_statement_is_reentrant(db):
 
 @requires_db
 @pytest.mark.asyncio
+async def test_shadow_tokenizer_columns_are_additive_and_idempotent(db):
+    """T4: the B2 shadow columns exist, are nullable, and survive a re-run.
+
+    A previous version of the schema has no shadow columns at all, so the test
+    starts from the ai_jobs table as it shipped and then upgrades — which is
+    exactly what a deployment does on boot.
+    """
+    shadow_columns = {
+        "tokenizer_id": "text",
+        "profile_hash": "text",
+        "shadow_prompt_tokens": "integer",
+        "shadow_output_tokens": "integer",
+        "shadow_delta_prompt": "integer",
+        "shadow_delta_output": "integer",
+    }
+    async with db.acquire() as conn:
+        await conn.execute(AI_TABLES_DDL)
+        for column in shadow_columns:
+            await conn.execute(f"ALTER TABLE ai_jobs DROP COLUMN IF EXISTS {column}")
+        await conn.execute("DROP INDEX IF EXISTS idx_ai_jobs_tokenizer")
+
+        # Applying the block twice must leave exactly one of each column.
+        for _ in range(2):
+            await conn.execute(AI_TABLES_DDL)
+
+        rows = await conn.fetch(
+            """
+            SELECT column_name, data_type, is_nullable
+            FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'ai_jobs'
+            """
+        )
+        found = {row["column_name"]: row for row in rows}
+        for column, data_type in shadow_columns.items():
+            assert column in found, f"{column} was not added by the DDL block"
+            assert found[column]["data_type"] == data_type, column
+            assert found[column]["is_nullable"] == "YES", column
+        indexes = await conn.fetch(
+            """
+            SELECT indexname FROM pg_indexes
+            WHERE schemaname = current_schema() AND tablename = 'ai_jobs'
+            """
+        )
+        assert "idx_ai_jobs_tokenizer" in {row["indexname"] for row in indexes}
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_dispatched_at_is_additive_idempotent_and_nullable(db):
+    """K2: the dispatch marker upgrades in place and defaults to NULL."""
+    async with db.acquire() as conn:
+        await conn.execute(AI_TABLES_DDL)
+        await conn.execute("ALTER TABLE ai_jobs DROP COLUMN IF EXISTS dispatched_at")
+
+        for _ in range(2):
+            await conn.execute(AI_TABLES_DDL)
+
+        row = await conn.fetchrow(
+            """
+            SELECT data_type, is_nullable FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'ai_jobs'
+              AND column_name = 'dispatched_at'
+            """
+        )
+        assert row is not None, "dispatched_at was not added by the DDL block"
+        assert row["data_type"] == "timestamp with time zone"
+        assert row["is_nullable"] == "YES"
+
+
+@requires_db
+@pytest.mark.asyncio
 async def test_missing_column_is_not_reconciled(db):
     """Pins the limitation: a dropped column is NOT restored by the DDL block.
 
@@ -226,7 +298,8 @@ async def test_a_database_from_before_billing_authority_upgrades_in_place(db):
                 DROP COLUMN IF EXISTS settled_jobs,
                 DROP COLUMN IF EXISTS overclaim_events,
                 DROP COLUMN IF EXISTS mismatch_events,
-                DROP COLUMN IF EXISTS review_reason;
+                DROP COLUMN IF EXISTS review_reason,
+                DROP COLUMN IF EXISTS transport;
             ALTER TABLE ai_receipts DROP CONSTRAINT IF EXISTS ai_receipts_kind_check;
             ALTER TABLE ai_receipts ADD CONSTRAINT ai_receipts_kind_check
                 CHECK (kind IN ('worker', 'client'));
@@ -261,14 +334,17 @@ async def test_a_database_from_before_billing_authority_upgrades_in_place(db):
             "overclaim_events",
             "mismatch_events",
             "review_reason",
+            "transport",
         } <= names
-        # The old node kept its row and gained zeroed counters.
+        # The old node kept its row and gained zeroed counters. Transport
+        # defaults to push, which is how every pre-column node behaved.
         node = await conn.fetchrow(
-            "SELECT settled_jobs, suspended, review_reason FROM ai_nodes"
+            "SELECT settled_jobs, suspended, review_reason, transport FROM ai_nodes"
         )
         assert node["settled_jobs"] == 0
         assert node["suspended"] is False
         assert node["review_reason"] is None
+        assert node["transport"] == "push"
         # …and a gateway measurement can now be recorded for it.
         await conn.execute(
             """
@@ -285,7 +361,9 @@ async def test_a_database_from_before_billing_authority_upgrades_in_place(db):
         # Re-running the whole block (as every startup does) stays idempotent.
         await conn.execute(AI_TABLES_DDL)
         assert (
-            await conn.fetchval("SELECT count(*) FROM ai_nodes WHERE node_id = 'node_old'")
+            await conn.fetchval(
+                "SELECT count(*) FROM ai_nodes WHERE node_id = 'node_old'"
+            )
             == 1
         )
 
@@ -392,9 +470,7 @@ async def test_the_ai_schema_is_only_migrated_when_the_flag_is_on(monkeypatch):
 
     flag_off = await statements_with(False)
     assert flag_off, "no CDN migration ran at all — this proves nothing"
-    assert AI_TABLES_DDL not in flag_off, (
-        "the AI schema ran with ENABLE_TCDN_AI off"
-    )
+    assert AI_TABLES_DDL not in flag_off, "the AI schema ran with ENABLE_TCDN_AI off"
 
     flag_on = await statements_with(True)
     assert AI_TABLES_DDL in flag_on, (

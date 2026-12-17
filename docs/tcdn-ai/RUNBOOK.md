@@ -62,6 +62,17 @@ The launcher generates the identity file with mode 0600 on first boot, pins the
 coordinator keys (verifying the bundle signature), registers, and serves TLS 1.3
 only. `--allow-plaintext-loopback` exists solely for local development.
 
+### NAT / no-inbound-port worker
+
+A worker behind NAT, CGNAT or a firewall can pull instead of serving an endpoint.
+It needs only outbound HTTPS to the coordinator, a `worker`-scope key and
+`TCDN_AI_WORKER_TRANSPORT=pull`; no certificate, public hostname or open port is
+required. The full procedure (clock skew, proxy idle limits, Redis-durability
+behaviour, connection budget and the `pull_runtime` fields to watch) is
+**§11 of `WORKER_NETWORKING.md`**. `scripts/worker.env.example` is the template.
+Do not carry confidential or verification work over pull; the scheduler rejects
+both by design.
+
 ## 3. Rotate coordinator keys
 
 1. `KeyRing.rotate()` (or restart with a new active key written by the secret
@@ -94,7 +105,7 @@ explicitly after review.
 | API key leak | Revoke the key (`UPDATE ai_api_keys SET status='revoked'`), issue a new one | Check usage for anomalous jobs and holds |
 | Corrupt shards reported | Inspect `ai_transfer_receipts` + worker logs for the banned peer id | Drop the seeder's reputation, require re-verification before it earns again |
 | Payment webhook abuse | Rotate the provider secret, replay the audit log by reference | Idempotency keys make duplicate credits impossible, but verify balances anyway |
-| Ledger imbalance alarm | Freeze new placements (`TCDN_AI_ENABLED=false`) | Reconcile `ai_ledger_entries` (every posting is double-entry and sums to zero), replay `settle:*` keys |
+| Ledger imbalance alarm | Freeze new placements (`ENABLE_TCDN_AI=false` and restart — that is the only feature switch; it unmounts the whole AI surface) | Reconcile `ai_ledger_entries` (every posting is double-entry and sums to zero), replay `settle:*` keys |
 
 ## 6. Payouts
 

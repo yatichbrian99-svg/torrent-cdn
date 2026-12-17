@@ -81,30 +81,95 @@ class VerificationSampler:
         )
 
 
-def resolve_executions(*, job_id: str, outputs: dict[str, str]) -> VerificationOutcome:
+def resolve_executions(
+    *,
+    job_id: str,
+    outputs: dict[str, str],
+    owners: dict[str, str] | None = None,
+    majority_owners: int = 3,
+    eligible_owners: set[str] | None = None,
+) -> VerificationOutcome:
     """Compare output hashes from independent workers.
 
-    ``outputs`` maps worker node id → output SHA-256.
+    ``outputs`` maps worker node id → output SHA-256, and ``owners`` maps node id
+    → owner id. **An owner is one vote.** Two rules decide whether the evidence
+    is strong enough to penalise anyone (C8/V2):
+
+    * the agreeing hash must be held by at least ``majority_owners`` distinct
+      owners (default 3), and the owners holding every other hash together must
+      be strictly fewer; and
+    * any hash whose owners contradict themselves (one owner, two nodes, two
+      different outputs) is thrown away before counting, because such an owner
+      is not a reliable vote in either direction.
+
+    Two independent cheaters forging the same text therefore do **not** make a
+    majority against one honest execution: that shape is inconclusive. This is
+    the C7/C1 finding -- the owner-collapse rule stopped a same-owner pair, but
+    two owners were still enough to take 20 reputation from an honest node 103
+    times in one 15-minute soak.
+
+    ``eligible_owners`` is the Sybil gate (C8/V4): when given, votes from an
+    owner outside the set are dropped entirely, in both directions. A fresh
+    unverified account can therefore neither help form a majority nor be
+    penalised by one -- its node is simply not part of this verdict, and the
+    canary path is what can still stop it.
+
+    When ``owners`` is omitted every node counts as its own owner, which is what
+    the pure resolver tests ask for.
     """
     if len(outputs) < 2:
         return VerificationOutcome("not_sampled", (), "fewer than two executions")
     hashes = list(outputs.values())
     if len(set(hashes)) == 1:
         return VerificationOutcome("agreed", (), "all executions agree")
-    if len(outputs) >= 3:
-        counts: dict[str, int] = {}
-        for digest in hashes:
+    identity: dict[str, str] = owners or {}
+    by_owner: dict[str, set[str]] = {}
+    for node, digest in outputs.items():
+        owner = identity.get(node, node)
+        if eligible_owners is not None and owner not in eligible_owners:
+            continue
+        by_owner.setdefault(owner, set()).add(digest)
+    counts: dict[str, int] = {}
+    for digests in by_owner.values():
+        if len(digests) == 1:
+            digest = next(iter(digests))
             counts[digest] = counts.get(digest, 0) + 1
-        best_hash, best_count = max(counts.items(), key=lambda kv: kv[1])
-        if best_count >= 2:
-            faulty = tuple(
-                node for node, digest in outputs.items() if digest != best_hash
-            )
-            return VerificationOutcome(
-                "majority",
-                faulty,
-                f"majority hash {best_hash[:12]}… agreed by {best_count} workers",
-            )
+    if not counts:
+        # Every owner contradicted itself (or only one owner is involved), so
+        # no hash has an independent voice: nothing to attribute.
+        return VerificationOutcome(
+            "inconclusive",
+            (),
+            "no eligible owner cast a consistent vote"
+            if eligible_owners is not None
+            else "no hash is supported by a consistent owner",
+        )
+    ranked = sorted(counts.values(), reverse=True)
+    best_hash, best_count = max(counts.items(), key=lambda kv: kv[1])
+    if len(ranked) > 1 and ranked[0] == ranked[1]:
+        return VerificationOutcome(
+            "inconclusive",
+            (),
+            f"top hashes are tied at {best_count} owner(s)",
+        )
+    minority_owners = sum(
+        count for digest, count in counts.items() if digest != best_hash
+    )
+    if best_count >= majority_owners and minority_owners < best_count:
+        faulty = tuple(
+            node
+            for node, digest in outputs.items()
+            if digest != best_hash
+            and (eligible_owners is None or identity.get(node, node) in eligible_owners)
+        )
+        return VerificationOutcome(
+            "majority",
+            faulty,
+            f"majority hash {best_hash[:12]}… agreed by {best_count} owners, "
+            f"minority {minority_owners}",
+        )
     return VerificationOutcome(
-        "inconclusive", (), "no majority among independent executions"
+        "inconclusive",
+        (),
+        f"needs {majority_owners} independent owners; best hash has {best_count}",
     )
