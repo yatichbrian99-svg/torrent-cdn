@@ -479,3 +479,12 @@ committed under `docs/tcdn-ai/evidence/c11/SUMMARY.md` and
   decision, not implemented.
 * Pending: scratch-worktree lock/constraint proofs, full lane on fix, push,
   CI, final soaks.
+* Full AI lane after fix (test commit): 1168 passed, 13 skipped, 0 failed
+  (1236.47 s). First lane failed 3 legacy detector tests that insert duplicate
+  `job_compute` rows on purpose; adapted `test_ai_ledger_index.py` and
+  `test_ai_soak_duplicate_counter.py` to simulate pre-index data, rerun green.
+* Static gates: ruff check/format clean, mypy-ai Success, dead_code_audit
+  exit 0, check_lockfile OK, secret scan --all-refs exit 0.
+* Scratch proofs: constraint-only 4/4 pass (clean UniqueViolation catch), lock
+  only 4/4 pass, neither (old ON CONFLICT DO NOTHING + guards disabled) 3
+  failed.
