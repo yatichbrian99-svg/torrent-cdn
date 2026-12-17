@@ -186,7 +186,14 @@ async def delay_env():
         idle_seconds=1.0,
         # 1,200 handoffs from one loopback address: the global per-IP limiter
         # (300 per 10 s) would answer 429 long before the sample is drawn.
-        overrides={"RATE_LIMIT_GLOBAL": "1000000"},
+        # C12/Z3: the app process's canary background sweep must not take the
+        # canary row this harness inserts in the shared lane DB; without this a
+        # sweep marks it dispatch_failed between claim and ack, which surfaces
+        # as NotFoundError("unknown job") at ack_pull_started/authorize.
+        overrides={
+            "RATE_LIMIT_GLOBAL": "1000000",
+            "TCDN_AI_CANARY_DISPATCH_BATCH": "0",
+        },
     )
     env.pull = seed.coordinator.pull
     env.store = seed.coordinator.store
@@ -291,13 +298,19 @@ async def _prepare(env, kind: str, job_id: str) -> None:
         )
         return
     if kind == "canary":
+        # C12/Z3: this row stands in for the canary AFTER its dispatcher took
+        # it and the handoff succeeded. A "scheduled" row is a standing invite
+        # for any canary sweeper sharing the lane DB (the app process above or
+        # another coordinator) to take it, mark it dispatch_failed
+        # (probe_x4_delay is not a real probe), and turn the claim-liveness
+        # check into "unknown job" after the claim had already succeeded.
         await env.store.save_canary_run(
             CanaryRunRecord(
                 job_id=job_id,
                 node_id=env.identity.node_id,
                 model_id=env.model,
                 probe_id="probe_x4_delay",
-                status="scheduled",
+                status="dispatched",
             )
         )
         return
