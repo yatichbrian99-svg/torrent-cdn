@@ -423,3 +423,27 @@ committed under `docs/tcdn-ai/evidence/c11/SUMMARY.md` and
   CI not green: Docker Hub 429 remains; GHCR mirror + digest pin proposal in
   `evidence/c12/Z5-audits.md` (not applied). npm semver 7.8.5 -> 7.8.6
   lockfile-only (`GHSA-rfgr-cjwv-66j6`), `npm audit` 0.
+
+### Z7 gates at `1e8b595` (2026-12-17, in progress)
+
+* CI on `1e8b595`: all completed checks pass, including tests, ai-store,
+  container-scan, dependency-audit, fullstack-audit, fuzz, static-audit,
+  gitleaks, secret-scan, sast, and ZAP (19m55s). Docker Hub pulls worked in
+  this run; earlier 429 failures did not recur.
+* Local checks: full AI lane 1161 passed, 13 skipped, 0 failed (1408.54 s);
+  ruff check/format clean; mypy-ai Success 52 files; dead_code_audit exit 0;
+  check_lockfile OK; break_tests 41/41 controls proven (2 new C12 controls
+  proven individually first via `--only`).
+* Final S-b (600 s, 50 clients, 20 workers): 2,770 settled (e9 baseline 5,235;
+  pre-fix 556cf21 1,752), 0 strikes/suspended, 0 open holds, duplicate
+  counters 0, R9 `capped_by_missing_measurement=0`, deferred jobs 2,772 /
+  measured 2,772 / closed without measurement 0. **Exit 1: ledger FAIL**
+  (`job_totals_match_ledger`, `splits_exact`) on job
+  `04c3cce959564d6e807b3176ebefc113`: deferred close settled at 14:35:57.798
+  with `gateway_measurement_absent` (24 micro), then the late measurement
+  settled it again at 14:35:58.164 (66 micro). `PostgresStore.settle_job`
+  checks `job.status` only on the passed object and has no row lock/status
+  guard, so two concurrent settles both post (second idempotency conflicts
+  ignored) and overwrite job totals. Next item: fix concurrent settlement
+  guard in `settle_job` (lock job row, skip if already settled) with failing
+  test, then rerun S-b/S-a.
